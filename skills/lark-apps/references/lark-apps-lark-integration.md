@@ -19,11 +19,11 @@
 | --- | --- |
 | 查询开发环境和线上环境的绑定 | `lark-cli apps +lark-integration-get --app-id <app_id> --as user` |
 | 按名称查询可见的自建应用 | `lark-cli apps +lark-integration-list --keyword <name> --as user` |
-| 绑定或换绑开发环境的目标 | `lark-cli apps +lark-integration-bind --app-id <app_id> --lark-app-id <cli_xxx> --as user` |
+| 绑定开发环境的目标 | `lark-cli apps +lark-integration-bind --app-id <app_id> --lark-app-id <cli_xxx> --as user` |
 | 解除开发环境的绑定 | `lark-cli apps +lark-integration-unbind --app-id <app_id> --as user` |
 
 - list 不传 `--app-id`；未给应用名时不传 `--keyword`，从 `data.apps` 读取实际 `lark_app_id`。`data.has_more=true` 时传回 `data.page_token` 继续查询，需要时使用正整数 `--page-size`；未列出不证明应用不存在。
-- bind 替换开发环境的绑定；对原目标重绑会刷新已存凭证。unbind 只解除开发环境的绑定；线上环境的绑定在妙搭应用下次发布后才更新。用户仅要求管理绑定时，不自动发起妙搭应用发布。
+- 开发环境未绑定时可直接 bind。换绑须经用户明确授权，先 unbind，再 bind 新目标。unbind 只解除开发环境的绑定；线上环境的绑定在妙搭应用下次发布后才更新。用户仅要求管理绑定时，不自动发起妙搭应用发布。
 - 写入后重新 get，分别核对绑定结果、环境生效和飞书应用版本发布状态。`--dry-run` 只预览请求，不证明写入成功；不生成未注册的自动绑定或重启参数。
 
 ## 未绑定时选择与授权
@@ -102,7 +102,7 @@ get/list 是 read，无需额外授权。目标或写入授权未确定时，优
 
 ## 凭证、环境与失败恢复
 
-- `secret_valid` 与上述两种状态独立。false 也可能是服务端检查失败，缺失也不证明有效；先核对 hint、访问权与应用状态。有明确凭证失效证据或用户要求刷新时，对原目标 bind 一次再 get；不要用重绑处理审核进度或缺少飞书 OpenAPI 权限（scope），不反复 bind。
+- `secret_valid` 与上述两种状态独立。false 也可能是服务端检查失败，缺失也不证明有效；先核对 hint、访问权与应用状态。需要重新拉取凭证时，先确认用户已授权解绑并重新绑定，再 unbind、用原 `lark_app_id` 执行 bind，最后 get 核对；不要用重绑处理审核进度或缺少飞书 OpenAPI 权限（scope），不反复 bind。
 - bind/unbind 超时先 get 核对开发环境的绑定是否已达到目标；已达成时只处理环境生效，不自动重放写操作。未达成时按实际错误恢复。
 - 绑定/解绑后服务端会尝试刷新云端沙箱环境；刷新失败仍可能返回绑定成功，响应不提供进程重启完成标志。成功响应、get 或变量存在都不证明旧进程已刷新，不依赖不存在的 `next_steps` 收尾。
 - 本地开发按 [env-pull](lark-apps-env-pull.md) 拉取环境，再按 [local-dev](lark-apps-local-dev.md) 重启项目开发进程。解绑后 env-pull 不会删除旧键，从已确认的本地环境文件移除 `LARK_APP_ID` / `LARK_APP_SECRET`；不要读取或输出应用密钥实际值。飞书绑定的清理和生效核验按本段执行，不采用链接参考中的 `next_steps` 或查看环境文件实际值的通用建议。

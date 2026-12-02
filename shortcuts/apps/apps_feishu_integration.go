@@ -111,15 +111,15 @@ var AppsFeishuIntegrationGet = common.Shortcut{
 	},
 }
 
-// AppsFeishuIntegrationBind binds (or rebinds) a Feishu/Lark app to the dev environment.
+// AppsFeishuIntegrationBind binds a Feishu/Lark app to the dev environment.
 var AppsFeishuIntegrationBind = common.Shortcut{
 	Service:     appsService,
 	Command:     "+lark-integration-bind",
-	Description: "Bind a Feishu/Lark app to a Miaoda app's dev environment (rebinding replaces it)",
+	Description: "Bind a Feishu/Lark app to a Miaoda app's dev environment",
 	Risk:        "write",
 	Tips: []string{
 		"Example: lark-cli apps +lark-integration-bind --app-id <app_id> --lark-app-id <cli_xxx>",
-		"Binding the same Feishu/Lark app again refreshes its stored credentials. The online app keeps its binding until the next release.",
+		"To change an existing dev binding, unbind it first. The online app keeps its binding until the next release.",
 	},
 	Scopes:    []string{"spark:app:write"},
 	AuthTypes: []string{"user"},
