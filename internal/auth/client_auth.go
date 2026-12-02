@@ -5,14 +5,15 @@ package auth
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"maps"
+	"net/http"
 	"net/url"
-	"time"
 
-	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/auth/jwt"
 	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/keychain"
 	"github.com/larksuite/cli/internal/keylesshelper"
 	"github.com/larksuite/cli/internal/keysigner"
@@ -21,11 +22,9 @@ import (
 // ClientAuth describes how to authenticate the OAuth client at the token
 // endpoint: with a client_secret (default) or a signed client_assertion.
 type ClientAuth struct {
-	AppID      string
-	AppSecret  string
-	AuthMethod string // "" == client_secret; private_key_jwt_local_keypair
-	Signer     keysigner.Signer
-	KeyLabel   string
+	AppID             string
+	AppSecret         string
+	AssertionProvider ClientAssertionProvider
 }
 
 // ResolveConfigSigner resolves the host-local credential signer required by cfg.
@@ -49,44 +48,38 @@ func ClientAuthFromConfig(cfg *core.CliConfig, signer keysigner.Signer) ClientAu
 	if cfg == nil {
 		return ClientAuth{}
 	}
-	return ClientAuth{
-		AppID:      cfg.AppID,
-		AppSecret:  cfg.AppSecret,
-		AuthMethod: cfg.AuthMethod,
-		KeyLabel:   cfg.KeyLabel,
-		Signer:     signer,
+	ca := ClientAuth{AppID: cfg.AppID, AppSecret: cfg.AppSecret}
+	if cfg.AuthMethod == core.AuthMethodPrivateKeyJWTLocalKeyPair {
+		ca.AssertionProvider = &LocalAssertionProvider{Signer: signer, KeyLabel: cfg.KeyLabel}
 	}
+	return ca
 }
 
-// ApplyClientAssertion adds client_assertion(+type) to a token-endpoint form
-// for private_key_jwt_local_keypair and returns true. For client_secret it returns
-// false, leaving the caller to apply its own secret-based
-// authentication. audience is the assertion aud claim.
-func (c ClientAuth) ApplyClientAssertion(ctx context.Context, form url.Values, audience string) (bool, error) {
-	if c.AuthMethod != core.AuthMethodPrivateKeyJWTLocalKeyPair {
+// ApplyTokenAuth prepares client authentication for a grant. A paired assertion is
+// filled in alongside its DPoP header when the HTTP attempt is signed.
+func (c ClientAuth) ApplyTokenAuth(ctx context.Context, form url.Values, audience string, credentialType extcred.TokenType, key *dpop.Key) (paired bool, err error) {
+	if c.AssertionProvider == nil {
+		form.Set("client_secret", c.AppSecret)
 		return false, nil
 	}
-	if c.Signer == nil {
-		return false, fmt.Errorf("%s requires a key signer, but none is available on this build", c.AuthMethod)
-	}
-	var assertion string
-	var err error
-	// Imported PEM keys have no managed lifecycle or shared native keychain.
-	if file, ok := c.Signer.(*keylesshelper.FileSigner); ok {
-		assertion, err = file.SignClientAssertion(ctx, keysigner.KeyRef{Label: c.KeyLabel}, c.AppID, audience, time.Now())
-	} else {
-		assertion, err = keylesshelper.SignClientAssertionContext(ctx, c.Signer, c.KeyLabel, c.AppID, audience, time.Now())
-	}
+	request := ClientAssertionRequest{ClientID: c.AppID, Audience: audience, CredentialType: credentialType, DPoPKey: key}
+	paired, err = c.AssertionProvider.PrepareClientAssertion(ctx, form, request)
 	if err != nil {
-		if _, typed := errs.ProblemOf(err); !typed && errors.Is(err, keysigner.ErrKeyNotFound) {
-			err = errs.NewAuthenticationError(errs.SubtypeSigningKeyMissing,
-				"application signing key is missing; cannot authenticate with private-key JWT").
-				WithHint("run `lark-cli config init --private-key-jwt` in a terminal, choose the existing-app option, and enter app ID %s to re-register its signing key", c.AppID).
-				WithCause(err)
-		}
 		return false, err
 	}
 	form.Set("client_assertion_type", jwt.ClientAssertionType)
-	form.Set("client_assertion", assertion)
-	return true, nil
+	return paired, nil
+}
+
+// PrepareFormTokenRequest preserves the grant fields when refreshing a pair on retry.
+func PrepareFormTokenRequest(req *http.Request, key *dpop.Key, form url.Values, paired bool) (*http.Request, error) {
+	var body dpop.AssertionBody
+	if paired {
+		body = func(assertion string) ([]byte, error) {
+			values := maps.Clone(form)
+			values.Set("client_assertion", assertion)
+			return []byte(values.Encode()), nil
+		}
+	}
+	return dpop.PrepareTokenRequest(req, key, dpop.TokenAcquire, body)
 }

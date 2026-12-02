@@ -2,28 +2,24 @@
 // SPDX-License-Identifier: MIT
 
 // Package dpop implements the DPoP protocol primitives used by OAuth token
-// requests and Lark OpenAPI requests. Key contains only a public key and a
-// stable signer handle.
+// requests and Lark OpenAPI requests.
 package dpop
 
 import (
 	"context"
 	"crypto/ecdsa"
-	"crypto/elliptic"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math/big"
-	"net"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
 
 const (
@@ -143,37 +139,82 @@ func (c *AdjustableClock) State() ClockState {
 	return state
 }
 
-// Key is a capability to sign with an ES256/P-256 key. It stores only the
-// public key, a non-secret backend identifier, and the platform signer.
+// keyHandle implements operations on an already selected signing identity.
+type keyHandle interface {
+	signProof(context.Context, *Key, proofRequest) (string, error)
+	probeWritable(context.Context) error
+	save(context.Context, *Key) error
+	delete(context.Context, string) error
+}
+
+// Key carries the signing capability and clock for DPoP requests.
 type Key struct {
-	id            string
-	public        *ecdsa.PublicKey
-	signer        keysigner.Signer
-	provider      string
-	securityLevel keysigner.SecurityLevel
-	clock         *AdjustableClock
+	id                string
+	public            *ecdsa.PublicKey
+	handle            keyHandle
+	proofProviderName string
+	backendName       string
+	securityLevel     keysigner.SecurityLevel
+	clock             *AdjustableClock
 }
 
-func newKey(id string, public *ecdsa.PublicKey, signer keysigner.Signer, clock *AdjustableClock) *Key {
-	return newKeyWithMetadata(id, public, signer, signer.Name(), signer.SecurityLevel(), clock)
-}
-
-func newKeyWithMetadata(id string, public *ecdsa.PublicKey, signer keysigner.Signer, provider string, securityLevel keysigner.SecurityLevel, clock *AdjustableClock) *Key {
+func newLocalKey(store *KeyStore, id string, public *ecdsa.PublicKey, signer keysigner.Signer, clock *AdjustableClock) *Key {
 	return &Key{
-		id:            id,
-		public:        clonePublicKey(public),
-		signer:        signer,
-		provider:      provider,
-		securityLevel: securityLevel,
-		clock:         clock,
+		handle:            localKeyHandle{store: store, signer: signer},
+		proofProviderName: LocalKeyProviderName,
+		id:                id,
+		public:            clonePublicKey(public),
+		backendName:       signer.Name(),
+		securityLevel:     signer.SecurityLevel(),
+		clock:             clock,
 	}
+}
+
+// ProbeWritable checks the signing identity used by this key before token refresh.
+func (k *Key) ProbeWritable(ctx context.Context) error {
+	if k == nil || k.handle == nil {
+		return wrapKeyStoreProbeError(keysigner.ErrUnavailable)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err := k.handle.probeWritable(ctx)
+	if k.ProofProviderName() == AuthHelperProviderName {
+		return err
+	}
+	return wrapKeyStoreProbeError(err)
+}
+
+// Save commits the key metadata, including its current clock state.
+func (k *Key) Save(ctx context.Context) error {
+	if k == nil || k.handle == nil {
+		return errors.New("cannot store unavailable DPoP key")
+	}
+	return k.handle.save(ctx, k)
+}
+
+// Delete removes a CLI-managed key and its metadata.
+func (k *Key) Delete(ctx context.Context) error {
+	if k == nil || k.handle == nil {
+		return nil
+	}
+	return k.handle.delete(ctx, k.ID())
 }
 
 func (k *Key) ID() string {
 	if k == nil {
 		return ""
 	}
+	if h := k.authHelper(); h != nil {
+		kid, _ := h.binding()
+		return kid
+	}
 	return k.id
+}
+
+// Device certificate signing uses Terminal policy instead of a stored key handle.
+func (k *Key) MatchesKeyID(id string) bool {
+	return k.ProofProviderName() == DeviceCertProviderName || (id != "" && k.ID() == id)
 }
 
 func (k *Key) Clock() *AdjustableClock {
@@ -183,11 +224,12 @@ func (k *Key) Clock() *AdjustableClock {
 	return k.clock
 }
 
+// Provider returns the signing backend name used in key metadata.
 func (k *Key) Provider() string {
 	if k == nil {
 		return ""
 	}
-	return k.provider
+	return k.backendName
 }
 
 func (k *Key) SecurityLevel() keysigner.SecurityLevel {
@@ -198,9 +240,8 @@ func (k *Key) SecurityLevel() keysigner.SecurityLevel {
 }
 
 func (k *Key) PublicJWK() (keysigner.PublicJWK, error) {
-	if k == nil || k.public == nil || k.public.Curve != elliptic.P256() || k.public.X == nil || k.public.Y == nil ||
-		!k.public.Curve.IsOnCurve(k.public.X, k.public.Y) {
-		return keysigner.PublicJWK{}, errors.New("DPoP key is unavailable or is not P-256")
+	if k == nil || k.public == nil {
+		return keysigner.PublicJWK{}, errors.New("DPoP key is unavailable")
 	}
 	return keysigner.PublicKeyJWK(k.public)
 }
@@ -218,16 +259,17 @@ func clonePublicKey(public *ecdsa.PublicKey) *ecdsa.PublicKey {
 
 // Thumbprint computes the RFC 7638 SHA-256 JWK thumbprint.
 func (k *Key) Thumbprint() (string, error) {
+	if h := k.authHelper(); h != nil {
+		_, jkt := h.binding()
+		if jkt == "" {
+			return "", ErrBindingMismatch
+		}
+		return jkt, nil
+	}
 	if k == nil || k.public == nil {
 		return "", errors.New("DPoP key is unavailable")
 	}
 	return keysigner.PublicKeyThumbprint(k.public)
-}
-
-type proofHeader struct {
-	Typ string              `json:"typ"`
-	Alg string              `json:"alg"`
-	JWK keysigner.PublicJWK `json:"jwk"`
 }
 
 type proofClaims struct {
@@ -237,235 +279,95 @@ type proofClaims struct {
 	IAT int64  `json:"iat"`
 }
 
-// SignProof creates a one-use compact JWS.
-func (k *Key) SignProof(method, rawURL string) (string, error) {
-	return k.SignProofContext(context.Background(), method, rawURL)
+type proofRequest struct {
+	method         string
+	url            string
+	accessToken    string
+	tokenOperation TokenOperation
 }
 
-// SignProofContext creates a one-use proof while preserving request
-// cancellation through the platform signing boundary.
-func (k *Key) SignProofContext(ctx context.Context, method, rawURL string) (string, error) {
-	if k == nil || k.public == nil || k.signer == nil || k.id == "" {
+func (r proofRequest) payload(key *Key) (json.RawMessage, error) {
+	htu, err := keysigner.NormalizeHTU(r.url)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(proofClaims{JTI: uuid.NewString(), HTM: strings.ToUpper(r.method), HTU: htu, IAT: key.clock.Now().Unix()})
+}
+
+func (k *Key) signProof(ctx context.Context, request proofRequest) (string, error) {
+	if k == nil || k.handle == nil {
 		return "", errors.New("DPoP key is unavailable")
 	}
-	htu, err := NormalizeHTU(rawURL)
-	if err != nil {
-		return "", err
+	proof, err := k.handle.signProof(ctx, k, request)
+	if err != nil && k.ProofProviderName() == AuthHelperProviderName {
+		return "", authhelper.ProofError(errs.SubtypeDPoPProofFailed, err)
 	}
-	jwk, err := k.PublicJWK()
-	if err != nil {
-		return "", err
-	}
-	claims := proofClaims{
-		JTI: uuid.NewString(),
-		HTM: strings.ToUpper(method),
-		HTU: htu,
-		IAT: k.clock.Now().Unix(),
-	}
-	headerJSON, err := json.Marshal(proofHeader{Typ: "dpop+jwt", Alg: keysigner.AlgES256, JWK: jwk})
-	if err != nil {
-		return "", fmt.Errorf("encode DPoP header: %w", err)
-	}
-	claimsJSON, err := json.Marshal(claims)
-	if err != nil {
-		return "", fmt.Errorf("encode DPoP claims: %w", err)
-	}
-	encodedHeader := base64.RawURLEncoding.EncodeToString(headerJSON)
-	encodedClaims := base64.RawURLEncoding.EncodeToString(claimsJSON)
-	signingInput := encodedHeader + "." + encodedClaims
-	signature, algorithm, err := k.signer.Sign(ctx, keysigner.KeyRef{Label: k.id, Algorithm: keysigner.AlgES256}, []byte(signingInput))
-	if err != nil {
-		return "", fmt.Errorf("sign DPoP proof: %w", err)
-	}
-	if algorithm != keysigner.AlgES256 || len(signature) != 64 {
-		return "", fmt.Errorf("sign DPoP proof: signer returned algorithm %q and %d-byte signature", algorithm, len(signature))
-	}
-	return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature), nil
+	return proof, err
 }
 
-// NormalizeHTU produces the RFC 3986 form used by DPoP htu: scheme and host
-// are lowercase, default ports/query/fragment/dot segments are removed, and
-// percent encodings are canonicalized without changing path case.
-func NormalizeHTU(rawURL string) (string, error) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil {
-		return "", fmt.Errorf("invalid DPoP request URL")
+// ProofProviderName identifies the binding scheme independently of its native backend.
+func (k *Key) ProofProviderName() string {
+	if k == nil {
+		return ""
 	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("invalid DPoP request URL scheme %q", parsed.Scheme)
-	}
-	host := strings.ToLower(parsed.Hostname())
-	if host == "" {
-		return "", errors.New("invalid DPoP request URL host")
-	}
-	port := parsed.Port()
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		port = ""
-	}
-	authority := host
-	if strings.Contains(host, ":") {
-		authority = "[" + host + "]"
-	}
-	if port != "" {
-		authority = net.JoinHostPort(host, port)
-	}
-	escapedPath := parsed.EscapedPath()
-	if escapedPath == "" {
-		escapedPath = "/"
-	}
-	escapedPath, err = normalizePercentEncoding(escapedPath)
-	if err != nil {
-		return "", fmt.Errorf("invalid DPoP request URL path: %w", err)
-	}
-	escapedPath = removeDotSegments(escapedPath)
-	if escapedPath == "" {
-		escapedPath = "/"
-	}
-	return scheme + "://" + authority + escapedPath, nil
+	return k.proofProviderName
 }
 
-func normalizePercentEncoding(value string) (string, error) {
-	var out strings.Builder
-	out.Grow(len(value))
-	for i := 0; i < len(value); i++ {
-		if value[i] != '%' {
-			out.WriteByte(value[i])
-			continue
-		}
-		if i+2 >= len(value) {
-			return "", errors.New("truncated percent encoding")
-		}
-		high, okHigh := hexValue(value[i+1])
-		low, okLow := hexValue(value[i+2])
-		if !okHigh || !okLow {
-			return "", errors.New("invalid percent encoding")
-		}
-		decoded := high<<4 | low
-		if isUnreserved(decoded) {
-			out.WriteByte(decoded)
-		} else {
-			const upperHex = "0123456789ABCDEF"
-			out.WriteByte('%')
-			out.WriteByte(upperHex[decoded>>4])
-			out.WriteByte(upperHex[decoded&0x0f])
-		}
-		i += 2
-	}
-	return out.String(), nil
-}
+var ErrBindingMismatch = errors.New("DPoP key binding does not match stored token metadata")
 
-func hexValue(value byte) (byte, bool) {
-	switch {
-	case value >= '0' && value <= '9':
-		return value - '0', true
-	case value >= 'a' && value <= 'f':
-		return value - 'a' + 10, true
-	case value >= 'A' && value <= 'F':
-		return value - 'A' + 10, true
-	default:
-		return 0, false
-	}
-}
-
-func isUnreserved(value byte) bool {
-	return value >= 'a' && value <= 'z' ||
-		value >= 'A' && value <= 'Z' ||
-		value >= '0' && value <= '9' ||
-		value == '-' || value == '.' || value == '_' || value == '~'
-}
-
-// removeDotSegments implements RFC 3986 section 5.2.4 without collapsing
-// ordinary empty path segments.
-func removeDotSegments(input string) string {
-	var output string
-	for input != "" {
-		switch {
-		case strings.HasPrefix(input, "../"):
-			input = input[3:]
-		case strings.HasPrefix(input, "./"):
-			input = input[2:]
-		case strings.HasPrefix(input, "/./"):
-			input = "/" + input[3:]
-		case input == "/.":
-			input = "/"
-		case strings.HasPrefix(input, "/../"):
-			input = "/" + input[4:]
-			output = removeLastPathSegment(output)
-		case input == "/..":
-			input = "/"
-			output = removeLastPathSegment(output)
-		case input == "." || input == "..":
-			input = ""
-		default:
-			next := len(input)
-			start := 0
-			if input[0] == '/' {
-				start = 1
-			}
-			if index := strings.IndexByte(input[start:], '/'); index >= 0 {
-				next = start + index
-			}
-			output += input[:next]
-			input = input[next:]
-		}
-	}
-	return output
-}
-
-func removeLastPathSegment(path string) string {
-	if index := strings.LastIndexByte(path, '/'); index >= 0 {
-		return path[:index]
-	}
-	return ""
-}
-
-// Binding associates a token with the only key that may prove possession of it.
+// Binding associates a token with its proof provider.
 type Binding struct {
 	Token               string
 	KeyID               string
 	JKT                 string
 	KeyStoreSecureLevel keysigner.SecurityLevel
-	key                 *Key
+	// RecoverToken replaces an unavailable Helper grant and returns the context for its request.
+	RecoverToken func(ctx context.Context, cause error) (token string, binding *Binding, requestCtx context.Context, err error) `json:"-"`
+	key          *Key
 }
 
 func NewBinding(token string, key *Key) (*Binding, error) {
 	if token == "" || key == nil {
 		return nil, errors.New("DPoP binding requires a token and key")
 	}
-	jkt, err := key.Thumbprint()
-	if err != nil {
-		return nil, err
-	}
-	return &Binding{
-		Token:               token,
-		KeyID:               key.ID(),
-		JKT:                 jkt,
-		KeyStoreSecureLevel: key.SecurityLevel(),
-		key:                 key,
-	}, nil
-}
-
-func RestoreBinding(token, keyID, expectedJKT string, key *Key) (*Binding, error) {
-	binding, err := NewBinding(token, key)
-	if err != nil {
-		return nil, err
-	}
-	if keyID == "" || key.ID() != keyID || expectedJKT == "" || binding.JKT != expectedJKT {
-		return nil, errors.New("DPoP key binding does not match stored token metadata")
+	binding := &Binding{Token: token, KeyID: key.ID(), KeyStoreSecureLevel: key.SecurityLevel(), key: key}
+	if key.ProofProviderName() != DeviceCertProviderName {
+		if binding.KeyID == "" {
+			return nil, ErrBindingMismatch
+		}
+		jkt, err := key.Thumbprint()
+		if err != nil {
+			return nil, err
+		}
+		binding.JKT = jkt
 	}
 	return binding, nil
 }
 
-func (b *Binding) SignProof(method, rawURL string) (string, error) {
-	return b.SignProofContext(context.Background(), method, rawURL)
+func RestoreBinding(token, keyID, expectedJKT string, key *Key) (*Binding, error) {
+	if h := key.authHelper(); h != nil {
+		if token == "" || key.ID() != keyID {
+			return nil, ErrBindingMismatch
+		}
+		if err := h.bind(keyID, expectedJKT); err != nil {
+			return nil, err
+		}
+	}
+	binding, err := NewBinding(token, key)
+	if err != nil {
+		return nil, err
+	}
+	if key.ProofProviderName() != DeviceCertProviderName && (keyID == "" || key.ID() != keyID || expectedJKT == "" || binding.JKT != expectedJKT) {
+		return nil, ErrBindingMismatch
+	}
+	return binding, nil
 }
 
-func (b *Binding) SignProofContext(ctx context.Context, method, rawURL string) (string, error) {
-	if b == nil || b.key == nil {
+func (b *Binding) SignProof(ctx context.Context, method, rawURL string) (string, error) {
+	if b == nil || b.key == nil || b.key.handle == nil || b.Token == "" {
 		return "", errors.New("DPoP binding key is unavailable")
 	}
-	return b.key.SignProofContext(ctx, method, rawURL)
+	return b.key.signProof(ctx, proofRequest{method: method, url: rawURL, accessToken: b.Token})
 }
 
 func (b *Binding) Key() *Key {
@@ -476,7 +378,6 @@ func (b *Binding) Key() *Key {
 }
 
 type bindingContextKey struct{}
-type tokenEndpointKeyContextKey struct{}
 
 func WithBinding(ctx context.Context, binding *Binding) context.Context {
 	if ctx == nil {
@@ -485,28 +386,10 @@ func WithBinding(ctx context.Context, binding *Binding) context.Context {
 	return context.WithValue(ctx, bindingContextKey{}, binding)
 }
 
-func BindingFromContext(ctx context.Context) (*Binding, bool) {
+func BindingFromContext(ctx context.Context) *Binding {
 	if ctx == nil {
-		return nil, false
+		return nil
 	}
-	binding, ok := ctx.Value(bindingContextKey{}).(*Binding)
-	return binding, ok && binding != nil
-}
-
-// WithTokenEndpointKey marks an OAuth Token Endpoint request for proof
-// generation at the network boundary. It carries signing capability only in
-// memory and never serializes the private key.
-func WithTokenEndpointKey(ctx context.Context, key *Key) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, tokenEndpointKeyContextKey{}, key)
-}
-
-func tokenEndpointKeyFromContext(ctx context.Context) (*Key, bool) {
-	if ctx == nil {
-		return nil, false
-	}
-	key, ok := ctx.Value(tokenEndpointKeyContextKey{}).(*Key)
-	return key, ok && key != nil
+	binding, _ := ctx.Value(bindingContextKey{}).(*Binding)
+	return binding
 }

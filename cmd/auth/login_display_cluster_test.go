@@ -6,13 +6,13 @@ package auth
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
+	"errors"
 	"strings"
 	"testing"
 
 	keyring "github.com/zalando/go-keyring"
 
+	"github.com/larksuite/cli/errs"
 	larkauth "github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/core"
@@ -488,40 +488,37 @@ func TestAuthLoginRun_MissingRequestedScopeAlignsWithLoginSuccess(t *testing.T) 
 	}
 }
 
-func TestAuthLoginRun_DeviceCodeTokenNilCleansScopeCache(t *testing.T) {
-	keyring.MockInit()
+func TestAuthLoginRun_DeviceCodeUserInfoFailureCleansScopeCache(t *testing.T) {
 	setupLoginConfigDir(t)
 
-	if err := saveLoginRequestedScope("device-code", "im:message:send"); err != nil {
-		t.Fatalf("saveLoginRequestedScope() error = %v", err)
+	if err := saveLoginScopeCache("device-code", loginScopeCacheRecord{RequestedScope: "im:message:send"}); err != nil {
+		t.Fatalf("saveLoginScopeCache() error = %v", err)
 	}
 
-	original := pollDeviceToken
-	t.Cleanup(func() { pollDeviceToken = original })
-	pollDeviceToken = func(ctx context.Context, httpClient *http.Client, ca larkauth.ClientAuth, brand core.LarkBrand, deviceCode string, interval, expiresIn int, errOut io.Writer) (*larkauth.DeviceFlowResult, error) {
-		return &larkauth.DeviceFlowResult{OK: true, Token: nil}, nil
-	}
-
-	f, _, _, _ := cmdutil.TestFactory(t, &core.CliConfig{
+	f, _, _, reg := cmdutil.TestFactory(t, &core.CliConfig{
 		ProfileName: "default",
 		AppID:       "cli_test",
 		AppSecret:   "secret",
 		Brand:       core.BrandFeishu,
 	})
+	reg.Register(&httpmock.Stub{
+		Method: "POST",
+		URL:    core.OAuthTokenV3Path,
+		Body:   map[string]string{"access_token": "user-access-token", "refresh_token": "refresh-token"},
+	})
+	userInfoErr := errors.New("user info unavailable")
+	reg.Register(&httpmock.Stub{Method: "GET", URL: larkauth.PathUserInfoV1, Error: userInfoErr})
 
 	err := authLoginRun(&LoginOptions{
 		Factory:    f,
 		Ctx:        context.Background(),
 		DeviceCode: "device-code",
 	}, builtinResolver(t))
-	if err == nil {
-		t.Fatal("expected error for nil token")
+	if p, ok := errs.ProblemOf(err); !ok || p.Category != errs.CategoryAuthentication || !errors.Is(err, userInfoErr) {
+		t.Fatalf("error = %v, want authentication error caused by user info failure", err)
 	}
-	if !strings.Contains(err.Error(), "authorization succeeded but no token returned") {
-		t.Fatalf("error = %v, want nil token error", err)
-	}
-	if got, err := loadLoginRequestedScope("device-code"); err != nil || got != "" {
-		t.Fatalf("loadLoginRequestedScope() after nil token = (%q, %v), want empty", got, err)
+	if got, err := loadLoginScopeCache("device-code"); err != nil || got.RequestedScope != "" {
+		t.Fatalf("loadLoginScopeCache() after user info failure = (%q, %v), want empty", got, err)
 	}
 }
 

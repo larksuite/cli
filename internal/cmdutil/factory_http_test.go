@@ -14,6 +14,7 @@ import (
 	"github.com/larksuite/cli/errs"
 	exttransport "github.com/larksuite/cli/extension/transport"
 	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/credential"
 	testurlrewrite "github.com/larksuite/cli/internal/testutil/urlrewrite"
 	internaltransport "github.com/larksuite/cli/internal/transport"
 )
@@ -242,6 +243,7 @@ func TestSafeRedirectPolicyAllowsBodylessCrossOriginGetAndStripsCredentials(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
+	redirect = redirect.WithContext(credential.WithClientAssertionProvider(redirect.Context(), "local-key"))
 	for _, header := range []string{"Authorization", "X-Lark-MCP-UAT", "X-Lark-MCP-TAT"} {
 		redirect.Header.Set(header, "secret")
 	}
@@ -253,6 +255,9 @@ func TestSafeRedirectPolicyAllowsBodylessCrossOriginGetAndStripsCredentials(t *t
 		if got := redirect.Header.Get(header); got != "" {
 			t.Fatalf("redirect retained %s=%q", header, got)
 		}
+	}
+	if got := credential.ClientAssertionProviderFromContext(redirect.Context()); got != "" {
+		t.Fatalf("redirect retained the assertion provider %q", got)
 	}
 }
 

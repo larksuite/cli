@@ -126,6 +126,7 @@ func TestBuildAPIError_ExitCodeMatrix(t *testing.T) {
 		{"99991400 rate_limit", 99991400, errs.CategoryAPI, errs.SubtypeRateLimit, 1, "APIError"},
 		{"99991661 token_missing", 99991661, errs.CategoryAuthentication, errs.SubtypeTokenMissing, 3, "AuthenticationError"},
 		{"21000 challenge_required", 21000, errs.CategoryPolicy, errs.Subtype("challenge_required"), 6, "SecurityPolicyError"},
+		{"21002 client assertion challenge", 21002, errs.CategoryPolicy, errs.SubtypeChallengeRequired, 6, "SecurityPolicyError"},
 		{"unknown code 999999", 999999, errs.CategoryAPI, errs.SubtypeUnknown, 1, "APIError"},
 	}
 	for _, tc := range cases {
@@ -1215,8 +1216,7 @@ func TestBuildAPIError_SecurityPolicyHintFallsBackToCliHint(t *testing.T) {
 }
 
 // TestBuildAPIError_SecurityPolicyDropsNonHTTPSChallenge pins that an
-// untrusted challenge_url (non-https) is dropped — same policy as
-// internal/auth/transport.go isValidChallengeURL.
+// untrusted challenge_url (non-https) is dropped.
 func TestBuildAPIError_SecurityPolicyDropsNonHTTPSChallenge(t *testing.T) {
 	cases := []string{
 		"http://attacker.example.com/challenge",

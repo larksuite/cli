@@ -54,7 +54,7 @@ func transportTestBinding(t *testing.T) (*Binding, *transportTestSigner) {
 		t.Fatal(err)
 	}
 	signer := &transportTestSigner{Signer: newTestStoreSigner("injected", keysigner.SecurityLevelL3), key: private}
-	key := newKey("transport-test-key", &private.PublicKey, signer, NewClock(nil))
+	key := newLocalKey(nil, "transport-test-key", &private.PublicKey, signer, NewClock(nil))
 	binding, err := NewBinding("fixture-token", key)
 	if err != nil {
 		t.Fatal(err)
@@ -121,6 +121,9 @@ func TestTransportSignsBoundRequestsRegardlessOfDestination(t *testing.T) {
 				t.Fatal(err)
 			}
 			resp.Body.Close()
+			if tc.bound && (resp.Request == nil || resp.Request.Header.Get("Authorization") != tc.wantAuth) {
+				t.Fatal("response lost the authorization used for the resource request")
+			}
 			if calls != 1 || !reflect.DeepEqual(req.Header, original) {
 				t.Fatal("transport changed original headers or forwarded more than once")
 			}

@@ -202,9 +202,7 @@ func (ab *authBridge) handleLogin(w http.ResponseWriter, r *http.Request, body [
 	ab.logger.Printf("AUTH_BRIDGE_LOGIN_SCOPE scope_count=%d domains=%v client=%s",
 		len(strings.Fields(scope)), req.Domains, clientID)
 
-	authResp, err := larkauth.RequestDeviceAuthorization(
-		r.Context(), ab.httpCl, larkauth.ClientAuthFromConfig(&ab.config, ab.signer), ab.config.Brand, scope, io.Discard,
-	)
+	authResp, err := ab.deviceFlow().Authorize(r.Context(), scope)
 	if err != nil {
 		jsonError(w, http.StatusBadGateway, "device authorization failed: "+err.Error())
 		ab.logger.Printf("AUTH_BRIDGE_ERROR action=login error=%q", err.Error())
@@ -223,6 +221,16 @@ func (ab *authBridge) handleLogin(w http.ResponseWriter, r *http.Request, body [
 		"interval":         authResp.Interval,
 	}
 	jsonOK(w, resp)
+}
+
+func (ab *authBridge) deviceFlow() larkauth.DeviceFlow {
+	return larkauth.DeviceFlow{
+		HTTPClient: ab.httpCl,
+		ClientAuth: larkauth.ClientAuthFromConfig(&ab.config, ab.signer),
+		Brand:      ab.config.Brand,
+		DPoPMode:   ab.config.DPoPMode,
+		ErrOut:     io.Discard,
+	}
 }
 
 // handlePoll polls the device-flow token endpoint.
@@ -253,10 +261,9 @@ func (ab *authBridge) handlePoll(w http.ResponseWriter, r *http.Request, body []
 		ab.mu.Unlock()
 	}()
 
-	result, err := larkauth.PollDeviceTokenWithMode(
-		ctx, ab.httpCl, larkauth.ClientAuthFromConfig(&ab.config, ab.signer), ab.config.Brand,
-		req.DeviceCode, 5, 600, io.Discard, ab.config.DPoPMode,
-	)
+	result, err := ab.deviceFlow().PollToken(ctx, larkauth.DeviceAuthResponse{
+		DeviceCode: req.DeviceCode, Interval: 5, ExpiresIn: 600,
+	})
 	if err != nil {
 		jsonError(w, http.StatusBadGateway, "token polling failed: "+err.Error())
 		ab.logger.Printf("AUTH_BRIDGE_ERROR action=poll device_code_prefix=%s error=%q",
@@ -286,7 +293,6 @@ func (ab *authBridge) handlePoll(w http.ResponseWriter, r *http.Request, body []
 		jsonError(w, http.StatusInternalServerError, "token response was nil")
 		return
 	}
-	keyStore := dpop.NewKeyStore(nil)
 
 	now := time.Now().UnixMilli()
 	if result.Token.DPoP != nil {
@@ -303,19 +309,13 @@ func (ab *authBridge) handlePoll(w http.ResponseWriter, r *http.Request, body []
 		TokenType:        larkauth.StoredTokenTypeBearer,
 	}
 	if result.Token.DPoP != nil {
-		storedToken.TokenType = larkauth.StoredTokenTypeDPoP
-		storedToken.DPoPKeyID = result.Token.DPoP.KeyID
-		storedToken.DPoPJKT = result.Token.DPoP.JKT
-		storedToken.DPoPKeySecurityLevel = string(result.Token.DPoP.KeyStoreSecureLevel)
-		clockState := result.Token.DPoP.Key().Clock().State()
-		storedToken.ClockOffsetMs = clockState.OffsetMillis
-		storedToken.ClockSyncedAtMs = clockState.SyncedAtMillis
+		storedToken.SetDPoPBinding(result.Token.DPoP)
 	}
 
 	ep := core.ResolveEndpoints(ab.config.Brand)
 	openID, userName, err := fetchUserInfoDirect(ctx, ab.httpCl, ep.Open, result.Token.AccessToken, result.Token.DPoP)
 	if err != nil {
-		err = cleanupAuthBridgeDPoPKey(ctx, keyStore, result.Token.DPoP, err)
+		err = cleanupAuthBridgeDPoPKey(ctx, result.Token.DPoP, err)
 		ab.logger.Printf("AUTH_BRIDGE_WARN action=user_info error=%q", err.Error())
 		jsonError(w, http.StatusBadGateway, "login succeeded but failed to get user info: "+err.Error())
 		return
@@ -325,20 +325,20 @@ func (ab *authBridge) handlePoll(w http.ResponseWriter, r *http.Request, body []
 	// The platform already owns the non-exportable key so it can sign the first
 	// resource request. Commit only its public metadata after user_info.
 	if result.Token.DPoP != nil {
-		if err := keyStore.SaveContext(ctx, result.Token.DPoP.Key()); err != nil {
-			err = cleanupAuthBridgeDPoPKey(ctx, keyStore, result.Token.DPoP, err)
+		if err := result.Token.DPoP.Key().Save(ctx); err != nil {
+			err = cleanupAuthBridgeDPoPKey(ctx, result.Token.DPoP, err)
 			jsonError(w, http.StatusInternalServerError, "failed to store DPoP key: "+err.Error())
 			return
 		}
 	}
 	if err := larkauth.SetStoredToken(storedToken); err != nil {
-		err = cleanupAuthBridgeDPoPKey(ctx, keyStore, result.Token.DPoP, err)
+		err = cleanupAuthBridgeDPoPKey(ctx, result.Token.DPoP, err)
 		jsonError(w, http.StatusInternalServerError, "failed to store token: "+err.Error())
 		return
 	}
 
 	if err := addUserToConfig(ab.config.AppID, openID, userName); err != nil {
-		if storedToken.DPoPKeyID != "" {
+		if result.Token.DPoP != nil {
 			if cleanupErr := larkauth.RemoveStoredToken(ab.config.AppID, openID); cleanupErr != nil {
 				err = fmt.Errorf("sync login profile and roll back stored token: %w", errors.Join(err, cleanupErr))
 			}
@@ -368,7 +368,7 @@ func (ab *authBridge) handlePoll(w http.ResponseWriter, r *http.Request, body []
 	jsonOK(w, resp)
 }
 
-func cleanupAuthBridgeDPoPKey(ctx context.Context, store *dpop.KeyStore, binding *dpop.Binding, cause error) error {
+func cleanupAuthBridgeDPoPKey(ctx context.Context, binding *dpop.Binding, cause error) error {
 	if binding == nil {
 		return cause
 	}
@@ -376,7 +376,7 @@ func cleanupAuthBridgeDPoPKey(ctx context.Context, store *dpop.KeyStore, binding
 	if ctx != nil {
 		cleanupCtx = context.WithoutCancel(ctx)
 	}
-	if cleanupErr := store.DeleteKeyContext(cleanupCtx, binding.Key()); cleanupErr != nil {
+	if cleanupErr := binding.Key().Delete(cleanupCtx); cleanupErr != nil {
 		return fmt.Errorf("clean up uncommitted DPoP key: %w", errors.Join(cause, cleanupErr))
 	}
 	return cause
@@ -460,7 +460,7 @@ func (ab *authBridge) resolveUserTokenByClient(ctx context.Context, clientName s
 
 	ab.logger.Printf("AUTH_BRIDGE_RESOLVE client=%s feishu=%s", clientName, openID)
 
-	opts := larkauth.NewUATCallOptions(&ab.config, nil, ab.signer)
+	opts := larkauth.NewUATCallOptions(&ab.config, nil, ab.signer, nil)
 	opts.UserOpenId = openID
 	token, err := larkauth.GetValidAccessToken(ctx, ab.httpCl, opts)
 	if err != nil {

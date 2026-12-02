@@ -131,6 +131,48 @@ interactive config init; it does not create a new app, fall back to
 unavailable, or corrupt signers retain their
 existing errors rather than being treated as lost keys.
 
+Device authorization sends only the ASI from a Helper pair. A token grant uses
+the ASI and DPoP proof from the same Helper response. An incompatible provider selection returns `config/invalid_config`
+before the OAuth request. Failure to prepare the pair returns
+`authentication/client_assertion_failed` and preserves the underlying cause.
+
+Each Helper connection must receive a valid `running` heartbeat before requesting a proof.
+The CLI reports Helper business errors, malformed replies and failures during proof issuance immediately.
+On first acquisition a local IPC outage allows the next configured enterprise provider.
+When every candidate is unavailable, the CLI warns and tries ordinary application authentication once.
+An initial `config init` can also verify the application with an ordinary token request if
+Terminal discovery is unavailable. The warning identifies the failed lookup and the profile
+is saved only after that request succeeds.
+
+For an existing Bearer UAT, the CLI tries to bind a new token with an available
+enterprise proof provider and the stored refresh token, even while the access
+token is valid. Ordinary authentication follows the first-acquisition fallback
+rules above. A binding change without a refresh token requires user authorization.
+
+If a previously selected Helper is unreachable, the CLI queries Terminal again. An allowed
+device certificate requires a new grant, and an explicitly empty policy permits ordinary
+authentication. A Helper-only policy returns the original IPC error and sandbox recovery hint.
+A resource request uses the replacement token and its associated proof only after the grant
+succeeds. A Token Endpoint `21001` stops the flow and preserves the server's code and guidance.
+
+A pending device login and a Helper-bound UAT record the selected endpoint's
+fingerprint. The CLI uses it to select the same endpoint from the current Terminal
+configuration when several Helpers are listed. Older records without a fingerprint
+use the first configured Helper for the platform.
+
+OpenAPI code `21000` maps to `policy/challenge_required` and `21001` maps
+to `policy/access_denied`. For `21002`, the CLI preserves the server's explicit
+`challenge_required` or `access_denied` subtype. A missing or unrecognized
+subtype defaults to `challenge_required`. The challenge URL is optional for either subtype.
+For either subtype of OpenAPI `21002`, the CLI can reissue a local grant for the
+same identity and retry the resource request once. A second `21002` is returned
+with the server's guidance. An externally supplied token or a streaming request
+body that cannot be read again returns the first policy error.
+
+`authentication/device_cert_unavailable` means the CLI could not restore a
+device-certificate binding because its issuer CN or SAN selection policy is
+missing or invalid.
+
 Client Assertion public-key rejections use the following classifications in
 registration and the shared API classifier (also used by tenant-token requests).
 All seven codes are non-retryable; registration polling stops when one is received.

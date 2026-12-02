@@ -7,16 +7,22 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,8 +33,10 @@ import (
 	"github.com/larksuite/cli/internal/auth/jwt"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
-	"github.com/larksuite/cli/internal/keychain"
 	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/vfs"
+	"github.com/stretchr/testify/require"
+	"github.com/zalando/go-keyring"
 )
 
 var invalidProofTATResponse = `{"code":` + strconv.Itoa(dpop.ClockSkewErrorCode) + `,"error":"` + dpop.InvalidProofOAuthError + `"}`
@@ -90,7 +98,7 @@ func newTATDPoPStore(t *testing.T) *dpop.KeyStore {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dpop.NewKeyStoreWithSigner(tatDPoPMetadata{}, signer)
+	return dpop.NewKeyStore(tatDPoPMetadata{}, signer)
 }
 
 type tatTestSigner struct {
@@ -182,15 +190,15 @@ func privateKeyJWTTestClient(t *testing.T) auth.ClientAuth {
 	if _, err := signer.EnsureKey(context.Background(), keysigner.KeyRef{Label: label}); err != nil {
 		t.Fatal(err)
 	}
-	return auth.ClientAuth{AppID: "cli_app", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair, Signer: signer, KeyLabel: label}
+	return auth.ClientAuth{AppID: "cli_app", AssertionProvider: &auth.LocalAssertionProvider{Signer: signer, KeyLabel: label}}
 }
 
 func TestFetchTATRequiresValidSignerBeforeHTTP(t *testing.T) {
 	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 	rt := &stubRoundTripper{}
 	_, err := FetchTAT(context.Background(), &http.Client{Transport: rt}, core.BrandFeishu, auth.ClientAuth{
-		AppID: "cli_app", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair, KeyLabel: "key",
-	}, core.DPoPModeDisabled)
+		AppID: "cli_app", AssertionProvider: &auth.LocalAssertionProvider{KeyLabel: "key"},
+	}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil || rt.gotReq != nil {
 		t.Fatal("missing signer must fail before the token request")
 	}
@@ -208,7 +216,7 @@ func TestFetchTATPrivateKeyJWTErrorResponse(t *testing.T) {
 		{http.StatusOK, strings.Repeat(" ", 1<<20) + `{"access_token":"too-large","expires_in":120}`, ""},
 	} {
 		rt := &stubRoundTripper{respCode: tc.status, respBody: tc.body}
-		token, err := FetchTAT(context.Background(), &http.Client{Transport: rt}, core.BrandFeishu, privateKeyJWTTestClient(t), core.DPoPModeDisabled)
+		token, err := FetchTAT(context.Background(), &http.Client{Transport: rt}, core.BrandFeishu, privateKeyJWTTestClient(t), core.DPoPModeDisabled, nil, "", nil)
 		if token != nil || err == nil {
 			t.Fatalf("HTTP %d accepted an error response", tc.status)
 		}
@@ -247,10 +255,11 @@ func TestFetchTATApplicationSigningFailureDoesNotFallBack(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ca := privateKeyJWTTestClient(t)
-			app := &failFirstTATAssertionSigner{Signer: ca.Signer, err: tc.err}
-			ca.Signer = app
+			local := ca.AssertionProvider.(*auth.LocalAssertionProvider)
+			app := &failFirstTATAssertionSigner{Signer: local.Signer, err: tc.err}
+			local.Signer = app
 			proof := newTATTestSigner()
-			store := dpop.NewKeyStoreWithSigner(tatDPoPMetadata{}, proof)
+			store := dpop.NewKeyStore(tatDPoPMetadata{}, proof)
 			heartbeats, tokenCalls := 0, 0
 			client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				body := fmt.Sprintf(`{"code":0,"data":{"now":"%d"}}`, time.Now().Unix())
@@ -264,7 +273,7 @@ func TestFetchTATApplicationSigningFailureDoesNotFallBack(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}
-			token, err := fetchTAT(context.Background(), client, core.BrandFeishu, ca, core.DPoPModePreferred, store)
+			token, err := fetchTAT(context.Background(), client, core.BrandFeishu, ca, core.DPoPModePreferred, auth.ProofProviderConfig{}, store)
 			if token != nil || !errors.Is(err, tc.err) || app.calls != 1 || tokenCalls != 0 || heartbeats != 1 {
 				t.Fatalf("application failure = (%+v, %v), assertion signs=%d, token calls=%d, heartbeats=%d; want original failure, one sign, zero token calls, one heartbeat", token, err, app.calls, tokenCalls, heartbeats)
 			}
@@ -301,7 +310,8 @@ func TestFetchTATPrivateKeyJWTLocalKeyPairWithDPoP(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ca := privateKeyJWTTestClient(t)
 			ca.AppSecret = "must-not-send"
-			public, err := ca.Signer.PublicKey(context.Background(), keysigner.KeyRef{Label: ca.KeyLabel})
+			local := ca.AssertionProvider.(*auth.LocalAssertionProvider)
+			public, err := local.Signer.PublicKey(context.Background(), keysigner.KeyRef{Label: local.KeyLabel})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -309,7 +319,7 @@ func TestFetchTATPrivateKeyJWTLocalKeyPairWithDPoP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := dpop.NewKeyStoreWithSigner(tatDPoPMetadata{}, newTATTestSigner())
+			store := dpop.NewKeyStore(tatDPoPMetadata{}, newTATTestSigner())
 			calls := 0
 			seen := map[string]bool{}
 			client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -367,7 +377,7 @@ func TestFetchTATPrivateKeyJWTLocalKeyPairWithDPoP(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}
-			token, err := fetchTAT(context.Background(), client, core.BrandFeishu, ca, tc.mode, store)
+			token, err := fetchTAT(context.Background(), client, core.BrandFeishu, ca, tc.mode, auth.ProofProviderConfig{}, store)
 			if err != nil || token == nil || token.AccessToken != "tenant-token" || token.ExpiresIn != 120 {
 				t.Fatalf("TAT = (%+v, %v)", token, err)
 			}
@@ -393,39 +403,72 @@ func TestFetchTATPrivateKeyJWTLocalKeyPairWithDPoP(t *testing.T) {
 	}
 }
 
-func TestDefaultTokenProviderPrivateKeyJWTLocalKeyPairCachesActualExpiry(t *testing.T) {
-	clientAuth := privateKeyJWTTestClient(t)
-	config := &core.MultiAppConfig{Apps: []core.AppConfig{{AppId: "cli-pkjwt-cache", Brand: core.BrandFeishu, AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair,
-		KeyRef: &core.KeyRef{Source: core.KeySourceTEE, ID: clientAuth.KeyLabel, Provider: keysigner.MacOSKeychainSignerName}, DPoPMode: core.DPoPModeDisabled}}}
-	if err := core.SaveMultiAppConfig(config); err != nil {
-		t.Fatal(err)
-	}
-	account := NewDefaultAccountProvider(func() keychain.KeychainAccess { return &tenantTokenStoreKeychain{} }, "", core.ProfileFromConfig)
-	calls := 0
-	client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		calls++
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"access_token":"tat-%d","expires_in":120,"token_type":"Bearer"}`, calls))), Request: req}, nil
-	})}
-	provider := NewDefaultTokenProvider(account, func() (*http.Client, error) { return client, nil }, io.Discard)
-	provider.resolveSigner = func(cfg *core.CliConfig) (keysigner.Signer, error) {
-		if cfg.AuthMethod != core.AuthMethodPrivateKeyJWTLocalKeyPair || cfg.KeyLabel != clientAuth.KeyLabel || cfg.DPoPMode != core.DPoPModeDisabled || cfg.CredentialSource != core.CredentialSourceLocal {
-			t.Fatal("configuration lost authentication or DPoP fields")
-		}
-		return clientAuth.Signer, nil
-	}
-	now := time.Now()
-	provider.timeNow = func() time.Time { return now }
-	for _, want := range []string{"tat-1", "tat-1", "tat-2"} {
-		if want == "tat-2" {
-			now = now.Add(121 * time.Second)
-		}
-		got, err := provider.ResolveToken(context.Background(), TokenSpec{Type: TokenTypeTAT})
-		if err != nil || got == nil || got.Token != want {
-			t.Fatalf("cached TAT = (%+v,%v), want %s", got, err, want)
-		}
-	}
-	if calls != 2 {
-		t.Fatalf("calls=%d, want 2", calls)
+func TestDefaultTokenProviderPrivateKeyJWTSkipsTerminal(t *testing.T) {
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
+	t.Setenv("LARKSUITE_CLI_DATA_DIR", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(private)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "app.pem")
+	require.NoError(t, vfs.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600))
+	const appID, user = "cli-keyless", "test-user"
+	require.NoError(t, core.SaveMultiAppConfig(&core.MultiAppConfig{Apps: []core.AppConfig{{
+		AppId: appID, Brand: core.BrandFeishu, AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair,
+		KeyRef: &core.KeyRef{Source: core.KeySourceFile, ID: path}, DPoPMode: core.DPoPModeDisabled,
+		AppSecret: core.SecretInput{Ref: &core.SecretRef{Source: "file", ID: filepath.Join(t.TempDir(), "unused-secret")}},
+		Users:     []core.AppUser{{UserOpenId: user}},
+	}}}))
+	for _, kind := range []TokenType{TokenTypeTAT, TokenTypeUAT} {
+		t.Run(string(kind), func(t *testing.T) {
+			if kind == TokenTypeUAT {
+				if runtime.GOOS == "windows" {
+					t.Skip("Windows UAT storage uses the host registry")
+				}
+				keyring.MockInit()
+				now := time.Now()
+				require.NoError(t, auth.SetStoredToken(&auth.StoredUAToken{
+					AppId: appID, UserOpenId: user, AccessToken: "old-access", RefreshToken: "old-refresh",
+					ExpiresAt: now.Add(-time.Minute).UnixMilli(), RefreshExpiresAt: now.Add(time.Hour).UnixMilli(),
+				}))
+			}
+			rt := &stubRoundTripper{respCode: 200, respBody: `{"access_token":"new-access","expires_in":7200,"token_type":"Bearer"}`}
+			var requests []string
+			client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requests = append(requests, req.URL.Path)
+				return rt.RoundTrip(req)
+			})}
+			account := NewDefaultAccountProvider(nil, "", core.ProfileFromConfig)
+			provider := NewDefaultTokenProvider(account, func() (*http.Client, error) { return client, nil }, io.Discard)
+			result, err := provider.ResolveToken(context.Background(), TokenSpec{Type: kind})
+			require.NoError(t, err)
+			require.Equal(t, "new-access", result.Token)
+			require.Equal(t, []string{core.OAuthTokenV3Path}, requests)
+
+			fields := make(map[string]string)
+			if kind == TokenTypeTAT {
+				require.Equal(t, dpop.LocalKeyProviderName, result.ClientAssertionProvider)
+				form, err := url.ParseQuery(rt.gotBody)
+				require.NoError(t, err)
+				for name := range form {
+					fields[name] = form.Get(name)
+				}
+				require.Equal(t, jwt.GrantTypeJWTBearer, fields["grant_type"])
+			} else {
+				require.NoError(t, json.Unmarshal([]byte(rt.gotBody), &fields))
+				require.Equal(t, "refresh_token", fields["grant_type"])
+				require.Equal(t, "old-refresh", fields["refresh_token"])
+			}
+			require.NotContains(t, fields, "client_secret")
+			require.Equal(t, jwt.ClientAssertionType, fields["client_assertion_type"])
+			parts := strings.Split(fields["client_assertion"], ".")
+			require.Len(t, parts, 3)
+			signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+			require.NoError(t, err)
+			require.True(t, ed25519.Verify(public, []byte(parts[0]+"."+parts[1]), signature))
+		})
 	}
 }
 
@@ -437,7 +480,7 @@ func TestFetchTAT_Success(t *testing.T) {
 	}
 	hc := &http.Client{Transport: rt}
 
-	token, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+	token, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -476,7 +519,7 @@ func TestFetchTATDPoPPolicyAndKeyLifetime(t *testing.T) {
 			t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 			signer := newTATTestSigner()
 			signer.probeErr = keysigner.ErrUnlockRequired
-			store := dpop.NewKeyStoreWithSigner(tatDPoPMetadata{}, signer)
+			store := dpop.NewKeyStore(tatDPoPMetadata{}, signer)
 			var heartbeatCalls, tokenCalls int
 			client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				body := tc.heartbeat
@@ -509,7 +552,7 @@ func TestFetchTATDPoPPolicyAndKeyLifetime(t *testing.T) {
 			})}
 
 			token, err := fetchTAT(context.Background(), client, core.BrandFeishu,
-				auth.ClientAuth{AppID: "cli-dpop", AppSecret: "secret"}, tc.mode, store)
+				auth.ClientAuth{AppID: "cli-dpop", AppSecret: "secret"}, tc.mode, auth.ProofProviderConfig{}, store)
 			if tc.wantErrSubtype != "" {
 				problem, ok := errs.ProblemOf(err)
 				if token != nil || !ok || problem.Subtype != tc.wantErrSubtype || tokenCalls != 0 {
@@ -525,7 +568,7 @@ func TestFetchTATDPoPPolicyAndKeyLifetime(t *testing.T) {
 				t.Fatal("clock synchronization warning was lost")
 			}
 			keyID := tatDPoPKeyID(core.BrandFeishu, "cli-dpop") + "-" + signer.Name()
-			_, loadErr := store.LoadContext(context.Background(), keyID)
+			_, loadErr := store.Load(context.Background(), keyID)
 			if tc.wantDPoP && loadErr != nil {
 				t.Fatalf("committed DPoP key was not retained: %v", loadErr)
 			}
@@ -538,11 +581,11 @@ func TestFetchTATDPoPPolicyAndKeyLifetime(t *testing.T) {
 
 func TestRequestTATRecoversClockOnceAndRejectsBindingDowngrade(t *testing.T) {
 	store := newTATDPoPStore(t)
-	key, err := store.EnsureContext(context.Background(), "clock-recovery")
+	key, err := store.Ensure(context.Background(), "clock-recovery")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveContext(context.Background(), key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	serverTime := time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat)
@@ -562,7 +605,7 @@ func TestRequestTATRecoversClockOnceAndRejectsBindingDowngrade(t *testing.T) {
 		}, nil
 	})}
 	token, err := requestTAT(context.Background(), client, core.BrandFeishu,
-		auth.ClientAuth{AppID: "cli-dpop", AppSecret: "secret"}, key, store, nil, false, 0)
+		auth.ClientAuth{AppID: "cli-dpop", AppSecret: "secret"}, key, nil, false, 0)
 	if err != nil || token == nil || token.DPoP == nil || len(proofs) != 2 ||
 		proofs[0] == "" || proofs[0] == proofs[1] || key.Clock().State().SyncedAtMillis == 0 {
 		t.Fatalf("clock recovery = (%+v, %v), proofs=%d state=%+v", token, err, len(proofs), key.Clock().State())
@@ -584,7 +627,7 @@ func TestRequestTATRecoversClockOnceAndRejectsBindingDowngrade(t *testing.T) {
 					Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}
 			token, err := requestTAT(context.Background(), client, core.BrandFeishu,
-				auth.ClientAuth{AppID: "cli-dpop", AppSecret: "secret"}, tc.key, store, nil, false, 0)
+				auth.ClientAuth{AppID: "cli-dpop", AppSecret: "secret"}, tc.key, nil, false, 0)
 			problem, ok := errs.ProblemOf(err)
 			if token != nil || !ok || problem.Subtype != tc.subtype {
 				t.Fatalf("requestTAT() = (%+v, %v), want %s", token, err, tc.subtype)
@@ -618,7 +661,7 @@ func TestFetchTATAcceptsBearerTokenTypeInPreferred(t *testing.T) {
 		}, nil
 	})}
 
-	token, err := fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "server-bearer", AppSecret: "secret"}, core.DPoPModePreferred, store)
+	token, err := fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "server-bearer", AppSecret: "secret"}, core.DPoPModePreferred, auth.ProofProviderConfig{}, store)
 	if err != nil || token == nil || token.AccessToken != "bearer-token" || token.DPoP != nil || token.proofFallback {
 		t.Fatalf("fetchTAT server Bearer downgrade = (%+v, %v)", token, err)
 	}
@@ -626,7 +669,7 @@ func TestFetchTATAcceptsBearerTokenTypeInPreferred(t *testing.T) {
 		t.Fatalf("requests: heartbeat=%d token=%d", heartbeatCalls, tokenCalls)
 	}
 	keyID := tatDPoPKeyID(core.BrandFeishu, "server-bearer") + "-" + keysigner.SoftwareSignerName
-	if _, err := store.LoadContext(context.Background(), keyID); !errors.Is(err, dpop.ErrKeyNotFound) {
+	if _, err := store.Load(context.Background(), keyID); !errors.Is(err, dpop.ErrKeyNotFound) {
 		t.Fatalf("uncommitted key was retained after Bearer downgrade: %v", err)
 	}
 }
@@ -646,7 +689,7 @@ func TestFetchTATLocalFailureBeforeRequestFallsBack(t *testing.T) {
 			signer := newTATTestSigner()
 			signer.signErr = tc.signErr
 			signer.deleteErr = tc.deleteErr
-			store := dpop.NewKeyStoreWithSigner(tatDPoPMetadata{}, signer)
+			store := dpop.NewKeyStore(tatDPoPMetadata{}, signer)
 			tokenCalls := 0
 			client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				body := `{"code":0,"data":{"now":"` + strconv.FormatInt(time.Now().Unix(), 10) + `"}}`
@@ -666,22 +709,23 @@ func TestFetchTATLocalFailureBeforeRequestFallsBack(t *testing.T) {
 			})}
 
 			if tc.deleteErr != nil {
-				key, _, err := store.PrepareReplaceableContext(context.Background(), tatDPoPKeyID(core.BrandFeishu, "proof-failure"))
+				provider := dpop.NewLocalKeyProvider(store)
+				key, _, err := provider.GenerateDPoPKey(context.Background(), tatDPoPKeyID(core.BrandFeishu, "proof-failure"))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := store.Save(key); err != nil {
+				if err := key.Save(context.Background()); err != nil {
 					t.Fatal(err)
 				}
 				delete(signer.keys, key.ID())
-				_, err = fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "proof-failure", AppSecret: "secret"}, core.DPoPModeRequired, store)
+				_, err = fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "proof-failure", AppSecret: "secret"}, core.DPoPModeRequired, auth.ProofProviderConfig{}, store)
 				problem, ok := errs.ProblemOf(err)
 				if !ok || problem.Subtype != errs.SubtypeDPoPKeyMissing || !errors.Is(err, tc.deleteErr) ||
 					problem.Hint == "" || strings.Contains(problem.Hint, "auth login") || tokenCalls != 0 {
 					t.Fatalf("required failure = %v, token calls = %d", err, tokenCalls)
 				}
 			}
-			token, err := fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "proof-failure", AppSecret: "secret"}, core.DPoPModePreferred, store)
+			token, err := fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "proof-failure", AppSecret: "secret"}, core.DPoPModePreferred, auth.ProofProviderConfig{}, store)
 			if err != nil || token == nil || token.AccessToken != "bearer-token" || token.DPoP != nil || token.proofFallback || token.localDPoPFallbackErr == nil {
 				t.Fatalf("fetchTAT proof failure fallback = (%+v, %v)", token, err)
 			}
@@ -702,7 +746,7 @@ func TestFetchTAT_InvalidClient_ConfigInvalidClient(t *testing.T) {
 	rt := &stubRoundTripper{respCode: 400, respBody: `{"error":"invalid_client","error_description":"The client secret is invalid.","code":20002}`}
 	hc := &http.Client{Transport: rt}
 
-	token, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+	token, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil {
 		t.Fatal("expected error for invalid_client")
 	}
@@ -726,7 +770,7 @@ func TestFetchTAT_OtherClientError_Typed(t *testing.T) {
 	rt := &stubRoundTripper{respCode: 400, respBody: `{"code":20068,"error":"invalid_scope","error_description":"unauthorized scope"}`}
 	hc := &http.Client{Transport: rt}
 
-	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil {
 		t.Fatal("expected error for invalid_scope")
 	}
@@ -744,7 +788,7 @@ func TestFetchTAT_OtherClientError_CodeZero_Typed(t *testing.T) {
 	rt := &stubRoundTripper{respCode: 400, respBody: `{"error":"invalid_scope","error_description":"the requested scope is not granted"}`}
 	hc := &http.Client{Transport: rt}
 
-	tok, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+	tok, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil {
 		t.Fatal("expected non-nil error for code-0 invalid_scope (must not return empty token + nil error)")
 	}
@@ -763,7 +807,7 @@ func TestFetchTAT_LarkStyleMsg_FallsBackOnTypedError(t *testing.T) {
 	rt := &stubRoundTripper{respCode: 400, respBody: `{"code":99999,"msg":"app ticket invalid"}`}
 	hc := &http.Client{Transport: rt}
 
-	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil {
 		t.Fatal("expected error for {code, msg} response")
 	}
@@ -782,7 +826,7 @@ func TestFetchTAT_ServerError_Untyped(t *testing.T) {
 	rt := &stubRoundTripper{respCode: 500, respBody: `{"code":20050,"error":"server_error","error_description":"please retry"}`}
 	hc := &http.Client{Transport: rt}
 
-	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil {
 		t.Fatal("expected error for server_error")
 	}
@@ -832,7 +876,7 @@ func TestFetchTAT_HTTP429_TypedRateLimit(t *testing.T) {
 			}
 			hc := &http.Client{Transport: rt}
 
-			_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+			_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 			var apiErr *errs.APIError
 			if !errors.As(err, &apiErr) {
 				t.Fatalf("HTTP 429 error = %T %v, want *errs.APIError", err, err)
@@ -859,7 +903,7 @@ func TestFetchTAT_OAuthSlowDown_Untyped(t *testing.T) {
 	rt := &stubRoundTripper{respCode: 200, respBody: `{"error":"slow_down","error_description":"polling too fast"}`}
 	hc := &http.Client{Transport: rt}
 
-	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil {
 		t.Fatal("expected error for slow_down")
 	}
@@ -875,7 +919,7 @@ func TestFetchTAT_HTTPNon200_Untyped(t *testing.T) {
 	for _, code := range []int{401, 403, 500, 503} {
 		rt := &stubRoundTripper{respCode: code, respBody: `whatever`}
 		hc := &http.Client{Transport: rt}
-		_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+		_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 		if err == nil {
 			t.Fatalf("HTTP %d: expected error", code)
 		}
@@ -890,7 +934,7 @@ func TestFetchTAT_TransportError_Untyped(t *testing.T) {
 	rt := &stubRoundTripper{err: sentinel}
 	hc := &http.Client{Transport: rt}
 
-	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -906,7 +950,7 @@ func TestFetchTAT_ParseError_Untyped(t *testing.T) {
 	rt := &stubRoundTripper{respCode: 200, respBody: `not json`}
 	hc := &http.Client{Transport: rt}
 
-	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled)
+	_, err := FetchTAT(context.Background(), hc, core.BrandFeishu, auth.ClientAuth{AppID: "cli_app", AppSecret: "secret_x"}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil {
 		t.Fatal("expected parse error")
 	}
@@ -927,7 +971,7 @@ func TestFetchTAT_BrandRouting(t *testing.T) {
 		t.Run(string(tc.brand), func(t *testing.T) {
 			rt := &stubRoundTripper{respCode: 200, respBody: `{"code":0,"access_token":"t","token_type":"Bearer","expires_in":7200}`}
 			hc := &http.Client{Transport: rt}
-			if _, err := FetchTAT(context.Background(), hc, tc.brand, auth.ClientAuth{AppID: "a", AppSecret: "b"}, core.DPoPModeDisabled); err != nil {
+			if _, err := FetchTAT(context.Background(), hc, tc.brand, auth.ClientAuth{AppID: "a", AppSecret: "b"}, core.DPoPModeDisabled, nil, "", nil); err != nil {
 				t.Fatal(err)
 			}
 			if got := rt.gotReq.URL.String(); got != tc.wantURL {
@@ -949,7 +993,7 @@ func TestFetchTAT_ContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // pre-canceled
 
-	_, err := FetchTAT(ctx, hc, core.BrandFeishu, auth.ClientAuth{AppID: "a", AppSecret: "b"}, core.DPoPModeDisabled)
+	_, err := FetchTAT(ctx, hc, core.BrandFeishu, auth.ClientAuth{AppID: "a", AppSecret: "b"}, core.DPoPModeDisabled, nil, "", nil)
 	if err == nil {
 		t.Fatal("expected error for canceled context")
 	}
@@ -1009,7 +1053,7 @@ func TestFetchTATRepeatedProofFallback(t *testing.T) {
 						if proof != "" {
 							t.Fatal("Bearer fallback carried proof")
 						}
-						if _, err := store.LoadContext(ctx, tatDPoPKeyID(core.BrandFeishu, "fallback")+"-"+keysigner.SoftwareSignerName); !errors.Is(err, dpop.ErrKeyNotFound) {
+						if _, err := store.Load(ctx, tatDPoPKeyID(core.BrandFeishu, "fallback")+"-"+keysigner.SoftwareSignerName); !errors.Is(err, dpop.ErrKeyNotFound) {
 							t.Fatalf("key not rolled back before fallback: %v", err)
 						}
 					} else {
@@ -1034,7 +1078,7 @@ func TestFetchTATRepeatedProofFallback(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}
-			token, err := fetchTAT(ctx, client, core.BrandFeishu, auth.ClientAuth{AppID: "fallback", AppSecret: "secret"}, tc.mode, store)
+			token, err := fetchTAT(ctx, client, core.BrandFeishu, auth.ClientAuth{AppID: "fallback", AppSecret: "secret"}, tc.mode, auth.ProofProviderConfig{}, store)
 			if calls != len(tc.responses) || (err != nil) != tc.wantError {
 				t.Fatalf("calls=%d token=%+v err=%v", calls, token, err)
 			}
@@ -1048,7 +1092,7 @@ func TestFetchTATRepeatedProofFallback(t *testing.T) {
 func TestFetchTATCleanupFailureDoesNotBlockBearerFallback(t *testing.T) {
 	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 	signer := newTATTestSigner()
-	store := dpop.NewKeyStoreWithSigner(tatDPoPMetadata{}, signer)
+	store := dpop.NewKeyStore(tatDPoPMetadata{}, signer)
 	calls := 0
 	client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		body := `{"code":0,"data":{"now":"` + strconv.FormatInt(time.Now().Unix(), 10) + `"}}`
@@ -1084,7 +1128,7 @@ func TestFetchTATCleanupFailureDoesNotBlockBearerFallback(t *testing.T) {
 		}, nil
 	})}
 
-	token, err := fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "cleanup", AppSecret: "secret"}, core.DPoPModePreferred, store)
+	token, err := fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "cleanup", AppSecret: "secret"}, core.DPoPModePreferred, auth.ProofProviderConfig{}, store)
 	if err != nil || token == nil || token.AccessToken != "bearer-token" || token.DPoP != nil || !token.proofFallback {
 		t.Fatalf("fetchTAT cleanup fallback = (%+v, %v)", token, err)
 	}

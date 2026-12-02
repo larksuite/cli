@@ -5,19 +5,31 @@ package auth
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/errclass"
 	"github.com/larksuite/cli/internal/transport"
 )
 
 var _ transport.RoundTripperDecorator = (*SecurityPolicyTransport)(nil)
+
+// AccessTokenHash identifies a grant during recovery without retaining its access token.
+func AccessTokenHash(token string) string {
+	if token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
 
 // SecurityPolicyTransport is an http.RoundTripper that intercepts all responses
 // and checks for security policy errors.
@@ -84,16 +96,27 @@ func (t *SecurityPolicyTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return resp, nil
 	}
 
-	// 1. Try to handle as MCP (JSON-RPC) format first
-	if err := t.tryHandleMCPResponse(result); err != nil {
-		resp.Body.Close()
-		return nil, err
+	policyErr := t.tryHandleMCPResponse(result)
+	if policyErr == nil {
+		policyErr = errclass.BuildPolicyError(result)
 	}
-
-	// 2. Try to handle as OpenAPI error format
-	if err := t.tryHandleOAPIResponse(result); err != nil {
+	if policyErr != nil {
 		resp.Body.Close()
-		return nil, err
+		source, _ := core.CredentialSourceFromContext(req.Context())
+		var policy *errs.SecurityPolicyError
+		if source == core.CredentialSourceLocal && errors.As(policyErr, &policy) &&
+			core.IsPlatformEndpointURL(req.URL) && strings.HasPrefix(req.URL.Path, "/open-apis/") && req.Header.Get("Authorization") != "" {
+			// DPoP recovery can replace the token before sending.
+			sent := resp.Request
+			if sent == nil {
+				sent = req
+			}
+			scheme, token, _ := strings.Cut(sent.Header.Get("Authorization"), " ")
+			if token != "" && (scheme == "Bearer" || scheme == "DPoP") {
+				policy.RejectedTokenHash = AccessTokenHash(token)
+			}
+		}
+		return nil, policyErr
 	}
 
 	return resp, nil
@@ -124,128 +147,21 @@ func (t *SecurityPolicyTransport) tryHandleMCPResponse(result map[string]interfa
 	}
 
 	dataMap, _ := errMap["data"].(map[string]interface{})
-
-	// Try data.code first (shape B); fall back to outer error.code (shape A).
-	code := 0
-	if dataMap != nil {
-		code = getInt(dataMap, "code", 0)
-	}
-	if code == 0 {
-		code = getInt(errMap, "code", 0)
-	}
-	meta, ok := errclass.LookupCodeMeta(code)
-	if !ok || meta.Category != errs.CategoryPolicy {
-		return nil
-	}
-
 	if dataMap == nil {
 		return nil
 	}
 
-	// Clean up backticks and spaces from challenge_url
-	challengeUrl := strings.Trim(getStr(dataMap, "challenge_url"), " `")
-	// Read `hint` first; fall back to `cli_hint` so either spelling surfaces.
-	cliHint := getStr(dataMap, "hint")
-	if cliHint == "" {
-		cliHint = getStr(dataMap, "cli_hint")
-	}
-	msg := getStr(errMap, "message")
-
-	if challengeUrl != "" || cliHint != "" {
-		// Security validation for challengeUrl
-		if challengeUrl != "" && !isValidChallengeURL(challengeUrl) {
-			challengeUrl = ""
-		}
-
-		if challengeUrl != "" || cliHint != "" {
-			return &errs.SecurityPolicyError{
-				Problem: errs.Problem{
-					Category: errs.CategoryPolicy,
-					Subtype:  meta.Subtype,
-					Code:     code,
-					Message:  msg,
-					Hint:     cliHint,
-				},
-				ChallengeURL: challengeUrl,
-			}
-		}
-	}
-
-	return nil
-}
-
-// tryHandleOAPIResponse attempts to parse a standard Lark OpenAPI formatted error response.
-func (t *SecurityPolicyTransport) tryHandleOAPIResponse(result map[string]interface{}) error {
-	// 1. Extract code
-	code := getInt(result, "code", 0)
-
-	// If code is 0, check if it's already in our error format {"error": {"code": 21000, ...}, "ok": false}
+	// Try data.code first (shape B); fall back to outer error.code (shape A).
+	code := getInt(dataMap, "code", 0)
 	if code == 0 {
-		if errMap, ok := result["error"].(map[string]interface{}); ok {
-			code = getInt(errMap, "code", 0)
-		}
+		code = getInt(errMap, "code", 0)
 	}
-
-	// 2. Check if it's a security policy error (consult central code registry)
-	meta, ok := errclass.LookupCodeMeta(code)
-	if !ok || meta.Category != errs.CategoryPolicy {
-		return nil
+	err := errclass.BuildPolicyError(map[string]any{
+		"code": code, "log_id": result["log_id"], "error": errMap,
+	})
+	var policy *errs.SecurityPolicyError
+	if errors.As(err, &policy) && (policy.ChallengeURL != "" || policy.Hint != "") {
+		return policy
 	}
-
-	// 3. Extract details. Some token endpoints omit data but still return the
-	// standard top-level msg.
-	var challengeUrl, cliHint string
-	msg := getStr(result, "msg")
-	if dataMap, ok := result["data"].(map[string]interface{}); ok {
-		// Standard OAPI format
-		challengeUrl = getStr(dataMap, "challenge_url")
-		cliHint = getStr(dataMap, "cli_hint")
-	} else if errMap, ok := result["error"].(map[string]interface{}); ok {
-		// Already formatted error format (e.g. from internal API or CLI output)
-		challengeUrl = getStr(errMap, "challenge_url")
-		cliHint = getStr(errMap, "hint")
-		msg = getStr(errMap, "message")
-	}
-
-	// 4. Print and exit if we have enough info
-	if msg != "" || challengeUrl != "" || cliHint != "" {
-		// Security validation for challengeUrl
-		if challengeUrl != "" && !isValidChallengeURL(challengeUrl) {
-			challengeUrl = ""
-		}
-
-		if msg != "" || challengeUrl != "" || cliHint != "" {
-			return &errs.SecurityPolicyError{
-				Problem: errs.Problem{
-					Category: errs.CategoryPolicy,
-					Subtype:  meta.Subtype,
-					Code:     code,
-					Message:  msg,
-					Hint:     cliHint,
-				},
-				ChallengeURL: challengeUrl,
-			}
-		}
-	}
-
 	return nil
-}
-
-// isValidChallengeURL checks if the given URL is a valid challenge URL.
-func isValidChallengeURL(rawURL string) bool {
-	if rawURL == "" {
-		return false
-	}
-
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-
-	// 1. Must be https
-	if u.Scheme != "https" {
-		return false
-	}
-
-	return true
 }

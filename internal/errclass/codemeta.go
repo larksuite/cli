@@ -70,6 +70,7 @@ var codeMeta = map[int]CodeMeta{
 	// CategoryPolicy
 	21000: {Category: errs.CategoryPolicy, Subtype: errs.SubtypeChallengeRequired},
 	21001: {Category: errs.CategoryPolicy, Subtype: errs.SubtypeAccessDenied},
+	21002: {Category: errs.CategoryPolicy, Subtype: errs.SubtypeChallengeRequired},
 }
 
 // LookupCodeMeta is the single lookup entry. Returns ok=false for unknown codes —

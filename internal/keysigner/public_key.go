@@ -165,9 +165,18 @@ func PublicKeyThumbprint(public crypto.PublicKey) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return jwk.Thumbprint()
+}
+
+// Thumbprint hashes the required public JWK members in RFC 7638 order.
+func (jwk PublicJWK) Thumbprint() (string, error) {
 	var canonical []byte
+	var err error
 	switch jwk.Kty {
 	case "EC":
+		if jwk.Crv == "" || jwk.X == "" || jwk.Y == "" {
+			return "", errors.New("keysigner: incomplete EC JWK")
+		}
 		canonical, err = json.Marshal(struct {
 			Crv string `json:"crv"`
 			Kty string `json:"kty"`
@@ -175,12 +184,18 @@ func PublicKeyThumbprint(public crypto.PublicKey) (string, error) {
 			Y   string `json:"y"`
 		}{jwk.Crv, jwk.Kty, jwk.X, jwk.Y})
 	case "OKP":
+		if jwk.Crv == "" || jwk.X == "" {
+			return "", errors.New("keysigner: incomplete OKP JWK")
+		}
 		canonical, err = json.Marshal(struct {
 			Crv string `json:"crv"`
 			Kty string `json:"kty"`
 			X   string `json:"x"`
 		}{jwk.Crv, jwk.Kty, jwk.X})
 	case "RSA":
+		if jwk.E == "" || jwk.N == "" {
+			return "", errors.New("keysigner: incomplete RSA JWK")
+		}
 		canonical, err = json.Marshal(struct {
 			E   string `json:"e"`
 			Kty string `json:"kty"`

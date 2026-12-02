@@ -91,7 +91,7 @@ func authStatusRun(opts *StatusOptions, projector *recovery.Projector) error {
 		result["tokenType"] = user.TokenType
 		if user.TokenType == larkauth.StoredTokenTypeDPoP {
 			result["dpopKeyStatus"] = user.DPoPKeyStatus
-			if user.DPoPKeyStatus == "available" {
+			if user.DPoPKeyStatus == "available" || user.DPoPKeyStatus == "unverified" {
 				result["dpopKeyProvider"] = user.DPoPKeyProvider
 				result["dpopKeySecurityLevel"] = user.DPoPKeySecurityLevel
 			}

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/dpop"
 )
 
 func setupLoginConfigDir(t *testing.T) {
@@ -37,13 +38,16 @@ func TestSyncLoginUserToProfile_UpdatesOnlyTargetProfile(t *testing.T) {
 		t.Fatalf("SaveMultiAppConfig() error = %v", err)
 	}
 
-	if err := syncLoginUserToProfile("target", "app-target", "ou_new", "new-user", io.Discard); err != nil {
+	if err := syncLoginUserToProfile(&core.CliConfig{ProfileName: "target", AppID: "app-target"}, "ou_new", "new-user", dpop.DeviceCertProviderName, io.Discard); err != nil {
 		t.Fatalf("syncLoginUserToProfile() error = %v", err)
 	}
 
 	saved, err := core.LoadMultiAppConfig()
 	if err != nil {
 		t.Fatalf("LoadMultiAppConfig() error = %v", err)
+	}
+	if saved.Apps[0].PreferredProofProvider != dpop.DeviceCertProviderName || saved.Apps[1].PreferredProofProvider != "" {
+		t.Fatal("expected only the target profile to remember device-cert")
 	}
 	if got := saved.Apps[0].Users; len(got) != 1 || got[0].UserOpenId != "ou_new" || got[0].UserName != "new-user" {
 		t.Fatalf("target users = %#v, want replaced login user", got)
@@ -65,7 +69,7 @@ func TestSyncLoginUserToProfile_ProfileNotFoundReturnsError(t *testing.T) {
 		t.Fatalf("SaveMultiAppConfig() error = %v", err)
 	}
 
-	err := syncLoginUserToProfile("missing", "app-default", "ou_new", "new-user", io.Discard)
+	err := syncLoginUserToProfile(&core.CliConfig{ProfileName: "missing", AppID: "app-default"}, "ou_new", "new-user", "", io.Discard)
 	if err == nil {
 		t.Fatal("expected error for missing profile")
 	}

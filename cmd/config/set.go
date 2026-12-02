@@ -71,7 +71,7 @@ func setConfigDPoPMode(ctx context.Context, f *cmdutil.Factory, multi *core.Mult
 			WithCause(err)
 	}
 	if mode == core.DPoPModeRequired {
-		if err := dpop.NewKeyStore(nil).ProbeWritableContext(ctx); err != nil {
+		if err := dpop.NewKeyStore(nil).ProbeWritable(ctx); err != nil {
 			return errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 				"DPoP key storage is unavailable: %v", err).
 				WithCause(err).

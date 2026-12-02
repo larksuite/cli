@@ -65,15 +65,22 @@ func (c *APIClient) resolveAccessToken(ctx context.Context, as core.Identity) (*
 	if result.Token == "" {
 		return nil, newTokenMissingError(as, nil)
 	}
-	if c.Config != nil && c.Config.DPoPMode.Required() &&
-		result.Source == core.CredentialSourceLocal && result.DPoP == nil {
+	if err := checkDPoPMode(c.Config, result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func checkDPoPMode(config *core.CliConfig, token *credential.TokenResult) error {
+	if config != nil && config.DPoPMode.Required() &&
+		token.Source == core.CredentialSourceLocal && token.DPoP == nil {
 		hint := recovery.Join("", recovery.Command(recovery.TargetAuthLogin,
 			"run `lark-cli auth login` to issue a DPoP-bound local token")).
 			WithFallback("re-authorize the local profile to obtain a DPoP-bound token")
-		return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPRequired,
+		return recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPRequired,
 			"this profile requires DPoP but the local credential source returned an unbound Bearer token"), hint)
 	}
-	return result, nil
+	return nil
 }
 
 // newTokenMissingError builds the typed *errs.AuthenticationError that
@@ -121,6 +128,35 @@ func (c *APIClient) buildApiReq(request RawApiRequest) (*larkcore.ApiReq, []lark
 	return apiReq, opts
 }
 
+// reissueResourceToken returns the original error unless this local resource grant can be renewed.
+func (c *APIClient) reissueResourceToken(ctx context.Context, token *credential.TokenResult, resource string, requestErr error) (*credential.TokenResult, error) {
+	var policy *errs.SecurityPolicyError
+	if token.Source != core.CredentialSourceLocal || !errors.As(requestErr, &policy) || policy.Code != 21002 || policy.RejectedTokenHash == "" {
+		return nil, requestErr
+	}
+	if strings.HasPrefix(resource, "/open-apis/") {
+		// The SDK selected the host for this relative path.
+		var failed *url.Error
+		if !errors.As(requestErr, &failed) {
+			return nil, requestErr
+		}
+		resource = failed.URL
+	}
+	u, err := url.Parse(resource)
+	if err != nil || !core.IsPlatformEndpointURL(u) || !strings.HasPrefix(u.Path, "/open-apis/") ||
+		!strings.EqualFold(u.Scheme+"://"+u.Hostname(), core.ResolveOpenBaseURL(c.Config.Brand)) {
+		return nil, requestErr
+	}
+	next, err := c.Credential.ReissueToken(dpop.WithBinding(ctx, nil), token, policy.RejectedTokenHash)
+	if err != nil {
+		return nil, err
+	}
+	if next == nil {
+		return nil, requestErr
+	}
+	return next, checkDPoPMode(c.Config, next)
+}
+
 // DoSDKRequest resolves auth for the given identity and executes a pre-built SDK request.
 // This is the shared auth+execute path used by both DoAPI (generic API calls via RawApiRequest)
 // and shortcut RuntimeContext.DoAPI (direct larkcore.ApiReq calls).
@@ -133,8 +169,6 @@ func (c *APIClient) buildApiReq(request RawApiRequest) (*larkcore.ApiReq, []lark
 // (a typed *errs.* from resolveAccessToken's missing-credential paths or
 // elsewhere) flow through unchanged.
 func (c *APIClient) DoSDKRequest(ctx context.Context, req *larkcore.ApiReq, as core.Identity, extraOpts ...larkcore.RequestOptionFunc) (*larkcore.ApiResp, error) {
-	var opts []larkcore.RequestOptionFunc
-
 	token, err := c.resolveAccessToken(ctx, as)
 	if err != nil {
 		// WrapDoAPIError is idempotent on already-classified errors:
@@ -145,20 +179,31 @@ func (c *APIClient) DoSDKRequest(ctx context.Context, req *larkcore.ApiReq, as c
 		// get the transport-or-internal fallback.
 		return nil, WrapDoAPIError(err)
 	}
+	var options larkcore.RequestOption
+	accessToken := &options.UserAccessToken
+	req.SupportedAccessTokenTypes = []larkcore.AccessTokenType{larkcore.AccessTokenTypeUser}
 	if as.IsBot() {
+		accessToken = &options.TenantAccessToken
 		req.SupportedAccessTokenTypes = []larkcore.AccessTokenType{larkcore.AccessTokenTypeTenant}
-		opts = append(opts, larkcore.WithTenantAccessToken(token.Token))
-	} else {
-		req.SupportedAccessTokenTypes = []larkcore.AccessTokenType{larkcore.AccessTokenTypeUser}
-		opts = append(opts, larkcore.WithUserAccessToken(token.Token))
 	}
-
-	opts = append(opts, extraOpts...)
-	requestCtx := core.WithCredentialSource(ctx, token.Source)
-	if token.DPoP != nil {
-		requestCtx = dpop.WithBinding(requestCtx, token.DPoP)
+	*accessToken = token.Token
+	for _, apply := range extraOpts {
+		apply(&options)
 	}
-	resp, err := c.SDK.Do(requestCtx, req, opts...)
+	// Apply caller options once. The SDK also caches serialized multipart data on Formdata.
+	useOptions := func(o *larkcore.RequestOption) { *o = options }
+	ctx = core.WithCredentialSource(ctx, token.Source)
+	resp, err := c.SDK.Do(dpop.WithBinding(ctx, token.DPoP), req, useOptions)
+	if err != nil && *accessToken == token.Token {
+		var next *credential.TokenResult
+		next, err = c.reissueResourceToken(ctx, token, req.ApiPath, err)
+		if err == nil {
+			*accessToken = next.Token
+			options.Header = options.Header.Clone()
+			options.Header.Del(dpop.ProofHeader)
+			resp, err = c.SDK.Do(dpop.WithBinding(ctx, next.DPoP), req, useOptions)
+		}
+	}
 	if err != nil {
 		return nil, WrapDoAPIError(err)
 	}
@@ -202,9 +247,6 @@ func (c *APIClient) DoStream(ctx context.Context, req *larkcore.ApiReq, as core.
 	httpClient.Timeout = 0
 	cancel := func() {}
 	requestCtx := core.WithCredentialSource(ctx, token.Source)
-	if token.DPoP != nil {
-		requestCtx = dpop.WithBinding(requestCtx, token.DPoP)
-	}
 	if cfg.timeout > 0 {
 		if _, hasDeadline := requestCtx.Deadline(); !hasDeadline {
 			requestCtx, cancel = context.WithTimeout(requestCtx, cfg.timeout)
@@ -230,7 +272,22 @@ func (c *APIClient) DoStream(ctx context.Context, req *larkcore.ApiReq, as core.
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token.Token)
 
-	resp, err := httpClient.Do(httpReq)
+	resp, err := httpClient.Do(httpReq.WithContext(dpop.WithBinding(requestCtx, token.DPoP)))
+	if err != nil && (httpReq.Body == nil || httpReq.Body == http.NoBody || httpReq.GetBody != nil) {
+		var next *credential.TokenResult
+		next, err = c.reissueResourceToken(requestCtx, token, requestURL, err)
+		if err == nil {
+			retry := httpReq.Clone(dpop.WithBinding(requestCtx, next.DPoP))
+			retry.Header.Set("Authorization", "Bearer "+next.Token)
+			retry.Header.Del(dpop.ProofHeader)
+			if httpReq.GetBody != nil {
+				retry.Body, err = httpReq.GetBody()
+			}
+			if err == nil {
+				resp, err = httpClient.Do(retry)
+			}
+		}
+	}
 	if err != nil {
 		cancel()
 		return nil, wrapTransportError(ctx, err, cfg.replaySafe, "stream request failed: %s", err)

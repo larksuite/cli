@@ -217,15 +217,20 @@ func TestProblem_MarshalJSON_Troubleshooter(t *testing.T) {
 
 func TestSecurityPolicyError_MarshalJSON(t *testing.T) {
 	spe := &SecurityPolicyError{
-		Problem:      Problem{Category: CategoryPolicy, Subtype: SubtypeChallengeRequired, Message: "blocked"},
-		ChallengeURL: "https://chal.example",
+		Problem:           Problem{Category: CategoryPolicy, Subtype: SubtypeChallengeRequired, Code: 21002, Message: "blocked"},
+		ChallengeURL:      "https://chal.example",
+		RejectedTokenHash: "local-only-fingerprint",
 	}
 	b, _ := json.Marshal(spe)
 	s := string(b)
+	if strings.Contains(s, spe.RejectedTokenHash) {
+		t.Fatal("policy error serialized the local token fingerprint")
+	}
 	for _, want := range []string{
 		`"type":"policy"`,
 		`"subtype":"challenge_required"`,
 		`"challenge_url":"https://chal.example"`,
+		`"code":21002`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in %s", want, s)

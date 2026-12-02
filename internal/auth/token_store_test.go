@@ -46,8 +46,8 @@ func mustGetStoredToken(t testing.TB, appID, userOpenID string) *StoredUAToken {
 func newAuthDPoPStore(t *testing.T) (*dpop.KeyStore, *dpop.Key) {
 	t.Helper()
 	signer := newAuthDPoPTestSigner()
-	store := dpop.NewKeyStoreWithSigner(deviceFlowMetadata{}, signer)
-	key, err := store.EnsureContext(context.Background(), "stored-user-key")
+	store := dpop.NewKeyStore(deviceFlowMetadata{}, signer)
+	key, err := store.Ensure(context.Background(), "stored-user-key")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func TestStoredDPoPTokenRestoresExactBindingAndFailsClosed(t *testing.T) {
 	setupStoredTokenTest(t)
 	store, key := newAuthDPoPStore(t)
 	key.Clock().RestoreState(dpop.ClockState{OffsetMillis: 90_000, SyncedAtMillis: 1_700_000_000_000})
-	if err := store.SaveContext(context.Background(), key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	jkt, err := key.Thumbprint()
@@ -339,6 +339,9 @@ func TestStoredDPoPTokenRestoresExactBindingAndFailsClosed(t *testing.T) {
 			t.TokenType, t.DPoPKeyID, t.DPoPJKT = StoredTokenTypeBearer, "", ""
 		}, subtype: errs.SubtypeDPoPRequired},
 		{name: "missing key id", mutate: func(t *StoredUAToken) { t.DPoPKeyID = "" }, subtype: errs.SubtypeDPoPKeyMissing},
+		{name: "unknown provider with a valid local key", mutate: func(t *StoredUAToken) {
+			t.DPoPProvider = "unknown"
+		}, subtype: errs.SubtypeDPoPKeyMissing},
 		{name: "wrong thumbprint", mutate: func(t *StoredUAToken) { t.DPoPJKT = "wrong" }, subtype: errs.SubtypeDPoPBindingMismatch},
 		{name: "wrong protection level", mutate: func(t *StoredUAToken) {
 			t.DPoPKeySecurityLevel = string(keysigner.SecurityLevelL1)
@@ -388,12 +391,12 @@ func newPersistedDPoPToken(t *testing.T) (*dpop.KeyStore, *StoredUAToken) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := dpop.NewKeyStoreWithSigner(nil, signer)
-	key, err := store.EnsureContext(context.Background(), "stored-user-key")
+	store := dpop.NewKeyStore(nil, signer)
+	key, err := store.Ensure(context.Background(), "stored-user-key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveContext(context.Background(), key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	jkt, err := key.Thumbprint()
@@ -468,11 +471,11 @@ func TestStoredDPoPTokenKeyCleanup(t *testing.T) {
 			token := *legacy
 			token.AccessToken, token.RefreshToken = "v2-access", "v2-refresh"
 			if action == "replace" {
-				key, err := store.EnsureContext(context.Background(), "new-login-key")
+				key, err := store.Ensure(context.Background(), "new-login-key")
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := store.SaveContext(context.Background(), key); err != nil {
+				if err := key.Save(context.Background()); err != nil {
 					t.Fatal(err)
 				}
 				token.DPoPKeyID = key.ID()
@@ -488,7 +491,7 @@ func TestStoredDPoPTokenKeyCleanup(t *testing.T) {
 				if err := SetStoredToken(newRefreshTestToken()); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := store.LoadContext(context.Background(), token.DPoPKeyID); !errors.Is(err, dpop.ErrKeyNotFound) {
+				if _, err := store.Load(context.Background(), token.DPoPKeyID); !errors.Is(err, dpop.ErrKeyNotFound) {
 					t.Fatalf("replaced v2 key was not removed: %v", err)
 				}
 			} else {
@@ -513,13 +516,13 @@ func TestStoredDPoPTokenKeyCleanup(t *testing.T) {
 				}
 				failRemove = false
 			}
-			if _, err := store.LoadContext(context.Background(), legacy.DPoPKeyID); err != nil {
+			if _, err := store.Load(context.Background(), legacy.DPoPKeyID); err != nil {
 				t.Fatalf("removed a key still referenced by a token: %v", err)
 			}
 			if err := RemoveStoredToken(token.AppId, token.UserOpenId); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.LoadContext(context.Background(), legacy.DPoPKeyID); !errors.Is(err, dpop.ErrKeyNotFound) {
+			if _, err := store.Load(context.Background(), legacy.DPoPKeyID); !errors.Is(err, dpop.ErrKeyNotFound) {
 				t.Fatalf("unreferenced key was not removed: %v", err)
 			}
 		})

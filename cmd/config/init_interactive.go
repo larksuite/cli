@@ -37,6 +37,8 @@ type configInitResult struct {
 	KeyRef     *core.KeyRef
 	KeyID      string // RFC 7638 thumbprint returned for the registered public key
 	Signer     keysigner.Signer
+
+	ProofProvider string // Verified by the resource probe before saving the profile.
 }
 
 // runInteractiveConfigInit shows an interactive TUI for config init.
@@ -143,8 +145,8 @@ func runExistingAppForm(ctx context.Context, f *cmdutil.Factory, requestedAuthMe
 		}
 		return runCreateAppFlow(ctx, f, parseBrand(brand), requestedAuthMethod, msg, appID, store)
 	}
-	if appSecret == "" && defaults != nil && !defaults.AppSecret.IsZero() {
-		// Keep existing secret - caller will handle
+	if appSecret == "" && defaults != nil && (!defaults.AppSecret.IsZero() || defaults.AuthMethod == core.AuthMethodPrivateKeyJWTLocalKeyPair) {
+		// The existing profile keeps its credential when the input is blank.
 		return &configInitResult{
 			Mode:  "existing",
 			Brand: parseBrand(brand),

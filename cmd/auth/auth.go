@@ -139,7 +139,6 @@ type appInfoResponse struct {
 
 // getAppInfoFn is the package-level seam used by callers (scopes.go) so tests
 // can substitute a fake without standing up a full SDK + httpmock pipeline.
-// Mirrors the pollDeviceToken pattern in login.go.
 var getAppInfoFn = getAppInfo
 
 // getAppInfo queries app info from the Lark API.

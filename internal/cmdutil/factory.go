@@ -19,6 +19,7 @@ import (
 	exttransport "github.com/larksuite/cli/extension/transport"
 	"github.com/larksuite/cli/internal/affordance"
 	"github.com/larksuite/cli/internal/apicatalog"
+	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/client"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/credential"
@@ -41,12 +42,13 @@ type InvocationContext struct {
 // All function fields are lazily initialized and cached after first call.
 // In tests, replace any field to stub out external dependencies.
 type Factory struct {
-	APICatalog apicatalog.Catalog              // Immutable API metadata selected once for this command build.
-	Affordance *affordance.Resolver            // Command guidance mapped against APICatalog; nil means no guidance.
-	Config     func() (*core.CliConfig, error) // lazily loads app config from Credential
-	HttpClient func() (*http.Client, error)    // policy-routed HTTP client for direct requests
-	LarkClient func() (*lark.Client, error)    // Lark SDK client for all Open API calls
-	IOStreams  *IOStreams                      // stdin/stdout/stderr streams
+	QueryTerminalConfig func(context.Context, *http.Client, core.LarkBrand, auth.ClientAuth, io.Writer) (auth.ProofProviderConfigList, error)
+	APICatalog          apicatalog.Catalog              // Immutable API metadata selected once for this command build.
+	Affordance          *affordance.Resolver            // Command guidance mapped against APICatalog; nil means no guidance.
+	Config              func() (*core.CliConfig, error) // lazily loads app config from Credential
+	HttpClient          func() (*http.Client, error)    // policy-routed HTTP client for direct requests
+	LarkClient          func() (*lark.Client, error)    // Lark SDK client for all Open API calls
+	IOStreams           *IOStreams                      // stdin/stdout/stderr streams
 
 	// LoginCommandAllowed is the build-local command-policy snapshot used for
 	// login scope collection. Nil preserves remote-first scope discovery.

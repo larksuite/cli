@@ -20,6 +20,7 @@ import (
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/credential"
 	"github.com/larksuite/cli/internal/dpop"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 	"github.com/larksuite/cli/internal/recovery"
 )
 
@@ -59,6 +60,9 @@ type Identity struct {
 	ExpiresAt        string          `json:"expiresAt,omitempty"`
 	RefreshExpiresAt string          `json:"refreshExpiresAt,omitempty"`
 	GrantedAt        string          `json:"grantedAt,omitempty"`
+	// Proof providers report the signers used for a verified local bot request and its TAT grant.
+	DPoPProofProvider       string `json:"dpopProofProvider,omitempty"`
+	ClientAssertionProvider string `json:"clientAssertionProvider,omitempty"`
 	// Local token metadata is projected by auth status without loading the key
 	// a second time and potentially disagreeing with this readiness result.
 	TokenType            string `json:"-"`
@@ -100,13 +104,20 @@ func FilterRecovery(result Result, projector *recovery.Projector) Result {
 	return result
 }
 
-func withPolicyError(identity Identity, err error) Identity {
+func withVerificationError(identity Identity, label string, err error) Identity {
 	var typed errs.TypedError
 	if !errors.As(err, &typed) {
 		return identity
 	}
 	problem := typed.ProblemDetail()
-	if problem == nil || problem.Category != errs.CategoryPolicy {
+	if problem == nil {
+		return identity
+	}
+	if errors.Is(err, authhelper.ErrProofFailed) {
+		identity.Message = label + " identity: verify failed: " + problem.Message
+		identity.Hint = problem.Hint
+		identity.recoveryTarget = ""
+	} else if problem.Category != errs.CategoryPolicy {
 		return identity
 	}
 	// Keep the concrete typed value: reducing it to Problem would discard
@@ -236,7 +247,7 @@ func externalVerifyFailed(id Identity, label, provider string, err error) Identi
 	id.TokenStatus = ""
 	id.Message = label + " identity: verify failed: " + err.Error()
 	id.Hint = externalCredentialHint(provider)
-	return withPolicyError(id, err)
+	return withVerificationError(id, label, err)
 }
 
 // externalCredentialHint reports the constraint, not a remediation: the
@@ -286,27 +297,29 @@ func diagnoseBot(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, v
 		if errors.As(err, &unavailable) {
 			status = StatusNotConfigured
 		}
-		return withPolicyError(Identity{
+		return withVerificationError(Identity{
 			Status:   status,
 			Verified: boolPtr(false),
 			Message:  "Bot identity: " + StatusMessage(status) + ": " + err.Error(),
 			Hint:     "check app credentials or the active credential provider",
-		}, err)
+		}, "Bot", err)
 	}
 
 	info, err := fetchBotInfo(ctx, f, cfg, token)
 	if err != nil {
-		return withPolicyError(Identity{
+		return withVerificationError(Identity{
 			Status:   StatusVerifyFailed,
 			Verified: boolPtr(false),
 			Message:  "Bot identity: verify failed: " + err.Error(),
 			Hint:     "check app credentials, scopes, network, or tenant access token configuration",
-		}, err)
+		}, "Bot", err)
 	}
 
 	id.Verified = boolPtr(true)
 	id.OpenID = info.OpenID
 	id.AppName = info.AppName
+	id.DPoPProofProvider = info.DPoPProofProvider
+	id.ClientAssertionProvider = info.ClientAssertionProvider
 	return id
 }
 
@@ -347,18 +360,26 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 
 	fillTokenFields(&id, stored)
 	id.TokenType = stored.TokenType
-	binding, bindingErr := larkauth.ResolveDPoPBindingContext(ctx, stored, nil)
-	if bindingErr != nil {
-		id.Status = StatusMissing
-		id.DPoPKeyStatus = "missing"
-		id.Message = "User identity: missing (DPoP key unavailable or inconsistent)"
-		problem, _ := errs.ProblemOf(bindingErr)
-		return withCommandRecovery(id, recovery.TargetAuthLogin, problem.Hint)
-	}
-	if binding != nil {
-		id.DPoPKeyStatus = "available"
-		id.DPoPKeyProvider = binding.Key().Provider()
-		id.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)
+	var candidates larkauth.ProofProviderConfigList
+	if stored.TokenType == larkauth.StoredTokenTypeDPoP && dpop.IsEnterpriseProvider(stored.DPoPProvider) {
+		// An enterprise binding can only be checked with the current Terminal configuration.
+		id.DPoPKeyStatus = "unverified"
+		id.DPoPKeyProvider = stored.DPoPProvider
+		id.DPoPKeySecurityLevel = stored.DPoPKeySecurityLevel
+	} else if !verify {
+		binding, bindingErr := candidates.RestoreBinding(ctx, stored, nil)
+		if bindingErr != nil {
+			id.Status = StatusMissing
+			id.DPoPKeyStatus = "missing"
+			id.Message = "User identity: missing (DPoP key unavailable or inconsistent)"
+			problem, _ := errs.ProblemOf(bindingErr)
+			return withCommandRecovery(id, recovery.TargetAuthLogin, problem.Hint)
+		}
+		if binding != nil {
+			id.DPoPKeyStatus = "available"
+			id.DPoPKeyProvider = binding.Key().Provider()
+			id.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)
+		}
 	}
 	switch larkauth.TokenStatus(stored) {
 	case "valid":
@@ -410,12 +431,42 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	if err != nil {
 		return markVerifyFailed("resolve key signer: "+err.Error(), "run: lark-cli doctor", "")
 	}
-	token, err := larkauth.GetValidAccessToken(ctx, httpClient, larkauth.NewUATCallOptions(cfg, f.IOStreams.ErrOut, signer))
+	if f.QueryTerminalConfig != nil && (cfg.CredentialSource == "" || cfg.CredentialSource == core.CredentialSourceLocal) {
+		queryCtx, cancel := context.WithTimeout(ctx, verifyTimeout)
+		candidates, err = f.QueryTerminalConfig(queryCtx, httpClient, cfg.Brand, larkauth.ClientAuthFromConfig(cfg, signer), f.IOStreams.ErrOut)
+		cancel()
+		if err != nil {
+			id = markVerifyFailed(err.Error(), "", "")
+			var typed errs.TypedError
+			if errors.As(err, &typed) {
+				id.Error = typed
+			}
+			return id
+		}
+	}
+	opts := larkauth.NewUATCallOptions(cfg, f.IOStreams.ErrOut, signer, candidates)
+	token, err := larkauth.GetValidAccessToken(ctx, httpClient, opts)
 	if err != nil {
-		return withPolicyError(
+		if problem, ok := errs.ProblemOf(err); ok && (problem.Subtype == errs.SubtypeDPoPKeyMissing || problem.Subtype == errs.SubtypeDPoPBindingMismatch || problem.Subtype == errs.SubtypeDeviceCertUnavailable) {
+			id.DPoPKeyStatus = "missing"
+			id.Status = StatusMissing
+			id.Available = false
+			id.Message = "User identity: missing (DPoP key unavailable or inconsistent)"
+			return withCommandRecovery(id, recovery.TargetAuthLogin, problem.Hint)
+		}
+		return withVerificationError(
 			markVerifyFailed("token unusable: "+err.Error(), "run: lark-cli auth login --help", recovery.TargetAuthLogin),
-			err,
+			"User", err,
 		)
+	}
+	if token.DPoP != nil {
+		id.TokenType = larkauth.StoredTokenTypeDPoP
+		id.DPoPKeyStatus = "available"
+		id.DPoPKeyProvider = token.DPoP.Key().Provider()
+		id.DPoPKeySecurityLevel = string(token.DPoP.KeyStoreSecureLevel)
+	} else {
+		id.TokenType = larkauth.StoredTokenTypeBearer
+		id.DPoPKeyStatus, id.DPoPKeyProvider, id.DPoPKeySecurityLevel = "", "", ""
 	}
 	sdk, err := f.LarkClient()
 	if err != nil {
@@ -425,9 +476,9 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	defer cancel()
 	verifyCtx = core.WithCredentialSource(verifyCtx, core.CredentialSourceLocal)
 	if err := larkauth.VerifyUserToken(verifyCtx, sdk, token.AccessToken, token.DPoP); err != nil {
-		return withPolicyError(
+		return withVerificationError(
 			markVerifyFailed("server rejected token: "+err.Error(), "run: lark-cli auth login --help", recovery.TargetAuthLogin),
-			err,
+			"User", err,
 		)
 	}
 
@@ -460,8 +511,10 @@ func resolveBotToken(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfi
 }
 
 type botInfo struct {
-	OpenID  string
-	AppName string
+	OpenID                  string
+	AppName                 string
+	DPoPProofProvider       string
+	ClientAssertionProvider string
 }
 
 func fetchBotInfo(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, token *credential.TokenResult) (*botInfo, error) {
@@ -470,9 +523,8 @@ func fetchBotInfo(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
 	ctx = core.WithCredentialSource(ctx, token.Source)
-	if token.DPoP != nil {
-		ctx = dpop.WithBinding(ctx, token.DPoP)
-	}
+	ctx = dpop.WithBinding(ctx, token.DPoP)
+	ctx = credential.WithClientAssertionProvider(ctx, token.ClientAssertionProvider)
 	ctx, cancel := context.WithTimeout(ctx, verifyTimeout)
 	defer cancel()
 	url := strings.TrimRight(core.ResolveEndpoints(cfg.Brand).Open, "/") + "/open-apis/bot/v3/info"
@@ -519,7 +571,16 @@ func fetchBotInfo(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	if envelope.Data.OpenID == "" {
 		return nil, errors.New("open_id is empty")
 	}
-	return &botInfo{OpenID: envelope.Data.OpenID, AppName: envelope.Data.AppName}, nil
+	info := &botInfo{OpenID: envelope.Data.OpenID, AppName: envelope.Data.AppName}
+	sent := resp.Request
+	if sent == nil {
+		sent = req
+	}
+	if binding := dpop.BindingFromContext(sent.Context()); binding != nil {
+		info.DPoPProofProvider = binding.Key().ProofProviderName()
+	}
+	info.ClientAssertionProvider = credential.ClientAssertionProviderFromContext(sent.Context())
+	return info, nil
 }
 
 func fillTokenFields(id *Identity, token *larkauth.StoredUAToken) {

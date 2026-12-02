@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/dpop"
+	"github.com/larksuite/cli/internal/keysigner"
 )
 
 // TestNewUATCallOptions validates the extraction of options from CLI config.
@@ -23,7 +25,8 @@ func TestNewUATCallOptions(t *testing.T) {
 	errOut := &bytes.Buffer{}
 
 	signer := newFakeAuthSigner(t)
-	opts := NewUATCallOptions(cfg, errOut, signer)
+	selector := keysigner.DeviceCertSelector{CertSAN: "device.example"}
+	opts := NewUATCallOptions(cfg, errOut, signer, ProofProviderConfigList{{Name: dpop.DeviceCertProviderName, DeviceCertSelector: selector}})
 
 	if opts.AppId != "app123" {
 		t.Errorf("AppId = %q, want app123", opts.AppId)
@@ -40,10 +43,13 @@ func TestNewUATCallOptions(t *testing.T) {
 	if opts.ErrOut != errOut {
 		t.Error("ErrOut not set correctly")
 	}
-	if opts.AuthMethod != cfg.AuthMethod || opts.KeyLabel != cfg.KeyLabel || opts.Signer != signer {
+	if local, ok := opts.AssertionProvider.(*LocalAssertionProvider); !ok || local.KeyLabel != cfg.KeyLabel || local.Signer != signer {
 		t.Fatal("lost signing-key configuration")
 	}
 	if opts.DPoPMode != cfg.DPoPMode || opts.DPoPKeyStore == nil {
 		t.Fatal("lost local DPoP policy")
+	}
+	if len(opts.ProofProviderConfigs) != 1 || opts.ProofProviderConfigs[0].Name != dpop.DeviceCertProviderName || opts.ProofProviderConfigs[0].DeviceCertSelector.CertSAN != selector.CertSAN {
+		t.Fatal("lost device certificate selector for UAT refresh")
 	}
 }

@@ -6,6 +6,7 @@ package config
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -268,23 +269,12 @@ func cleanupReplacedSigningKeys(ctx context.Context, f *cmdutil.Factory, previou
 	}
 }
 
-// saveAsOnlyApp overwrites config.json with a single-app config.
-func saveAsOnlyApp(appId string, secret core.SecretInput, brand core.LarkBrand, lang, authMethod string, keyRef *core.KeyRef) error {
-	config := &core.MultiAppConfig{
-		Apps: []core.AppConfig{{
-			AppId: appId, AppSecret: secret, Brand: brand, Lang: i18n.Lang(lang), Users: []core.AppUser{},
-			AuthMethod: authMethod, KeyRef: keyRef,
-		}},
-	}
-	return core.SaveMultiAppConfig(config)
-}
-
 // saveInitConfig saves a new/updated app config, respecting --profile mode.
 // With profileName: appends or updates the named profile (preserves other profiles).
 // Without profileName: cleans up old config and saves as the only app.
 // authMethod/keyRef carry the credential type: ("", nil) for client_secret or
 // private_key_jwt_local_keypair plus its signer reference.
-func saveInitConfig(profileName string, existing *core.MultiAppConfig, f *cmdutil.Factory, appId string, secret core.SecretInput, brand core.LarkBrand, lang, authMethod string, keyRef *core.KeyRef) error {
+func saveInitConfig(profileName string, existing *core.MultiAppConfig, f *cmdutil.Factory, appId string, secret core.SecretInput, brand core.LarkBrand, lang, authMethod string, keyRef *core.KeyRef, proofProvider string) error {
 	var previous *core.MultiAppConfig
 	if existing != nil {
 		copied := *existing
@@ -292,7 +282,7 @@ func saveInitConfig(profileName string, existing *core.MultiAppConfig, f *cmduti
 		previous = &copied
 	}
 	if profileName != "" {
-		if err := saveAsProfile(existing, f.Keychain, profileName, appId, secret, brand, lang, authMethod, keyRef); err != nil {
+		if err := saveAsProfile(existing, f.Keychain, profileName, appId, secret, brand, lang, authMethod, keyRef, proofProvider); err != nil {
 			return err
 		}
 	} else {
@@ -303,7 +293,14 @@ func saveInitConfig(profileName string, existing *core.MultiAppConfig, f *cmduti
 				prior = app.Lang
 			}
 		}
-		if err := saveAsOnlyApp(appId, secret, brand, string(preferredLang(i18n.Lang(lang), prior)), authMethod, keyRef); err != nil {
+		if proofProvider == "" {
+			proofProvider = existing.PreferredProofProvider(brand, appId)
+		}
+		config := &core.MultiAppConfig{Apps: []core.AppConfig{{
+			AppId: appId, AppSecret: secret, Brand: brand, Lang: preferredLang(i18n.Lang(lang), prior), Users: []core.AppUser{},
+			AuthMethod: authMethod, KeyRef: keyRef, PreferredProofProvider: proofProvider,
+		}}}
+		if err := core.SaveMultiAppConfig(config); err != nil {
 			return err
 		}
 	}
@@ -335,12 +332,13 @@ func wrapSaveConfigError(err error) error {
 // saveAsProfile appends or updates a named profile in the config.
 // If a profile with the same name exists, it updates it; otherwise appends.
 // When updating, cleans up old keychain secrets if AppId changed.
-func saveAsProfile(existing *core.MultiAppConfig, kc keychain.KeychainAccess, profileName, appId string, secret core.SecretInput, brand core.LarkBrand, lang, authMethod string, keyRef *core.KeyRef) error {
+func saveAsProfile(existing *core.MultiAppConfig, kc keychain.KeychainAccess, profileName, appId string, secret core.SecretInput, brand core.LarkBrand, lang, authMethod string, keyRef *core.KeyRef, proofProvider string) error {
 	multi := existing
 	if multi == nil {
 		multi = &core.MultiAppConfig{}
 	}
 
+	previousProvider := multi.PreferredProofProvider(brand, appId)
 	if idx := findProfileIndexByName(multi, profileName); idx >= 0 {
 		// Clean up old keychain secret and user tokens if AppId changed
 		if multi.Apps[idx].AppId != appId {
@@ -350,6 +348,7 @@ func saveAsProfile(existing *core.MultiAppConfig, kc keychain.KeychainAccess, pr
 			}
 			multi.Apps[idx].Users = []core.AppUser{}
 		}
+		multi.Apps[idx].PreferredProofProvider = previousProvider
 		multi.Apps[idx].AppId = appId
 		multi.Apps[idx].AppSecret = secret
 		multi.Apps[idx].Brand = brand
@@ -364,16 +363,18 @@ func saveAsProfile(existing *core.MultiAppConfig, kc keychain.KeychainAccess, pr
 		}
 		// Append new profile
 		multi.Apps = append(multi.Apps, core.AppConfig{
-			Name:       profileName,
-			AppId:      appId,
-			AppSecret:  secret,
-			Brand:      brand,
-			Lang:       i18n.Lang(lang),
-			Users:      []core.AppUser{},
-			AuthMethod: authMethod,
-			KeyRef:     keyRef,
+			Name:                   profileName,
+			AppId:                  appId,
+			AppSecret:              secret,
+			Brand:                  brand,
+			Lang:                   i18n.Lang(lang),
+			Users:                  []core.AppUser{},
+			AuthMethod:             authMethod,
+			KeyRef:                 keyRef,
+			PreferredProofProvider: previousProvider,
 		})
 	}
+	multi.SetPreferredProofProvider(brand, appId, proofProvider)
 	return core.SaveMultiAppConfig(multi)
 }
 
@@ -416,7 +417,7 @@ func wrapUpdateExistingProfileErr(err error) error {
 	return errs.NewInternalError(errs.SubtypeSDKError, "failed to save config: %v", err).WithCause(err)
 }
 
-func updateExistingProfileWithoutSecret(existing *core.MultiAppConfig, profileName, appID string, brand core.LarkBrand, lang string) error {
+func updateExistingProfileWithoutSecret(existing *core.MultiAppConfig, profileName, appID string, brand core.LarkBrand, lang, proofProvider string) error {
 	if existing == nil {
 		return errs.NewValidationError(errs.SubtypeInvalidArgument, "App Secret cannot be empty for new configuration").
 			WithParam("--app-secret")
@@ -443,15 +444,16 @@ func updateExistingProfileWithoutSecret(existing *core.MultiAppConfig, profileNa
 			WithParam("--app-secret")
 	}
 
+	app.PreferredProofProvider = existing.PreferredProofProvider(brand, appID)
 	app.AppId = appID
 	app.Brand = brand
 	app.Lang = preferredLang(i18n.Lang(lang), app.Lang)
+	existing.SetPreferredProofProvider(brand, appID, proofProvider)
 	return core.SaveMultiAppConfig(existing)
 }
 
 func privateKeyFileResult(
 	ctx context.Context,
-	f *cmdutil.Factory,
 	appID, path string,
 	brand core.LarkBrand,
 ) (*configInitResult, error) {
@@ -475,9 +477,6 @@ func privateKeyFileResult(
 			WithParam("--private-key-file").
 			WithCause(err)
 	}
-	if err := runProbePrivateKeyJWTLocalKeyPair(ctx, f, brand, appID, signer, path); err != nil {
-		return nil, err
-	}
 	return &configInitResult{
 		Mode:       "existing",
 		Brand:      brand,
@@ -485,6 +484,7 @@ func privateKeyFileResult(
 		AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair,
 		KeyRef:     &core.KeyRef{Source: core.KeySourceFile, ID: path},
 		KeyID:      kid,
+		Signer:     signer,
 	}, nil
 }
 
@@ -499,7 +499,7 @@ func persistInitResult(opts *ConfigInitOptions, f *cmdutil.Factory, result *conf
 			copied.Apps = append([]core.AppConfig(nil), existing.Apps...)
 			previous = &copied
 		}
-		if err := saveInitConfig(opts.ProfileName, existing, f, result.AppID, core.SecretInput{}, result.Brand, opts.Lang, result.AuthMethod, result.KeyRef); err != nil {
+		if err := saveInitConfig(opts.ProfileName, existing, f, result.AppID, core.SecretInput{}, result.Brand, opts.Lang, result.AuthMethod, result.KeyRef, result.ProofProvider); err != nil {
 			return wrapSaveConfigError(err)
 		}
 		removeStaleSecretForPrivateKeyJWTLocalKeyPair(previous, opts.ProfileName, result.AppID, f.Keychain)
@@ -509,25 +509,15 @@ func persistInitResult(opts *ConfigInitOptions, f *cmdutil.Factory, result *conf
 		if err != nil {
 			return errs.NewInternalError(errs.SubtypeSDKError, "%v", err).WithCause(err)
 		}
-		if err := saveInitConfig(opts.ProfileName, existing, f, result.AppID, secret, result.Brand, opts.Lang, "", nil); err != nil {
+		if err := saveInitConfig(opts.ProfileName, existing, f, result.AppID, secret, result.Brand, opts.Lang, "", nil, result.ProofProvider); err != nil {
 			return wrapSaveConfigError(err)
 		}
 		return nil
 	case result.Mode == "existing" && result.AppID != "":
-		return wrapUpdateExistingProfileErr(updateExistingProfileWithoutSecret(existing, opts.ProfileName, result.AppID, result.Brand, opts.Lang))
+		return wrapUpdateExistingProfileErr(updateExistingProfileWithoutSecret(existing, opts.ProfileName, result.AppID, result.Brand, opts.Lang, result.ProofProvider))
 	default:
 		return errs.NewValidationError(errs.SubtypeInvalidArgument, "App ID and App Secret cannot be empty").WithParam("--app-id")
 	}
-}
-
-func probeInitResult(opts *ConfigInitOptions, f *cmdutil.Factory, result *configInitResult) error {
-	if result.AuthMethod == core.AuthMethodPrivateKeyJWTLocalKeyPair {
-		return runProbePrivateKeyJWTLocalKeyPair(opts.Ctx, f, result.Brand, result.AppID, result.Signer, result.KeyRef.ID)
-	}
-	if result.AppSecret != "" {
-		return runProbe(opts.Ctx, f, result.AppID, result.AppSecret, result.Brand)
-	}
-	return nil
 }
 
 func persistAndPrintResult(opts *ConfigInitOptions, f *cmdutil.Factory, result *configInitResult) error {
@@ -592,7 +582,6 @@ func configInitRun(opts *ConfigInitOptions) error {
 	if opts.PrivateKeyFile != "" {
 		result, fileErr := privateKeyFileResult(
 			opts.Ctx,
-			f,
 			opts.AppID,
 			opts.PrivateKeyFile,
 			parseBrand(opts.Brand),
@@ -600,7 +589,7 @@ func configInitRun(opts *ConfigInitOptions) error {
 		if fileErr != nil {
 			return fileErr
 		}
-		return persistAndPrintResult(opts, f, result)
+		return finishInitWithProbe(opts, result, func() error { return persistAndPrintResult(opts, f, result) })
 	}
 
 	// Fail before opening the TUI or starting remote registration.
@@ -616,21 +605,16 @@ func configInitRun(opts *ConfigInitOptions) error {
 
 	// Mode 1: Non-interactive
 	if opts.AppID != "" && opts.appSecret != "" {
-		brand := parseBrand(opts.Brand)
-		secret, err := core.ForStorage(opts.AppID, core.PlainSecret(opts.appSecret), f.Keychain)
-		if err != nil {
-			return errs.NewInternalError(errs.SubtypeSDKError, "%v", err).WithCause(err)
-		}
-		if err := saveInitConfig(opts.ProfileName, existing, f, opts.AppID, secret, brand, opts.Lang, "", nil); err != nil {
-			return wrapSaveConfigError(err)
-		}
-		output.PrintSuccess(f.IOStreams.ErrOut, fmt.Sprintf("Configuration saved to %s", core.GetConfigPath()))
-		printLangPreferenceConfirmation(opts)
-		output.PrintJson(f.IOStreams.Out, map[string]interface{}{"appId": opts.AppID, "appSecret": "****", "brand": brand})
-		if err := runProbe(opts.Ctx, f, opts.AppID, opts.appSecret, brand); err != nil {
-			return err
-		}
-		return nil
+		result := &configInitResult{Mode: "existing", AppID: opts.AppID, AppSecret: opts.appSecret, Brand: parseBrand(opts.Brand)}
+		return finishInitWithProbe(opts, result, func() error {
+			if err := persistInitResult(opts, f, result); err != nil {
+				return err
+			}
+			output.PrintSuccess(f.IOStreams.ErrOut, fmt.Sprintf("Configuration saved to %s", core.GetConfigPath()))
+			printLangPreferenceConfirmation(opts)
+			output.PrintJson(f.IOStreams.Out, map[string]interface{}{"appId": opts.AppID, "appSecret": "****", "brand": result.Brand})
+			return nil
+		})
 	}
 
 	// For interactive modes, prompt language selection if --lang was not explicitly set.
@@ -656,10 +640,7 @@ func configInitRun(opts *ConfigInitOptions) error {
 		if result == nil {
 			return errs.NewInternalError(errs.SubtypeSDKError, "app creation returned no result")
 		}
-		if err := persistAndPrintResult(opts, f, result); err != nil {
-			return err
-		}
-		return probeInitResult(opts, f, result)
+		return finishInitWithProbe(opts, result, func() error { return persistAndPrintResult(opts, f, result) })
 	}
 
 	// Mode 4: Interactive TUI (terminal)
@@ -674,23 +655,16 @@ func configInitRun(opts *ConfigInitOptions) error {
 				WithParam("--app-id")
 		}
 
-		if err := persistInitResult(opts, f, result); err != nil {
-			return err
-		}
-		if result.AuthMethod == core.AuthMethodPrivateKeyJWTLocalKeyPair {
-			if err := probeInitResult(opts, f, result); err != nil {
+		return finishInitWithProbe(opts, result, func() error {
+			if err := persistInitResult(opts, f, result); err != nil {
 				return err
 			}
-		}
-
-		if result.Mode == "existing" {
-			output.PrintSuccess(f.IOStreams.ErrOut, fmt.Sprintf(msg.ConfigSaved, result.AppID))
-		}
-		printLangPreferenceConfirmation(opts)
-		if result.AuthMethod != core.AuthMethodPrivateKeyJWTLocalKeyPair {
-			return probeInitResult(opts, f, result)
-		}
-		return nil
+			if result.Mode == "existing" {
+				output.PrintSuccess(f.IOStreams.ErrOut, fmt.Sprintf(msg.ConfigSaved, result.AppID))
+			}
+			printLangPreferenceConfirmation(opts)
+			return nil
+		})
 	}
 
 	// Non-terminal: cannot run interactive mode, guide user to --new
@@ -745,11 +719,11 @@ func configInitRun(opts *ConfigInitOptions) error {
 	if resolvedAppId == "" && defaults != nil {
 		resolvedAppId = defaults.AppId
 	}
-	var resolvedSecret core.SecretInput
-	if appSecretInput != "" {
-		resolvedSecret = core.PlainSecret(appSecretInput)
-	} else if defaults != nil {
+	resolvedSecret := core.PlainSecret(appSecretInput)
+	keepPrivateKey := false
+	if appSecretInput == "" && defaults != nil {
 		resolvedSecret = defaults.AppSecret
+		keepPrivateKey = defaults.AuthMethod == core.AuthMethodPrivateKeyJWTLocalKeyPair
 	}
 	resolvedBrand := brandInput
 	if resolvedBrand == "" && defaults != nil {
@@ -759,24 +733,105 @@ func configInitRun(opts *ConfigInitOptions) error {
 		resolvedBrand = "feishu"
 	}
 
-	if resolvedAppId == "" || resolvedSecret.IsZero() {
+	if resolvedAppId == "" || (resolvedSecret.IsZero() && !keepPrivateKey) {
 		return errs.NewValidationError(errs.SubtypeInvalidArgument, "App ID and App Secret cannot be empty").
 			WithParam("--app-id")
 	}
 
-	storedSecret, err := core.ForStorage(resolvedAppId, resolvedSecret, f.Keychain)
-	if err != nil {
-		return errs.NewInternalError(errs.SubtypeSDKError, "%v", err).WithCause(err)
-	}
-	if err := saveInitConfig(opts.ProfileName, existing, f, resolvedAppId, storedSecret, parseBrand(resolvedBrand), opts.Lang, "", nil); err != nil {
-		return wrapSaveConfigError(err)
-	}
-	output.PrintSuccess(f.IOStreams.ErrOut, fmt.Sprintf("Configuration saved to %s", core.GetConfigPath()))
-	printLangPreferenceConfirmation(opts)
-	if appSecretInput != "" {
-		if err := runProbe(opts.Ctx, f, resolvedAppId, appSecretInput, parseBrand(resolvedBrand)); err != nil {
+	result := &configInitResult{Mode: "existing", AppID: resolvedAppId, AppSecret: appSecretInput, Brand: parseBrand(resolvedBrand)}
+	return finishInitWithProbe(opts, result, func() error {
+		if keepPrivateKey {
+			if err := persistInitResult(opts, f, result); err != nil {
+				return err
+			}
+		} else {
+			storedSecret, err := core.ForStorage(resolvedAppId, resolvedSecret, f.Keychain)
+			if err != nil {
+				return errs.NewInternalError(errs.SubtypeSDKError, "%v", err).WithCause(err)
+			}
+			if err := saveInitConfig(opts.ProfileName, existing, f, resolvedAppId, storedSecret, parseBrand(resolvedBrand), opts.Lang, "", nil, result.ProofProvider); err != nil {
+				return wrapSaveConfigError(err)
+			}
+		}
+		output.PrintSuccess(f.IOStreams.ErrOut, fmt.Sprintf("Configuration saved to %s", core.GetConfigPath()))
+		printLangPreferenceConfirmation(opts)
+		return nil
+	})
+}
+
+// Discover the proposed app's policy before changing the target profile. Ordinary
+// secret setup retains its save-first behavior when no enterprise proof is required.
+func finishInitWithProbe(opts *ConfigInitOptions, result *configInitResult, save func() error) error {
+	f := opts.Factory
+	ca := auth.ClientAuth{AppID: result.AppID, AppSecret: result.AppSecret}
+	if result.AuthMethod == core.AuthMethodPrivateKeyJWTLocalKeyPair {
+		if result.Signer == nil {
+			return errs.NewConfigError(errs.SubtypeInvalidConfig, "private-key JWT probe requires a key signer")
+		}
+		ca.AssertionProvider = &auth.LocalAssertionProvider{Signer: result.Signer, KeyLabel: result.KeyRef.ID}
+	} else if ca.AppSecret == "" {
+		if f.QueryTerminalConfig == nil {
+			return save()
+		}
+		cfg, err := core.RequireConfigForProfile(f.Keychain, opts.ProfileName)
+		if err != nil {
 			return err
 		}
+		if cfg.AppID != result.AppID || cfg.Brand != result.Brand {
+			return errs.NewValidationError(errs.SubtypeInvalidArgument, "App Secret cannot be empty when changing App ID or brand").WithParam("--app-secret")
+		}
+		if cfg.AuthMethod == core.AuthMethodPrivateKeyJWTLocalKeyPair {
+			return save()
+		}
+		ca.AppSecret = cfg.AppSecret
 	}
-	return nil
+
+	var providers auth.ProofProviderConfigList
+	if f.QueryTerminalConfig != nil && ca.AssertionProvider == nil {
+		httpClient, err := f.HttpClient()
+		if err != nil {
+			return retainRegisteredSecret(f, result, errs.NewNetworkError(errs.SubtypeNetworkTransport, "could not create the Terminal configuration HTTP client").WithCause(err))
+		}
+		ctx, cancel := context.WithTimeout(opts.Ctx, probeTimeout)
+		defer cancel()
+		providers, err = f.QueryTerminalConfig(ctx, httpClient, result.Brand, ca, f.IOStreams.ErrOut)
+		if err != nil {
+			if err := probeAfterTerminalLookupFailure(opts.Ctx, httpClient, ca, result.Brand, err, f.IOStreams.ErrOut); err != nil {
+				return retainRegisteredSecret(f, result, err)
+			}
+			return save()
+		}
+	}
+
+	if len(providers) != 0 || opts.PrivateKeyFile != "" {
+		var err error
+		result.ProofProvider, err = runProbe(opts.Ctx, f, ca, result.Brand, providers)
+		if err != nil {
+			return retainRegisteredSecret(f, result, err)
+		}
+		return save()
+	}
+	if err := save(); err != nil {
+		return err
+	}
+	if result.AppSecret == "" && ca.AssertionProvider == nil {
+		return nil
+	}
+	_, err := runProbe(opts.Ctx, f, ca, result.Brand, providers)
+	return err
+}
+
+// A new registration returns the app secret only once. Preserve it without replacing
+// the user's working profile when discovery or enterprise verification fails.
+func retainRegisteredSecret(f *cmdutil.Factory, result *configInitResult, cause error) error {
+	if result.Mode != "create" || result.AppSecret == "" {
+		return cause
+	}
+	ref, err := core.ForStorage(result.AppID, core.PlainSecret(result.AppSecret), f.Keychain)
+	if err != nil {
+		return errs.NewInternalError(errs.SubtypeStorage, "app %s was registered but its secret could not be saved", result.AppID).
+			WithCause(errors.Join(cause, err)).WithHint("recover the app secret in the developer console before retrying setup")
+	}
+	fmt.Fprintf(f.IOStreams.ErrOut, "App %s was registered. Its secret was retained in the credential store (service %s, account %s). Retry config init with --app-id %s --app-secret-stdin using that secret.\n", result.AppID, keychain.LarkCliService, ref.Ref.ID, result.AppID)
+	return cause
 }

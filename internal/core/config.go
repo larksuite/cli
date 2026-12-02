@@ -68,6 +68,8 @@ type AppConfig struct {
 	DPoPMode   DPoPMode    `json:"dpopMode,omitempty"`
 	Users      []AppUser   `json:"users"`
 
+	PreferredProofProvider string `json:"preferredProofProvider,omitempty"` // Last successful enterprise provider.
+
 	// AuthMethod selects how tokens are minted. Empty == AuthMethodClientSecret
 	// (back-compat). private_key_jwt_local_keypair uses the generated key or PEM
 	// file selected by KeyRef instead of sending an app secret.
@@ -268,6 +270,9 @@ func GetConfigPath() string {
 // message text.
 var ErrMalformedConfig = errors.New("malformed config")
 
+// ErrEmptyAppList identifies the empty workspace written by config remove.
+var ErrEmptyAppList = fmt.Errorf("invalid config format: no apps: %w", ErrMalformedConfig)
+
 // LoadMultiAppConfig loads multi-app config from disk.
 func LoadMultiAppConfig() (*MultiAppConfig, error) {
 	data, err := vfs.ReadFile(GetConfigPath())
@@ -280,9 +285,45 @@ func LoadMultiAppConfig() (*MultiAppConfig, error) {
 		return nil, fmt.Errorf("invalid config format: %w: %w", ErrMalformedConfig, err)
 	}
 	if len(multi.Apps) == 0 {
+		if multi.Apps != nil {
+			return nil, ErrEmptyAppList
+		}
 		return nil, fmt.Errorf("invalid config format: no apps: %w", ErrMalformedConfig)
 	}
 	return &multi, nil
+}
+
+func (a *AppConfig) matchesApp(brand LarkBrand, appID string) bool {
+	return a.AppId == appID && ParseBrand(string(a.Brand)) == ParseBrand(string(brand))
+}
+
+// PreferredProofProvider returns the last verified enterprise provider for the app.
+func (m *MultiAppConfig) PreferredProofProvider(brand LarkBrand, appID string) string {
+	if m == nil {
+		return ""
+	}
+	for i := range m.Apps {
+		if app := &m.Apps[i]; app.matchesApp(brand, appID) {
+			return app.PreferredProofProvider
+		}
+	}
+	return ""
+}
+
+// SetPreferredProofProvider updates all profiles for the app and reports whether any changed.
+func (m *MultiAppConfig) SetPreferredProofProvider(brand LarkBrand, appID, provider string) bool {
+	if provider == "" {
+		return false
+	}
+	changed := false
+	for i := range m.Apps {
+		app := &m.Apps[i]
+		if app.matchesApp(brand, appID) && app.PreferredProofProvider != provider {
+			app.PreferredProofProvider = provider
+			changed = true
+		}
+	}
+	return changed
 }
 
 // SaveMultiAppConfig saves config to disk.

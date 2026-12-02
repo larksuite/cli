@@ -43,8 +43,6 @@ type LoginOptions struct {
 	DeviceCode string
 }
 
-var pollDeviceToken = larkauth.PollDeviceToken
-
 func resolveClientAuth(f *cmdutil.Factory, cfg *core.CliConfig) (larkauth.ClientAuth, error) {
 	signer, err := larkauth.ResolveConfigSigner(cfg, f.Keychain)
 	if err != nil {
@@ -335,14 +333,14 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 	if err != nil {
 		return err
 	}
-	clientAuth, err := resolveClientAuth(f, config)
+	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient)
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err
 		}
 		return errs.NewAuthenticationError(errs.SubtypeUnknown, "device authorization failed: %v", err).WithCause(err)
 	}
-	authResp, err := larkauth.RequestDeviceAuthorization(opts.Ctx, httpClient, clientAuth, config.Brand, finalScope, f.IOStreams.ErrOut)
+	authResp, err := flow.Authorize(opts.Ctx, finalScope)
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err
@@ -352,7 +350,15 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 
 	// --no-wait: return immediately with device code and URL
 	if opts.NoWait {
-		if err := saveLoginRequestedScope(authResp.DeviceCode, finalScope); err != nil {
+		pending := loginScopeCacheRecord{
+			RequestedScope:     finalScope,
+			ProofProvider:      authResp.ProofProvider,
+			AuthHelperEndpoint: authResp.AuthHelperEndpoint,
+		}
+		if err := saveLoginScopeCache(authResp.DeviceCode, pending); err != nil {
+			if authResp.ProofProvider != "" {
+				return errs.NewInternalError(errs.SubtypeStorage, "could not save the proof provider for device authorization").WithCause(err)
+			}
 			fmt.Fprintf(f.IOStreams.ErrOut, "[lark-cli] [WARN] auth login: failed to cache requested scopes: %v\n", err)
 		}
 		data := map[string]interface{}{
@@ -399,8 +405,7 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 
 	// Step 3: Poll for token
 	log(msg.WaitingAuth)
-	result, err := pollLoginDeviceToken(opts.Ctx, httpClient, config, clientAuth,
-		authResp.DeviceCode, authResp.Interval, authResp.ExpiresIn, f.IOStreams.ErrOut)
+	result, err := flow.PollToken(opts.Ctx, *authResp)
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err
@@ -425,82 +430,7 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 		}
 		return errs.NewAuthenticationError(errs.SubtypeUnknown, "authorization failed: %s", result.Message)
 	}
-	if result.Token == nil {
-		return errs.NewAuthenticationError(errs.SubtypeTokenMissing, "authorization succeeded but no token returned")
-	}
-	keyStore := dpop.NewKeyStore(nil)
-	cleanupPendingKey := func(cause error) error {
-		if result.Token.DPoP == nil {
-			return cause
-		}
-		return cleanupUncommittedLoginDPoPKey(opts.Ctx, keyStore, result.Token.DPoP.Key(), cause)
-	}
-
-	// Step 6: Get user info
-	log(msg.AuthSuccess)
-	sdk, err := f.LarkClient()
-	if err != nil {
-		return cleanupPendingKey(errs.NewInternalError(errs.SubtypeSDKError,
-			"failed to get SDK: %v", err).WithCause(err))
-	}
-	openId, userName, err := getUserInfo(opts.Ctx, sdk, result.Token.AccessToken, result.Token.DPoP)
-	if err != nil {
-		if problem, ok := errs.ProblemOf(err); ok && problem.Category == errs.CategoryPolicy {
-			return cleanupPendingKey(err)
-		}
-		return cleanupPendingKey(errs.NewAuthenticationError(errs.SubtypeUnknown,
-			"failed to get user info: %v", err).WithCause(err))
-	}
-
-	scopeSummary := loadLoginScopeSummary(config.AppID, openId, finalScope, result.Token.Scope)
-	scopeSummary.StatusMessage = result.Token.StatusMessage
-
-	// Step 7: Store token
-	now := time.Now().UnixMilli()
-	if result.Token.DPoP != nil {
-		now = result.Token.DPoP.Key().Clock().Now().UnixMilli()
-	}
-	storedToken := &larkauth.StoredUAToken{
-		UserOpenId:       openId,
-		AppId:            config.AppID,
-		AccessToken:      result.Token.AccessToken,
-		RefreshToken:     result.Token.RefreshToken,
-		ExpiresAt:        now + int64(result.Token.ExpiresIn)*1000,
-		RefreshExpiresAt: now + int64(result.Token.RefreshExpiresIn)*1000,
-		Scope:            result.Token.Scope,
-		GrantedAt:        now,
-		TokenType:        larkauth.StoredTokenTypeBearer,
-	}
-	if result.Token.DPoP != nil {
-		if err := keyStore.SaveContext(opts.Ctx, result.Token.DPoP.Key()); err != nil {
-			return cleanupPendingKey(errs.NewInternalError(errs.SubtypeStorage,
-				"failed to save DPoP key: %v", err).WithCause(err))
-		}
-		storedToken.TokenType = larkauth.StoredTokenTypeDPoP
-		storedToken.DPoPKeyID = result.Token.DPoP.KeyID
-		storedToken.DPoPJKT = result.Token.DPoP.JKT
-		storedToken.DPoPKeySecurityLevel = string(result.Token.DPoP.KeyStoreSecureLevel)
-		clockState := result.Token.DPoP.Key().Clock().State()
-		storedToken.ClockOffsetMs = clockState.OffsetMillis
-		storedToken.ClockSyncedAtMs = clockState.SyncedAtMillis
-	}
-	scopeSummary.Refresh = newLoginRefreshInfo(config.Brand, config.AppID, storedToken)
-	if err := larkauth.SetStoredToken(storedToken); err != nil {
-		return cleanupPendingKey(errs.NewInternalError(errs.SubtypeStorage,
-			"failed to save token: %v", err).WithCause(err))
-	}
-
-	// Step 8: Update config — overwrite Users to single user, clean old tokens
-	if err := syncLoginUserToProfile(config.ProfileName, config.AppID, openId, userName, f.IOStreams.ErrOut); err != nil {
-		return rollbackCommittedLoginToken(config.AppID, openId, err)
-	}
-
-	if issue := ensureRequestedScopesGranted(finalScope, result.Token.Scope, msg, scopeSummary); issue != nil {
-		return handleLoginScopeIssue(opts, msg, f, issue, openId, userName)
-	}
-
-	writeLoginSuccess(opts, msg, f, openId, userName, scopeSummary)
-	return nil
+	return completeDeviceLogin(opts, config, msg, result.Token, finalScope, log)
 }
 
 // authLoginPollDeviceCode resumes the device flow by polling with a device code
@@ -508,20 +438,25 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *loginMsg, log func(string, ...interface{})) error {
 	f := opts.Factory
 
+	localCredentials := config.CredentialSource == "" || config.CredentialSource == core.CredentialSourceLocal
+	pending, err := loadLoginScopeCache(opts.DeviceCode)
+	if err != nil {
+		if localCredentials {
+			return errs.NewInternalError(errs.SubtypeStorage, "could not read the saved device authorization").
+				WithCause(err).WithHint("start a new login with the same scopes to obtain a new device code")
+		}
+		fmt.Fprintf(f.IOStreams.ErrOut, "[lark-cli] [WARN] auth login: failed to load cached requested scopes: %v\n", err)
+	}
 	httpClient, err := f.HttpClient()
 	if err != nil {
 		return err
 	}
-	clientAuth, err := resolveClientAuth(f, config)
+	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient)
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err
 		}
 		return errs.NewAuthenticationError(errs.SubtypeUnknown, "authorization failed: %v", err).WithCause(err)
-	}
-	requestedScope, err := loadLoginRequestedScope(opts.DeviceCode)
-	if err != nil {
-		fmt.Fprintf(f.IOStreams.ErrOut, "[lark-cli] [WARN] auth login: failed to load cached requested scopes: %v\n", err)
 	}
 	cleanupRequestedScope := func() {
 		if err := removeLoginRequestedScope(opts.DeviceCode); err != nil {
@@ -536,7 +471,12 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 		fmt.Fprintln(f.IOStreams.ErrOut, msg.AgentTimeoutHint(recovery.RenderContext{Profile: f.Invocation.Profile}))
 	}
 	log(msg.WaitingAuth)
-	result, err := pollLoginDeviceToken(opts.Ctx, httpClient, config, clientAuth, opts.DeviceCode, 5, 600, f.IOStreams.ErrOut)
+	grant := larkauth.DeviceAuthResponse{DeviceCode: opts.DeviceCode, Interval: 5, ExpiresIn: 600}
+	if localCredentials {
+		grant.ProofProvider = pending.ProofProvider
+		grant.AuthHelperEndpoint = pending.AuthHelperEndpoint
+	}
+	result, err := flow.PollToken(opts.Ctx, grant)
 	if err != nil {
 		if problem, ok := errs.ProblemOf(err); ok &&
 			problem.Category == errs.CategoryPolicy && problem.Subtype == errs.SubtypeAccessDenied {
@@ -558,15 +498,29 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 		return errs.NewAuthenticationError(errs.SubtypeUnknown, "authorization failed: %s", result.Message)
 	}
 	defer cleanupRequestedScope()
-	if result.Token == nil {
+	return completeDeviceLogin(opts, config, msg, result.Token, pending.RequestedScope, log)
+}
+
+func completeDeviceLogin(opts *LoginOptions, config *core.CliConfig, msg *loginMsg, token *larkauth.DeviceFlowTokenData, requestedScope string, log func(string, ...interface{})) error {
+	f := opts.Factory
+	if token == nil {
 		return errs.NewAuthenticationError(errs.SubtypeTokenMissing, "authorization succeeded but no token returned")
 	}
-	keyStore := dpop.NewKeyStore(nil)
 	cleanupPendingKey := func(cause error) error {
-		if result.Token.DPoP == nil {
+		if token.DPoP == nil {
 			return cause
 		}
-		return cleanupUncommittedLoginDPoPKey(opts.Ctx, keyStore, result.Token.DPoP.Key(), cause)
+		cleanupCtx := context.Background()
+		if opts.Ctx != nil {
+			cleanupCtx = context.WithoutCancel(opts.Ctx)
+		}
+		if cleanupErr := token.DPoP.Key().Delete(cleanupCtx); cleanupErr != nil {
+			return errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
+				"failed to clean up an uncommitted DPoP key: %v", cleanupErr).
+				WithCause(errors.Join(cause, cleanupErr)).
+				WithHint("%s", dpop.KeyStoreUnavailableHint)
+		}
+		return cause
 	}
 
 	// Get user info
@@ -576,7 +530,7 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 		return cleanupPendingKey(errs.NewInternalError(errs.SubtypeSDKError,
 			"failed to get SDK: %v", err).WithCause(err))
 	}
-	openId, userName, err := getUserInfo(opts.Ctx, sdk, result.Token.AccessToken, result.Token.DPoP)
+	openId, userName, err := getUserInfo(opts.Ctx, sdk, token.AccessToken, token.DPoP)
 	if err != nil {
 		if problem, ok := errs.ProblemOf(err); ok && problem.Category == errs.CategoryPolicy {
 			return cleanupPendingKey(err)
@@ -585,37 +539,31 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 			"failed to get user info: %v", err).WithCause(err))
 	}
 
-	scopeSummary := loadLoginScopeSummary(config.AppID, openId, requestedScope, result.Token.Scope)
-	scopeSummary.StatusMessage = result.Token.StatusMessage
+	scopeSummary := loadLoginScopeSummary(config.AppID, openId, requestedScope, token.Scope)
+	scopeSummary.StatusMessage = token.StatusMessage
 
 	// Store token
 	now := time.Now().UnixMilli()
-	if result.Token.DPoP != nil {
-		now = result.Token.DPoP.Key().Clock().Now().UnixMilli()
+	if token.DPoP != nil {
+		now = token.DPoP.Key().Clock().Now().UnixMilli()
 	}
 	storedToken := &larkauth.StoredUAToken{
 		UserOpenId:       openId,
 		AppId:            config.AppID,
-		AccessToken:      result.Token.AccessToken,
-		RefreshToken:     result.Token.RefreshToken,
-		ExpiresAt:        now + int64(result.Token.ExpiresIn)*1000,
-		RefreshExpiresAt: now + int64(result.Token.RefreshExpiresIn)*1000,
-		Scope:            result.Token.Scope,
+		AccessToken:      token.AccessToken,
+		RefreshToken:     token.RefreshToken,
+		ExpiresAt:        now + int64(token.ExpiresIn)*1000,
+		RefreshExpiresAt: now + int64(token.RefreshExpiresIn)*1000,
+		Scope:            token.Scope,
 		GrantedAt:        now,
 		TokenType:        larkauth.StoredTokenTypeBearer,
 	}
-	if result.Token.DPoP != nil {
-		if err := keyStore.SaveContext(opts.Ctx, result.Token.DPoP.Key()); err != nil {
+	if token.DPoP != nil {
+		if err := token.DPoP.Key().Save(opts.Ctx); err != nil {
 			return cleanupPendingKey(errs.NewInternalError(errs.SubtypeStorage,
 				"failed to save DPoP key: %v", err).WithCause(err))
 		}
-		storedToken.TokenType = larkauth.StoredTokenTypeDPoP
-		storedToken.DPoPKeyID = result.Token.DPoP.KeyID
-		storedToken.DPoPJKT = result.Token.DPoP.JKT
-		storedToken.DPoPKeySecurityLevel = string(result.Token.DPoP.KeyStoreSecureLevel)
-		clockState := result.Token.DPoP.Key().Clock().State()
-		storedToken.ClockOffsetMs = clockState.OffsetMillis
-		storedToken.ClockSyncedAtMs = clockState.SyncedAtMillis
+		storedToken.SetDPoPBinding(token.DPoP)
 	}
 	scopeSummary.Refresh = newLoginRefreshInfo(config.Brand, config.AppID, storedToken)
 	if err := larkauth.SetStoredToken(storedToken); err != nil {
@@ -624,30 +572,16 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 	}
 
 	// Update config — overwrite Users to single user, clean old tokens
-	if err := syncLoginUserToProfile(config.ProfileName, config.AppID, openId, userName, f.IOStreams.ErrOut); err != nil {
+	if err := syncLoginUserToProfile(config, openId, userName, storedToken.DPoPProvider, f.IOStreams.ErrOut); err != nil {
 		return rollbackCommittedLoginToken(config.AppID, openId, err)
 	}
 
-	if issue := ensureRequestedScopesGranted(requestedScope, result.Token.Scope, msg, scopeSummary); issue != nil {
+	if issue := ensureRequestedScopesGranted(requestedScope, token.Scope, msg, scopeSummary); issue != nil {
 		return handleLoginScopeIssue(opts, msg, f, issue, openId, userName)
 	}
 
 	writeLoginSuccess(opts, msg, f, openId, userName, scopeSummary)
 	return nil
-}
-
-func cleanupUncommittedLoginDPoPKey(ctx context.Context, store *dpop.KeyStore, key *dpop.Key, cause error) error {
-	cleanupCtx := context.Background()
-	if ctx != nil {
-		cleanupCtx = context.WithoutCancel(ctx)
-	}
-	if cleanupErr := store.DeleteKeyContext(cleanupCtx, key); cleanupErr != nil {
-		return errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
-			"failed to clean up an uncommitted DPoP key: %v", cleanupErr).
-			WithCause(errors.Join(cause, cleanupErr)).
-			WithHint("%s", dpop.KeyStoreUnavailableHint)
-	}
-	return cause
 }
 
 func rollbackCommittedLoginToken(appID, openID string, cause error) error {
@@ -660,36 +594,51 @@ func rollbackCommittedLoginToken(appID, openID string, cause error) error {
 	return cause
 }
 
-func pollLoginDeviceToken(ctx context.Context, httpClient *http.Client, config *core.CliConfig, clientAuth larkauth.ClientAuth, deviceCode string, interval, expiresIn int, errOut io.Writer) (*larkauth.DeviceFlowResult, error) {
-	if config != nil && config.CredentialSource == core.CredentialSourceLocal {
-		return larkauth.PollDeviceTokenWithMode(ctx, httpClient, clientAuth, config.Brand,
-			deviceCode, interval, expiresIn, errOut, core.EffectiveDPoPMode(config.DPoPMode))
+func newLoginDeviceFlow(ctx context.Context, f *cmdutil.Factory, config *core.CliConfig, httpClient *http.Client) (larkauth.DeviceFlow, error) {
+	ca, err := resolveClientAuth(f, config)
+	if err != nil {
+		return larkauth.DeviceFlow{}, err
 	}
-	return pollDeviceToken(ctx, httpClient, clientAuth, config.Brand,
-		deviceCode, interval, expiresIn, errOut)
+	flow := larkauth.DeviceFlow{
+		HTTPClient: httpClient,
+		ClientAuth: ca,
+		Brand:      config.Brand,
+		ErrOut:     f.IOStreams.ErrOut,
+		DPoPMode:   core.DPoPModeDisabled,
+	}
+	if config.CredentialSource == core.CredentialSourceLocal {
+		flow.DPoPMode = config.DPoPMode
+	}
+	if f.QueryTerminalConfig != nil && (config.CredentialSource == "" || config.CredentialSource == core.CredentialSourceLocal) {
+		flow.ProofProviderConfigs, err = f.QueryTerminalConfig(ctx, httpClient, config.Brand, ca, f.IOStreams.ErrOut)
+	}
+	return flow, err
 }
 
 // syncLoginUserToProfile persists the logged-in user info into the named profile.
-func syncLoginUserToProfile(profileName, appID, openID, userName string, errOut io.Writer) error {
+func syncLoginUserToProfile(config *core.CliConfig, openID, userName, provider string, errOut io.Writer) error {
 	multi, err := core.LoadMultiAppConfig()
 	if err != nil {
 		return errs.NewInternalError(errs.SubtypeStorage, "load config: %v", err).WithCause(err)
 	}
 
-	app := findProfileByName(multi, profileName)
+	app := findProfileByName(multi, config.ProfileName)
 	if app == nil {
-		return errs.NewConfigError(errs.SubtypeNotConfigured, "profile %q not found in config", profileName)
+		return errs.NewConfigError(errs.SubtypeNotConfigured, "profile %q not found in config", config.ProfileName)
 	}
 
 	oldUsers := append([]core.AppUser(nil), app.Users...)
 	app.Users = []core.AppUser{{UserOpenId: openID, UserName: userName}}
+	if dpop.IsEnterpriseProvider(provider) {
+		multi.SetPreferredProofProvider(config.Brand, config.AppID, provider)
+	}
 	if err := core.SaveMultiAppConfig(multi); err != nil {
 		return errs.NewInternalError(errs.SubtypeStorage, "save config: %v", err).WithCause(err)
 	}
 
 	for _, oldUser := range oldUsers {
 		if oldUser.UserOpenId != openID {
-			if err := larkauth.RemoveStoredToken(appID, oldUser.UserOpenId); err != nil && errOut != nil {
+			if err := larkauth.RemoveStoredToken(config.AppID, oldUser.UserOpenId); err != nil && errOut != nil {
 				fmt.Fprintf(errOut, "[lark-cli] [WARN] auth login: failed to remove credentials for a replaced user: %v\n", err)
 			}
 		}

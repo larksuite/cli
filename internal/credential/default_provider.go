@@ -17,7 +17,6 @@ import (
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/errclass"
 	"github.com/larksuite/cli/internal/keychain"
-	"github.com/larksuite/cli/internal/keysigner"
 
 	extcred "github.com/larksuite/cli/extension/credential"
 )
@@ -139,10 +138,9 @@ func strictModeToIdentitySupport(multi *core.MultiAppConfig, profileOverride str
 // DefaultTokenProvider resolves UAT/TAT using keychain + direct HTTP calls.
 // No SDK/LarkClient dependency — eliminates circular dependency with Factory.
 type DefaultTokenProvider struct {
-	defaultAcct   *DefaultAccountProvider
-	httpClient    func() (*http.Client, error)
-	errOut        io.Writer
-	resolveSigner func(*core.CliConfig) (keysigner.Signer, error)
+	defaultAcct *DefaultAccountProvider
+	httpClient  func() (*http.Client, error)
+	errOut      io.Writer
 
 	tatMu        sync.Mutex
 	tatResult    *TokenResult
@@ -169,40 +167,65 @@ func NewDefaultTokenProvider(defaultAcct *DefaultAccountProvider, httpClient fun
 		httpClient:  httpClient,
 		errOut:      errOut,
 		timeNow:     time.Now,
-		resolveSigner: func(cfg *core.CliConfig) (keysigner.Signer, error) {
-			return auth.ResolveConfigSigner(cfg, defaultAcct.keychain())
-		},
 	}
 }
 
 func (p *DefaultTokenProvider) ResolveToken(ctx context.Context, req TokenSpec) (*TokenResult, error) {
 	switch req.Type {
 	case TokenTypeUAT:
-		return p.resolveUAT(ctx)
+		return p.resolveUAT(ctx, nil, "")
 	case TokenTypeTAT:
-		return p.resolveTAT(ctx)
+		return p.resolveTAT(ctx, tatReissue{})
 	default:
 		return nil, fmt.Errorf("unsupported token type: %s", req.Type)
 	}
 }
 
+// ReissueToken renews a grant after OpenAPI challenged the token sent on the wire.
+func (p *DefaultTokenProvider) ReissueToken(ctx context.Context, original *TokenResult, rejectedTokenHash string) (*TokenResult, error) {
+	if original == nil || original.Source != core.CredentialSourceLocal || rejectedTokenHash == "" {
+		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "a local grant and its challenged token are required").WithCause(dpop.ErrBindingMismatch)
+	}
+	switch original.spec.Type {
+	case TokenTypeUAT:
+		return p.resolveUAT(ctx, original, rejectedTokenHash)
+	case TokenTypeTAT:
+		return p.resolveTAT(ctx, tatReissue{original: original, rejectedTokenHash: rejectedTokenHash})
+	default:
+		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "unknown token type for local grant").WithCause(dpop.ErrBindingMismatch)
+	}
+}
+
 // resolveUAT resolves a user access token. Not cached (unlike TAT) because UAT
 // may be refreshed between calls and GetValidAccessToken handles its own caching.
-func (p *DefaultTokenProvider) resolveUAT(ctx context.Context) (*TokenResult, error) {
+func (p *DefaultTokenProvider) resolveUAT(ctx context.Context, original *TokenResult, rejectedTokenHash string) (*TokenResult, error) {
 	acct, err := p.defaultAcct.ResolveAccount(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if original != nil && (acct.AppID != original.spec.AppID || acct.Brand != original.brand || acct.UserOpenId != original.userOpenID) {
+		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "identity changed during user token reissue").WithCause(dpop.ErrBindingMismatch)
 	}
 	httpClient, err := p.httpClient()
 	if err != nil {
 		return nil, err
 	}
 	cfg := acct.ToCliConfig()
-	signer, err := p.resolveSigner(cfg)
+	signer, err := auth.ResolveConfigSigner(cfg, p.defaultAcct.keychain())
 	if err != nil {
 		return nil, err
 	}
-	resolved, err := auth.GetValidAccessToken(ctx, httpClient, auth.NewUATCallOptions(cfg, p.errOut, signer))
+	providers, err := auth.FetchTerminalConfig(ctx, httpClient, cfg.Brand, auth.ClientAuthFromConfig(cfg, signer), p.errOut)
+	if err != nil {
+		return nil, err
+	}
+	opts := auth.NewUATCallOptions(cfg, p.errOut, signer, providers)
+	var resolved *auth.AccessTokenResult
+	if original == nil {
+		resolved, err = auth.GetValidAccessToken(ctx, httpClient, opts)
+	} else {
+		resolved, err = auth.ReissueAccessToken(ctx, httpClient, opts, rejectedTokenHash)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -211,33 +234,45 @@ func (p *DefaultTokenProvider) resolveUAT(ctx context.Context) (*TokenResult, er
 	if stored != nil {
 		scopes = stored.Scope
 	}
-	return &TokenResult{Token: resolved.AccessToken, Scopes: scopes, DPoP: resolved.DPoP}, nil
+	return &TokenResult{
+		Token: resolved.AccessToken, Scopes: scopes, Source: core.CredentialSourceLocal, DPoP: resolved.DPoP,
+		spec: TokenSpec{Type: TokenTypeUAT, AppID: acct.AppID}, brand: acct.Brand, userOpenID: acct.UserOpenId,
+	}, nil
+}
+
+// A TAT can need reissuing after a resource challenge or an unavailable Helper.
+type tatReissue struct {
+	original          *TokenResult
+	rejectedTokenHash string
+	helperFailure     error
 }
 
 // resolveTAT caches minted tenant tokens in memory and renews them before their
 // server-provided expiry. Each provider shares one in-flight mint while independent
 // waiters retain their own cancellation.
-func (p *DefaultTokenProvider) resolveTAT(ctx context.Context) (*TokenResult, error) {
+func (p *DefaultTokenProvider) resolveTAT(ctx context.Context, reissue tatReissue) (*TokenResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	p.tatMu.Lock()
 	now := p.currentTimeForToken(p.tatResult)
-	if p.tatResult != nil && now.Before(p.tatRefreshAt) && now.Before(p.tatExpiresAt) {
-		result := cloneTokenResult(p.tatResult)
+	if p.tatResult != nil && now.Before(p.tatRefreshAt) && now.Before(p.tatExpiresAt) &&
+		(reissue.rejectedTokenHash == "" || auth.AccessTokenHash(p.tatResult.Token) != reissue.rejectedTokenHash) {
+		result := p.tatResult
 		p.tatMu.Unlock()
-		return result, nil
+		return result.copyForTATRequest(reissue)
 	}
 	call := p.tatRefresh
 	if call == nil {
 		call = &tatRefreshCall{done: make(chan struct{})}
 		p.tatRefresh = call
+		previous := p.tatResult
 		go func() {
 			// Shared work belongs to the provider, not the first caller. Bound
 			// its lifetime even when every caller stops waiting.
 			mintCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tatRefreshTimeout)
 			defer cancel()
-			result, lifetime, err := p.doResolveTAT(mintCtx)
+			result, lifetime, err := p.doResolveTAT(mintCtx, previous, reissue)
 			p.tatMu.Lock()
 			defer p.tatMu.Unlock()
 			if err == nil {
@@ -246,11 +281,11 @@ func (p *DefaultTokenProvider) resolveTAT(ctx context.Context) (*TokenResult, er
 				if proportional := lifetime / 10; proportional < refreshAhead {
 					refreshAhead = proportional
 				}
-				p.tatResult = cloneTokenResult(result)
+				p.tatResult = result
 				p.tatExpiresAt = now.Add(lifetime)
 				p.tatRefreshAt = p.tatExpiresAt.Add(-refreshAhead)
 			}
-			call.result = cloneTokenResult(result)
+			call.result = result
 			call.err = err
 			p.tatRefresh = nil
 			close(call.done)
@@ -261,7 +296,10 @@ func (p *DefaultTokenProvider) resolveTAT(ctx context.Context) (*TokenResult, er
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-call.done:
-		return cloneTokenResult(call.result), call.err
+		if call.err != nil {
+			return nil, call.err
+		}
+		return call.result.copyForTATRequest(reissue)
 	}
 }
 
@@ -279,31 +317,80 @@ func (p *DefaultTokenProvider) currentTimeForToken(result *TokenResult) time.Tim
 	return p.currentTime()
 }
 
-func cloneTokenResult(result *TokenResult) *TokenResult {
-	if result == nil {
-		return nil
+func (result *TokenResult) copyForTATRequest(reissue tatReissue) (*TokenResult, error) {
+	if reissue.original != nil && (result.spec != reissue.original.spec || result.brand != reissue.original.brand || !result.replaces(reissue.rejectedTokenHash)) {
+		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "tenant token recovery requires a new grant for the original application").WithCause(dpop.ErrBindingMismatch)
 	}
 	cloned := *result
-	return &cloned
+	return &cloned, nil
 }
 
-func (p *DefaultTokenProvider) doResolveTAT(ctx context.Context) (*TokenResult, time.Duration, error) {
+func (p *DefaultTokenProvider) doResolveTAT(ctx context.Context, previous *TokenResult, reissue tatReissue) (*TokenResult, time.Duration, error) {
 	acct, err := p.defaultAcct.ResolveAccount(ctx)
 	if err != nil {
 		return nil, 0, err
+	}
+	if reissue.original != nil && (acct.AppID != reissue.original.spec.AppID || acct.Brand != reissue.original.brand) {
+		return nil, 0, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "application changed during tenant token recovery").WithCause(dpop.ErrBindingMismatch)
 	}
 	httpClient, err := p.httpClient()
 	if err != nil {
 		return nil, 0, err
 	}
 	cfg := acct.ToCliConfig()
-	signer, err := p.resolveSigner(cfg)
+	signer, err := auth.ResolveConfigSigner(cfg, p.defaultAcct.keychain())
 	if err != nil {
 		return nil, 0, err
 	}
-	token, err := FetchTAT(ctx, httpClient, acct.Brand, auth.ClientAuthFromConfig(cfg, signer), acct.DPoPMode)
+	ca := auth.ClientAuthFromConfig(cfg, signer)
+	var providers auth.ProofProviderConfigList
+	if reissue.helperFailure != nil {
+		providers, err = auth.RequeryAfterHelperFailure(ctx, httpClient, acct.Brand, ca, reissue.helperFailure, p.errOut)
+	} else {
+		providers, err = auth.FetchTerminalConfig(ctx, httpClient, acct.Brand, ca, p.errOut)
+	}
 	if err != nil {
 		return nil, 0, err
+	}
+	var preferred string
+	if len(providers) > 0 {
+		if reissue.helperFailure != nil {
+			preferred = dpop.DeviceCertProviderName
+		} else if previous != nil && previous.spec.AppID == acct.AppID && previous.brand == acct.Brand && dpop.IsEnterpriseProvider(previous.DPoP.Key().ProofProviderName()) {
+			preferred = previous.DPoP.Key().ProofProviderName()
+		}
+	}
+	token, err := FetchTAT(ctx, httpClient, acct.Brand, ca, acct.DPoPMode, providers, preferred, p.errOut)
+	if err != nil {
+		return nil, 0, err
+	}
+	if previous != nil && previous.Token == token.AccessToken &&
+		previous.DPoP.Key().ProofProviderName() != token.DPoP.Key().ProofProviderName() {
+		return nil, 0, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "Token Endpoint returned the previous tenant access token when changing its binding").WithCause(dpop.ErrBindingMismatch)
+	}
+	grant := &TokenResult{
+		Token: token.AccessToken, DPoP: token.DPoP, Source: core.CredentialSourceLocal,
+		ClientAssertionProvider: token.clientAssertionProvider,
+		spec:                    TokenSpec{Type: TokenTypeTAT, AppID: acct.AppID}, brand: acct.Brand,
+	}
+	if reissue.original != nil && !grant.replaces(reissue.rejectedTokenHash) {
+		return nil, 0, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "tenant token reissue requires a new access token with its matching binding").WithCause(dpop.ErrBindingMismatch)
+	}
+	if token.DPoP.Key().ProofProviderName() == dpop.AuthHelperProviderName {
+		token.DPoP.RecoverToken = func(ctx context.Context, failure error) (string, *dpop.Binding, context.Context, error) {
+			result, err := p.resolveTAT(ctx, tatReissue{
+				original: grant, rejectedTokenHash: auth.AccessTokenHash(grant.Token), helperFailure: failure,
+			})
+			if err != nil {
+				return "", nil, nil, err
+			}
+			return result.Token, result.DPoP, WithClientAssertionProvider(ctx, result.ClientAssertionProvider), nil
+		}
+	}
+	if token.DPoP != nil {
+		if err := auth.RememberProofMethod(acct.Brand, acct.AppID, token.DPoP.Key().ProofProviderName()); err != nil {
+			return nil, 0, err
+		}
 	}
 	if token.StatusMessage != "" && p.errOut != nil {
 		fmt.Fprintf(p.errOut, "[lark-cli] tat-client: %s\n", token.StatusMessage)
@@ -322,5 +409,5 @@ func (p *DefaultTokenProvider) doResolveTAT(ctx context.Context) (*TokenResult, 
 	if lifetime <= 0 {
 		return nil, 0, fmt.Errorf("TAT response has invalid expires_in %d", token.ExpiresIn)
 	}
-	return &TokenResult{Token: token.AccessToken, DPoP: token.DPoP}, lifetime, nil
+	return grant, lifetime, nil
 }

@@ -79,7 +79,7 @@ func TestRevokeToken_MissingSigningKeyDoesNotUseSecret(t *testing.T) {
 		return nil, nil
 	})}
 	err := RevokeToken(context.Background(), client, ClientAuth{AppID: "cli_revoke", AppSecret: "must-not-send",
-		AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair, Signer: signer, KeyLabel: "missing-key"}, core.BrandFeishu, "token", "refresh_token")
+		AssertionProvider: &LocalAssertionProvider{Signer: signer, KeyLabel: "missing-key"}}, core.BrandFeishu, "token", "refresh_token")
 	p, ok := errs.ProblemOf(err)
 	if !ok || p.Category != errs.CategoryAuthentication || p.Subtype != errs.SubtypeSigningKeyMissing || !errors.Is(err, keysigner.ErrKeyNotFound) || signer.ensureCalls != 0 {
 		t.Fatalf("error=%v, key creations=%d", err, signer.ensureCalls)
@@ -87,8 +87,7 @@ func TestRevokeToken_MissingSigningKeyDoesNotUseSecret(t *testing.T) {
 }
 
 func TestRevokeToken_PrivateKeyJWT(t *testing.T) {
-	ca := ClientAuth{AppID: "cli_revoke", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair,
-		KeyLabel: "app-key", Signer: newFakeAuthSigner(t)}
+	ca := ClientAuth{AppID: "cli_revoke", AssertionProvider: &LocalAssertionProvider{KeyLabel: "app-key", Signer: newFakeAuthSigner(t)}}
 	for _, brand := range []core.LarkBrand{core.BrandFeishu, core.BrandLark} {
 		client := &http.Client{Transport: revokeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if err := req.ParseForm(); err != nil {

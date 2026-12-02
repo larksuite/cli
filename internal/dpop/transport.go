@@ -4,12 +4,14 @@
 package dpop
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
 
 // Transport signs access-token requests at the final request boundary. Place it
@@ -38,20 +40,21 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	request := req.Clone(req.Context())
 	request.Header = req.Header.Clone()
-	if key, ok := tokenEndpointKeyFromContext(request.Context()); ok {
-		proof, err := key.SignProofContext(request.Context(), request.Method, request.URL.String())
-		if err != nil {
+	if endpoint, ok := tokenEndpointProofFromContext(request.Context()); ok {
+		if err := endpoint.sign(request); err != nil {
 			closeRequestBody(request)
+			if endpoint.pair != nil || endpoint.key.ProofProviderName() == AuthHelperProviderName {
+				return nil, err
+			}
 			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
 				"failed to generate Token Endpoint DPoP proof: %v", err).
 				WithCause(err).
 				WithHint("%s", KeyStoreUnavailableHint)
 		}
-		request.Header.Set(ProofHeader, proof)
 		return roundTripWithoutReplay(base, request)
 	}
-	binding, bound := BindingFromContext(request.Context())
-	if !bound {
+	binding := BindingFromContext(request.Context())
+	if binding == nil {
 		return base.RoundTrip(request)
 	}
 
@@ -63,9 +66,32 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			"DPoP token binding does not match the request authorization").
 			WithHint("re-authorize the profile to replace the inconsistent token binding")
 	}
-	proof, err := binding.SignProofContext(request.Context(), request.Method, request.URL.String())
+	proof, err := binding.SignProof(request.Context(), request.Method, request.URL.String())
+	if errors.Is(err, authhelper.ErrEndpointUnavailable) && binding.Key().ProofProviderName() == AuthHelperProviderName && binding.RecoverToken != nil {
+		// The resource request has not been sent. Only a newly issued token may use the new signer.
+		token, replacement, requestCtx, recoverErr := binding.RecoverToken(WithBinding(request.Context(), nil), err)
+		if recoverErr != nil {
+			closeRequestBody(request)
+			return nil, recoverErr
+		}
+		if token == "" || token == binding.Token || (replacement != nil && replacement.Token != token) {
+			closeRequestBody(request)
+			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "replacement grant did not return a new access token with its matching binding").WithCause(ErrBindingMismatch)
+		}
+		request = request.WithContext(WithBinding(requestCtx, replacement))
+		binding = replacement
+		if binding == nil {
+			request.Header.Set("Authorization", "Bearer "+token)
+			request.Header.Del(ProofHeader)
+			return roundTripWithoutReplay(base, request)
+		}
+		proof, err = binding.SignProof(request.Context(), request.Method, request.URL.String())
+	}
 	if err != nil {
 		closeRequestBody(request)
+		if binding.Key().ProofProviderName() == AuthHelperProviderName {
+			return nil, err
+		}
 		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
 			"failed to generate DPoP proof: %v", err).
 			WithCause(err).
@@ -91,5 +117,10 @@ func roundTripWithoutReplay(base http.RoundTripper, request *http.Request) (*htt
 	if request.Body == nil || request.Body == http.NoBody {
 		request.Body = io.NopCloser(http.NoBody)
 	}
-	return base.RoundTrip(request)
+	resp, err := base.RoundTrip(request)
+	if resp != nil && resp.Request == nil {
+		// Policy recovery needs the Authorization header after any Helper fallback.
+		resp.Request = request
+	}
+	return resp, err
 }

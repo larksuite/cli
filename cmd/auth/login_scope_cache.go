@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 
+	"github.com/larksuite/cli/errs"
 	larkauth "github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/validate"
@@ -19,7 +20,9 @@ import (
 var loginScopeCacheSafeChars = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
 
 type loginScopeCacheRecord struct {
-	RequestedScope string `json:"requested_scope"`
+	RequestedScope     string `json:"requested_scope"`
+	ProofProvider      string `json:"proof_provider,omitempty"`
+	AuthHelperEndpoint string `json:"auth_helper_endpoint,omitempty"`
 }
 
 // loginScopeCacheDir returns the directory used to persist auth login --no-wait
@@ -42,34 +45,34 @@ func sanitizeLoginScopeCacheKey(deviceCode string) string {
 	return sanitized
 }
 
-// saveLoginRequestedScope persists the requested scope string for a device_code.
-func saveLoginRequestedScope(deviceCode, requestedScope string) error {
+// saveLoginScopeCache records the requested scope and provider until this device flow finishes.
+func saveLoginScopeCache(deviceCode string, record loginScopeCacheRecord) error {
 	if err := vfs.MkdirAll(loginScopeCacheDir(), 0700); err != nil {
 		return err
 	}
-	data, err := json.Marshal(loginScopeCacheRecord{RequestedScope: requestedScope})
+	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
 	return validate.AtomicWrite(loginScopeCachePath(deviceCode), data, 0600)
 }
 
-// loadLoginRequestedScope loads the cached requested scope string for a device_code.
-// It returns an empty string if no cache entry exists.
-func loadLoginRequestedScope(deviceCode string) (string, error) {
+func loadLoginScopeCache(deviceCode string) (loginScopeCacheRecord, error) {
 	data, err := vfs.ReadFile(loginScopeCachePath(deviceCode))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
+			return loginScopeCacheRecord{}, nil
 		}
-		return "", err
+		return loginScopeCacheRecord{}, err
 	}
-	var record loginScopeCacheRecord
+	var record *loginScopeCacheRecord
 	if err := json.Unmarshal(data, &record); err != nil {
-		_ = vfs.Remove(loginScopeCachePath(deviceCode))
-		return "", err
+		return loginScopeCacheRecord{}, err
 	}
-	return record.RequestedScope, nil
+	if record == nil {
+		return loginScopeCacheRecord{}, errs.NewInternalError(errs.SubtypeStorage, "saved device authorization must be a JSON object")
+	}
+	return *record, nil
 }
 
 // removeLoginRequestedScope deletes the cache entry for a device_code.

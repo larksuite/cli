@@ -62,6 +62,7 @@ func newTestAPIClient(t *testing.T, rt http.RoundTripper) (*APIClient, *bytes.Bu
 	cfg := &core.CliConfig{AppID: "test-app", AppSecret: "test-secret", Brand: core.BrandFeishu}
 	return &APIClient{
 		SDK:        sdk,
+		HTTP:       httpClient,
 		ErrOut:     errBuf,
 		Credential: testCred,
 		Config:     cfg,

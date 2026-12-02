@@ -8,6 +8,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,17 +24,57 @@ type fixedClock struct{ now time.Time }
 
 func (c fixedClock) Now() time.Time { return c.now }
 
+func TestDeviceKeyKeepsPolicyAcrossCertificateRotation(t *testing.T) {
+	ctx := context.Background()
+	activeCert := "first"
+	provider := deviceCertProvider{
+		selector: keysigner.DeviceCertSelector{CertSAN: "device.test"},
+		read: func(_ context.Context, selector keysigner.DeviceCertSelector) ([]*x509.Certificate, error) {
+			if selector.CertSAN != "device.test" || activeCert == "" {
+				return nil, keysigner.ErrDeviceCertNotFound
+			}
+			return []*x509.Certificate{{}}, nil
+		},
+		sign: func(_ context.Context, selector keysigner.DeviceCertSelector, _ json.RawMessage) (string, error) {
+			if selector.CertSAN != "device.test" {
+				t.Fatalf("unexpected signing policy: %+v", selector)
+			}
+			return activeCert, nil
+		},
+	}
+	key, created, err := provider.GenerateDPoPKey(ctx, "")
+	if err != nil || created || key.ID() != "" || key.ProofProviderName() != DeviceCertProviderName || key.SecurityLevel() != keysigner.SecurityLevelL1 {
+		t.Fatalf("device key = %v, created = %v, err = %v", key, created, err)
+	}
+	for _, cert := range []string{"first", "renewed"} {
+		activeCert = cert
+		if got, err := key.signProof(ctx, proofRequest{method: "GET", url: "https://example.test/", tokenOperation: TokenAcquire}); err != nil || got != activeCert {
+			t.Fatalf("signed with %q, want %q: %v", got, activeCert, err)
+		}
+	}
+	activeCert = ""
+	if err := key.ProbeWritable(ctx); !errors.Is(err, keysigner.ErrDeviceCertNotFound) {
+		t.Fatalf("probe after certificate removal = %v", err)
+	}
+}
+
 func TestProofIsIndependentlyVerifiableAndBoundToRequest(t *testing.T) {
 	binding, signer := transportTestBinding(t)
 	key := binding.Key()
 	now := time.Unix(1700000000, 0)
 	key.clock = NewClockWithState(fixedClock{now}, ClockState{OffsetMillis: 3600000})
 	seen := map[string]bool{}
-	for range 2 {
-		proof, err := key.SignProof("post", "HTTPS://EXAMPLE.COM:443/a/%7e/b/../c?secret=query#fragment")
-		if err != nil {
-			t.Fatal(err)
-		}
+	ctx := context.Background()
+	const target = "HTTPS://EXAMPLE.COM:443/a/%7e/b/../c?secret=query#fragment"
+	tokenProof, err := key.signProof(ctx, proofRequest{method: "post", url: target, tokenOperation: TokenAcquire})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resourceProof, err := binding.SignProof(ctx, "post", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, proof := range []string{tokenProof, resourceProof} {
 		parts := strings.Split(proof, ".")
 		if len(parts) != 3 {
 			t.Fatal("proof is not compact JWS")
@@ -114,31 +155,6 @@ func TestProofIsIndependentlyVerifiableAndBoundToRequest(t *testing.T) {
 	}
 }
 
-func TestNormalizeHTUPreservesResourceIdentity(t *testing.T) {
-	for _, tc := range []struct{ in, want string }{
-		{"https://EXAMPLE.com:443", "https://example.com/"},
-		{"http://example.com:80/A//B/", "http://example.com/A//B/"},
-		{"https://example.com:8443/A?x=1#f", "https://example.com:8443/A"},
-		{"https://example.com/a/%2e%2e/b/%2f/%3f/%23", "https://example.com/b/%2F/%3F/%23"},
-		{"https://example.com/a/b/..", "https://example.com/a/"},
-		{"https://example.com/../../x", "https://example.com/x"},
-		{"https://example.com/%41%7a%30%2d%2e%5f%7e", "https://example.com/Az0-._~"},
-		{"https://[2001:DB8::1]:443/a", "https://[2001:db8::1]/a"},
-		{"https://[2001:db8::1]:8443/a", "https://[2001:db8::1]:8443/a"},
-		{"https://example.com/a%252Fb", "https://example.com/a%252Fb"},
-	} {
-		got, err := NormalizeHTU(tc.in)
-		if err != nil || got != tc.want {
-			t.Errorf("%q => %q, %v; want %q", tc.in, got, err, tc.want)
-		}
-	}
-	for _, raw := range []string{"", "/relative", "https:///missing-host", "https://user:pass@example.com/a", "ftp://example.com/a", "https://example.com/%zz", "https://example.com:bad/a"} {
-		if _, err := NormalizeHTU(raw); err == nil {
-			t.Errorf("accepted unsafe URL %q", raw)
-		}
-	}
-}
-
 type wrongSignatureSigner struct {
 	keysigner.Signer
 	signature []byte
@@ -153,15 +169,15 @@ func TestProofRejectsSignerFailuresAndMalformedSignatures(t *testing.T) {
 	binding, signer := transportTestBinding(t)
 	cause := errors.New("signing denied")
 	signer.signErr = cause
-	if proof, err := binding.SignProof("GET", "https://example.com/"); proof != "" || !errors.Is(err, cause) {
+	if proof, err := binding.SignProof(context.Background(), "GET", "https://example.com/"); proof != "" || !errors.Is(err, cause) {
 		t.Fatalf("signing failure = %q, %v", proof, err)
 	}
 	for _, tc := range []struct {
 		length    int
 		algorithm string
 	}{{63, "ES256"}, {65, "ES256"}, {64, "RS256"}} {
-		key := newKey("key", &signer.key.PublicKey, wrongSignatureSigner{Signer: signer, signature: make([]byte, tc.length), algorithm: tc.algorithm}, NewClock(nil))
-		if proof, err := key.SignProof("GET", "https://example.com/"); err == nil || proof != "" {
+		key := newLocalKey(nil, "key", &signer.key.PublicKey, wrongSignatureSigner{Signer: signer, signature: make([]byte, tc.length), algorithm: tc.algorithm}, NewClock(nil))
+		if proof, err := key.signProof(context.Background(), proofRequest{method: "GET", url: "https://example.com/", tokenOperation: TokenAcquire}); err == nil || proof != "" {
 			t.Fatal("accepted incompatible signer output")
 		}
 	}

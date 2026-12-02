@@ -107,6 +107,9 @@ func TestAuthStatusRun_VerifyReportsBotIdentity(t *testing.T) {
 	if got.Identities.Bot.OpenID != "ou_bot" {
 		t.Fatalf("bot open id = %q, want ou_bot", got.Identities.Bot.OpenID)
 	}
+	if strings.Contains(stdout.String(), `"dpopProofProvider"`) || strings.Contains(stdout.String(), `"clientAssertionProvider"`) {
+		t.Fatal("client-secret Bearer verification must omit both providers")
+	}
 	if got.Identities.User.Status != "missing" {
 		t.Fatalf("user status = %q, want missing", got.Identities.User.Status)
 	}
@@ -209,12 +212,14 @@ type statusOutput struct {
 }
 
 type statusIdentity struct {
-	Status    string             `json:"status"`
-	Available bool               `json:"available"`
-	Verified  *bool              `json:"verified"`
-	OpenID    string             `json:"openId"`
-	Hint      string             `json:"hint"`
-	Error     *statusPolicyError `json:"error"`
+	Status                  string             `json:"status"`
+	Available               bool               `json:"available"`
+	Verified                *bool              `json:"verified"`
+	OpenID                  string             `json:"openId"`
+	Hint                    string             `json:"hint"`
+	Error                   *statusPolicyError `json:"error"`
+	DPoPProofProvider       string             `json:"dpopProofProvider"`
+	ClientAssertionProvider string             `json:"clientAssertionProvider"`
 }
 
 type statusPolicyError struct {

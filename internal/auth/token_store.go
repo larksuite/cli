@@ -11,8 +11,11 @@ import (
 	"time"
 
 	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/keychain"
+	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 	"github.com/larksuite/cli/internal/recovery"
 )
 
@@ -32,6 +35,8 @@ type StoredUAToken struct {
 	Scope                string `json:"scope"`
 	GrantedAt            int64  `json:"grantedAt"` // Unix ms
 	TokenType            string `json:"tokenType,omitempty"`
+	DPoPProvider         string `json:"dpopProvider,omitempty"`
+	AuthHelperEndpoint   string `json:"authHelperEndpoint,omitempty"`
 	DPoPKeyID            string `json:"dpopKeyId,omitempty"`
 	DPoPJKT              string `json:"dpopJkt,omitempty"`
 	DPoPKeySecurityLevel string `json:"dpopKeySecurityLevel,omitempty"`
@@ -110,13 +115,12 @@ func withCorruptTokenRecovery(err error) error {
 	return recovery.Attach(err, recovery.UserAuthorization())
 }
 
-// ResolveDPoPBindingContext restores a stored DPoP binding using the caller's
-// cancellation and deadline for platform key access.
-func ResolveDPoPBindingContext(ctx context.Context, token *StoredUAToken, store *dpop.KeyStore) (*dpop.Binding, error) {
+func (token *StoredUAToken) restoreDPoPBinding(ctx context.Context, store *dpop.KeyStore, config ProofProviderConfig) (*dpop.Binding, error) {
 	if token == nil || token.TokenType == "" || token.TokenType == StoredTokenTypeBearer {
 		return nil, nil
 	}
-	if token.TokenType != StoredTokenTypeDPoP || token.DPoPKeyID == "" || token.DPoPJKT == "" {
+	if token.TokenType != StoredTokenTypeDPoP ||
+		(token.DPoPProvider != dpop.DeviceCertProviderName && (token.DPoPKeyID == "" || token.DPoPJKT == "")) {
 		return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 			"stored DPoP token is missing its key binding"), dpopReauthorizationHint(
 			"run `lark-cli auth login` to re-authorize this profile"))
@@ -124,8 +128,19 @@ func ResolveDPoPBindingContext(ctx context.Context, token *StoredUAToken, store 
 	if store == nil {
 		store = dpop.NewKeyStore(nil)
 	}
-	key, err := store.LoadContext(ctx, token.DPoPKeyID)
+	config.Name = token.DPoPProvider
+	provider, err := config.ResolveDPoPProvider(store, token.AppId, extcred.TokenTypeUAT)
+	var key *dpop.Key
+	if err == nil {
+		key, err = provider.RestoreDPoPKey(ctx, token.DPoPKeyID)
+	}
 	if err != nil {
+		if token.DPoPProvider == dpop.AuthHelperProviderName {
+			return nil, err
+		}
+		if errors.Is(err, keysigner.ErrDeviceCertSelector) {
+			return nil, errs.NewAuthenticationError(errs.SubtypeDeviceCertUnavailable, "device certificate signing requires a Terminal certificate selection policy").WithCause(err).WithHint("supply the current Terminal issuer CN or SAN policy for this profile")
+		}
 		if problem, ok := errs.ProblemOf(err); ok && problem.Hint != "" {
 			return nil, err
 		}
@@ -148,10 +163,11 @@ func ResolveDPoPBindingContext(ctx context.Context, token *StoredUAToken, store 
 			WithCause(err), dpopReauthorizationHint(
 			"run `lark-cli auth login` to re-authorize this profile"))
 	}
+
 	if token.DPoPKeySecurityLevel != "" &&
 		token.DPoPKeySecurityLevel != string(binding.KeyStoreSecureLevel) {
 		return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch,
-			"stored DPoP token and key protection level do not match"),
+			"stored DPoP token and key protection level do not match").WithCause(dpop.ErrBindingMismatch),
 			dpopReauthorizationHint("run `lark-cli auth login` to re-authorize this profile"))
 	}
 	return binding, nil
@@ -203,7 +219,7 @@ func writeStoredToken(appID, userOpenID, account string, token *StoredUAToken) e
 	// The token now owns its new key. Best-effort cleanup of the superseded key
 	// happens only after the token write, so a cleanup failure cannot roll back
 	// into a token record whose new key was deleted by the caller.
-	if previous != nil && previous.DPoPKeyID != token.DPoPKeyID {
+	if previous != nil && !previous.isSameDPoPKey(token) {
 		cleanupStoredTokenKey(previous)
 	}
 	return nil
@@ -251,6 +267,23 @@ func deleteStoredToken(appID, userOpenID string) error {
 	return nil
 }
 
+func (token *StoredUAToken) proofProviderName() string {
+	if token.DPoPProvider == "" {
+		return dpop.LocalKeyProviderName
+	}
+	return token.DPoPProvider
+}
+
+func (token *StoredUAToken) matchesProofProvider(name, endpoint string) bool {
+	return token.proofProviderName() == name && (name != dpop.AuthHelperProviderName ||
+		authhelper.SameEndpoint(token.AuthHelperEndpoint, endpoint))
+}
+
+func (token *StoredUAToken) isSameDPoPKey(other *StoredUAToken) bool {
+	return other != nil && token.DPoPKeyID == other.DPoPKeyID &&
+		token.matchesProofProvider(other.proofProviderName(), other.AuthHelperEndpoint)
+}
+
 func cleanupStoredTokenKey(token *StoredUAToken) {
 	if token == nil || token.DPoPKeyID == "" {
 		return
@@ -262,11 +295,16 @@ func cleanupStoredTokenKey(token *StoredUAToken) {
 			keychain.LogAuthError("dpop", "cleanup-token-key", err)
 			return
 		}
-		if current != nil && current.DPoPKeyID == token.DPoPKeyID {
+		if token.isSameDPoPKey(current) {
 			return
 		}
 	}
-	if err := dpop.NewKeyStore(nil).Delete(token.DPoPKeyID); err != nil {
+	config := ProofProviderConfig{Name: token.DPoPProvider}
+	provider, err := config.ResolveDPoPProvider(dpop.NewKeyStore(nil), token.AppId, extcred.TokenTypeUAT)
+	if err == nil {
+		err = provider.DeleteDPoPKey(context.Background(), token.DPoPKeyID)
+	}
+	if err != nil {
 		keychain.LogAuthError("dpop", "cleanup-token-key", err)
 	}
 }
@@ -372,4 +410,15 @@ func applyClockState(token *StoredUAToken, clock *dpop.AdjustableClock) {
 	state := clock.State()
 	token.ClockOffsetMs = state.OffsetMillis
 	token.ClockSyncedAtMs = state.SyncedAtMillis
+}
+
+// SetDPoPBinding records the signer and its clock in the token transaction.
+func (token *StoredUAToken) SetDPoPBinding(binding *dpop.Binding) {
+	token.TokenType = StoredTokenTypeDPoP
+	token.DPoPProvider = binding.Key().ProofProviderName()
+	token.AuthHelperEndpoint = binding.Key().AuthHelperEndpoint()
+	token.DPoPKeyID = binding.KeyID
+	token.DPoPJKT = binding.JKT
+	token.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)
+	applyClockState(token, binding.Key().Clock())
 }

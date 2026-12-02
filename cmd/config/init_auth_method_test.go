@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -71,13 +72,21 @@ func TestConfigInitNewDefaultsToClientSecret(t *testing.T) {
 	})
 	rt := &fakeRT{}
 	f, _ := fakeFactory(t, rt)
+	queries := 0
+	f.QueryTerminalConfig = func(_ context.Context, _ *http.Client, brand core.LarkBrand, ca larkauth.ClientAuth, _ io.Writer) (larkauth.ProofProviderConfigList, error) {
+		queries++
+		if brand != core.BrandFeishu || ca.AppID != "cli_test" || ca.AppSecret != "test-secret" || ca.AssertionProvider != nil {
+			t.Fatal("Terminal lookup did not use the registered app secret")
+		}
+		return larkauth.ProofProviderConfigList{}, nil
+	}
 	cmd := NewCmdConfigInit(f, nil)
 	cmd.SetArgs([]string{"--new"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if rt.tatCalls != 1 || rt.probeCalls != 1 {
-		t.Fatalf("client-secret registration made %d TAT and %d probe calls", rt.tatCalls, rt.probeCalls)
+	if queries != 1 || rt.tatCalls != 1 || rt.probeCalls != 1 {
+		t.Fatalf("client-secret registration made %d Terminal, %d TAT and %d probe calls", queries, rt.tatCalls, rt.probeCalls)
 	}
 	saved, err := core.LoadMultiAppConfig()
 	if err != nil {
@@ -109,6 +118,10 @@ func registrationTokenTransport(t *testing.T, appID string) *fakeRT {
 	}}
 }
 
+func unexpectedTerminalLookup(context.Context, *http.Client, core.LarkBrand, larkauth.ClientAuth, io.Writer) (larkauth.ProofProviderConfigList, error) {
+	return nil, errors.New("unexpected Terminal configuration lookup for private_key_jwt")
+}
+
 func TestConfigInitPrivateKeyJWTLocalKeyPairRegistration(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -130,6 +143,7 @@ func TestConfigInitPrivateKeyJWTLocalKeyPairRegistration(t *testing.T) {
 			signers := []keysigner.Signer{registeredSigner}
 			rt := registrationTokenTransport(t, "cli_test")
 			f, _ := fakeFactory(t, rt)
+			f.QueryTerminalConfig = unexpectedTerminalLookup
 			if tc.provider == keysigner.SoftwareSignerName {
 				signers = []keysigner.Signer{&probeTestSigner{ensureErr: keysigner.ErrUnavailable}, registeredSigner}
 			}
@@ -267,6 +281,7 @@ func TestConfigInitPrivateKeyFileSelectsPrivateKeyJWTLocalKeyPair(t *testing.T) 
 			path, keyPEM := writeTestPrivateKey(t, key)
 			rt := registrationTokenTransport(t, "cli_file")
 			f, _ := fakeFactory(t, rt)
+			f.QueryTerminalConfig = unexpectedTerminalLookup
 			out := new(bytes.Buffer)
 			f.IOStreams.Out = out
 			cmd := NewCmdConfigInit(f, func(opts *ConfigInitOptions) error {
@@ -307,7 +322,7 @@ func TestConfigInitPrivateKeyFileSelectsPrivateKeyJWTLocalKeyPair(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := runProbePrivateKeyJWTLocalKeyPair(context.Background(), f, cfg.Brand, cfg.AppID, signer, cfg.KeyLabel); err != nil {
+			if _, err := runProbe(context.Background(), f, larkauth.ClientAuthFromConfig(cfg, signer), cfg.Brand, nil); err != nil {
 				t.Fatal(err)
 			}
 			if rt.tatCalls != 2 {

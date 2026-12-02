@@ -68,10 +68,22 @@ type KeyStore struct {
 	pending  sync.Map
 }
 
-func NewKeyStore(kc keychain.KeychainAccess) *KeyStore {
-	store := newKeyStoreWithSigners(kc, nil)
-	store.signers = append(store.signers, keysigner.NewPlatformSigners(signerDirectory)...)
-	store.signers = append(store.signers, newSoftwareSigner(store.keychain))
+// NewKeyStore uses the supplied signers in order. With no arguments after kc,
+// it tries platform signers first, followed by the software signer.
+func NewKeyStore(kc keychain.KeychainAccess, signers ...keysigner.Signer) *KeyStore {
+	if kc == nil {
+		kc = keychain.Default()
+	}
+	store := &KeyStore{keychain: kc}
+	if signers == nil {
+		store.signers = append(keysigner.NewPlatformSigners(signerDirectory), newSoftwareSigner(kc))
+		return store
+	}
+	for _, signer := range signers {
+		if signer != nil {
+			store.signers = append(store.signers, signer)
+		}
+	}
 	return store
 }
 
@@ -84,27 +96,10 @@ func signerDirectory(backend string) (string, error) {
 	return validate.SafeEnvDirPath(filepath.Join(directory, "keysigner", backend), "DPoP signer directory")
 }
 
-// NewKeyStoreWithSigner is an injection seam for platform implementations and
-// hermetic tests. Production callers should use NewKeyStore.
-func NewKeyStoreWithSigner(kc keychain.KeychainAccess, signer keysigner.Signer) *KeyStore {
-	var signers []keysigner.Signer
-	if signer != nil {
-		signers = []keysigner.Signer{signer}
-	}
-	return newKeyStoreWithSigners(kc, signers)
-}
-
-func newKeyStoreWithSigners(kc keychain.KeychainAccess, signers []keysigner.Signer) *KeyStore {
-	if kc == nil {
-		kc = keychain.Default()
-	}
-	return &KeyStore{keychain: kc, signers: signers}
-}
-
-// ProbeWritableContext verifies both public-metadata persistence and the exact
+// ProbeWritable verifies both public-metadata persistence and the exact
 // generate/sign/delete capability needed by a DPoP flow. It must run before a
 // Token Endpoint request when DPoP is required.
-func (s *KeyStore) ProbeWritableContext(ctx context.Context) error {
+func (s *KeyStore) ProbeWritable(ctx context.Context) error {
 	if s == nil || s.keychain == nil || len(s.signers) == 0 {
 		return keysigner.ErrUnavailable
 	}
@@ -121,36 +116,11 @@ func (s *KeyStore) ProbeWritableContext(ctx context.Context) error {
 	})
 }
 
-// ProbeKeyWritableContext validates metadata persistence and the exact signer
-// already owned by a binding. It never selects or probes a different provider.
-func (s *KeyStore) ProbeKeyWritableContext(ctx context.Context, key *Key) error {
-	if s == nil || s.keychain == nil || key == nil || key.signer == nil {
-		return keysigner.ErrUnavailable
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return withKeyStoreLockContext(ctx, func() error {
-		if err := s.probeMetadataWritable(); err != nil {
-			return err
-		}
-		return probeSigner(ctx, key.signer)
-	})
-}
-
-// RequireWritableContext fails before a Token Endpoint request when the
-// resulting DPoP binding could not be persisted safely.
-func (s *KeyStore) RequireWritableContext(ctx context.Context) error {
-	return wrapKeyStoreProbeError(s.ProbeWritableContext(ctx))
-}
-
-// RequireWritableForReauthorizationContext performs the ordinary writable
-// probe and repairs a definitively lost software unlock secret once. The
-// repair deletes software keys that can no longer be decrypted, so callers
-// must use it only while explicitly issuing a replacement credential.
-func (s *KeyStore) RequireWritableForReauthorizationContext(ctx context.Context) (bool, error) {
-	err := s.RequireWritableContext(ctx)
-	if err == nil || !errors.Is(err, keysigner.ErrUnlockRequired) {
+// ProbeAndRecoverForReauthorization probes the store before explicit
+// reauthorization and reports whether it deleted keys whose unlock secret was lost.
+func (s *KeyStore) ProbeAndRecoverForReauthorization(ctx context.Context) (bool, error) {
+	err := wrapKeyStoreProbeError(s.ProbeWritable(ctx))
+	if !errors.Is(err, keysigner.ErrUnlockRequired) {
 		return false, err
 	}
 	var found, removed bool
@@ -176,13 +146,7 @@ func (s *KeyStore) RequireWritableForReauthorizationContext(ctx context.Context)
 	if !found {
 		return false, err
 	}
-	return removed, s.RequireWritableContext(ctx)
-}
-
-// RequireKeyWritableContext validates metadata persistence and the exact signer
-// already owned by a binding, returning the token-flow error shape on failure.
-func (s *KeyStore) RequireKeyWritableContext(ctx context.Context, key *Key) error {
-	return wrapKeyStoreProbeError(s.ProbeKeyWritableContext(ctx, key))
+	return removed, wrapKeyStoreProbeError(s.ProbeWritable(ctx))
 }
 
 func wrapKeyStoreProbeError(err error) error {
@@ -227,21 +191,8 @@ func probeSigner(ctx context.Context, signer keysigner.Signer) error {
 	return nil
 }
 
-// Generate creates a persistent P-256 key with the strongest usable backend.
-// The caller must either Save it after the token transaction commits or delete
-// it on failure.
-func (s *KeyStore) Generate() (*Key, error) {
-	return s.GenerateContext(context.Background())
-}
-
-func (s *KeyStore) GenerateContext(ctx context.Context) (*Key, error) {
-	return s.EnsureContext(ctx, uuid.NewString())
-}
-
-// EnsureContext opens or creates the key for a stable non-secret identifier.
-// It is used for process-cached tenant tokens so repeated CLI invocations do
-// not leave one new key per token issuance.
-func (s *KeyStore) EnsureContext(ctx context.Context, id string) (*Key, error) {
+// Ensure opens or creates the key for a stable non-secret identifier.
+func (s *KeyStore) Ensure(ctx context.Context, id string) (*Key, error) {
 	if s == nil || s.keychain == nil || len(s.signers) == 0 {
 		return nil, keysigner.ErrUnavailable
 	}
@@ -251,19 +202,16 @@ func (s *KeyStore) EnsureContext(ctx context.Context, id string) (*Key, error) {
 	var key *Key
 	err := withKeyStoreLockContext(ctx, func() error {
 		var err error
-		key, err = s.ensureContext(ctx, id, s.signers)
+		key, err = s.loadLocked(ctx, id)
+		if err == nil && key == nil {
+			key, err = s.generateLocked(ctx, id, s.signers)
+		}
 		return err
 	})
 	return key, err
 }
 
-// ensureContext requires the store lock.
-func (s *KeyStore) ensureContext(ctx context.Context, id string, signers []keysigner.Signer) (*Key, error) {
-	if metadata, found, err := s.readMetadata(id); err != nil {
-		return nil, err
-	} else if found {
-		return s.loadFromMetadata(ctx, id, metadata)
-	}
+func (s *KeyStore) generateLocked(ctx context.Context, id string, signers []keysigner.Signer) (*Key, error) {
 	ref := keysigner.KeyRef{Label: id, Algorithm: keysigner.AlgES256}
 	signer, public, err := keysigner.EnsureKeyWithFallback(ctx, signers, ref)
 	if err != nil {
@@ -281,23 +229,13 @@ func (s *KeyStore) ensureContext(ctx context.Context, id string, signers []keysi
 		return nil, errors.Join(err, cleanupErr)
 	}
 	s.pending.Store(id, signer)
-	return newKey(id, p256, signer, NewClock(nil)), nil
+	return newLocalKey(s, id, p256, signer, NewClock(nil)), nil
 }
 
-// PrepareReplaceableContext opens a stable key or replaces unreadable backend
-// state when no persisted token can still be bound to that key. This is intended
-// for TAT, whose token and Binding are process-local. UAT callers must use
-// LoadContext so an unusable bound key requires re-authorization instead of
-// silent rebinding.
-// Created is true only when the caller owns a new key and must delete it if the
-// token issuance transaction does not commit.
-// The identifier is a namespace: each backend uses its own stable key within it.
-func (s *KeyStore) PrepareReplaceableContext(ctx context.Context, id string) (*Key, bool, error) {
+// ensureTenantKey reuses a stable key per signer, replacing an unreadable key when issuing a fresh TAT.
+func (s *KeyStore) ensureTenantKey(ctx context.Context, reusableID string) (*Key, bool, error) {
 	if s == nil || s.keychain == nil || len(s.signers) == 0 {
 		return nil, false, keysigner.ErrUnavailable
-	}
-	if id == "" {
-		return nil, false, errors.New("cannot create DPoP key with an empty identifier")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -307,148 +245,56 @@ func (s *KeyStore) PrepareReplaceableContext(ctx context.Context, id string) (*K
 	err := withKeyStoreLockContext(ctx, func() error {
 		var unavailable []error
 		for _, signer := range s.signers {
-			keyID := id + "-" + signer.Name()
-			metadata, found, err := s.readMetadata(keyID)
-			if err == nil && found {
-				key, err = s.loadFromMetadata(ctx, keyID, metadata)
-			} else if err == nil {
-				key, err = s.ensureContext(ctx, keyID, []keysigner.Signer{signer})
-				if err == nil {
-					created = true
-					return nil
-				}
+			keyID := reusableID + "-" + signer.Name()
+			backends := []keysigner.Signer{signer}
+			var err error
+			key, err = s.loadLocked(ctx, keyID)
+			loadErr := err
+			if loadErr != nil {
 				if ctx.Err() != nil {
-					return errors.Join(ctx.Err(), err)
+					return errors.Join(ctx.Err(), loadErr)
 				}
-				if keysigner.CanFallback(err) {
-					unavailable = append(unavailable, err)
+				if errors.Is(loadErr, context.Canceled) || errors.Is(loadErr, context.DeadlineExceeded) {
+					return loadErr
+				}
+				if err := s.deleteLocked(context.WithoutCancel(ctx), keyID, backends); err != nil {
+					unavailable = append(unavailable, errors.Join(loadErr, keysigner.ErrCleanupFailed, err))
 					continue
 				}
-				return err
+				// Confirm metadata is readable again before creating a replacement.
+				key, err = s.loadLocked(ctx, keyID)
+			}
+			if err == nil && key == nil {
+				key, err = s.generateLocked(ctx, keyID, backends)
+				created = err == nil
 			}
 			if err == nil {
-				return nil
-			}
-			if ctx.Err() != nil {
-				return errors.Join(ctx.Err(), err)
-			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return err
-			}
-			loadErr := err
-			cleanupCtx := context.WithoutCancel(ctx)
-			if deleteErr := s.deleteReplaceableContext(cleanupCtx, keyID, signer); deleteErr != nil {
-				// Backend-specific key IDs let a replaceable TAT key continue
-				// without aliasing the stale state left by failed cleanup.
-				unavailable = append(unavailable, errors.Join(loadErr, keysigner.ErrCleanupFailed, deleteErr))
-				continue
-			}
-			key, err = s.ensureContext(ctx, keyID, []keysigner.Signer{signer})
-			if err == nil {
-				created = true
 				return nil
 			}
 			if ctx.Err() != nil {
 				return errors.Join(ctx.Err(), loadErr, err)
 			}
-			if keysigner.CanFallback(err) {
-				unavailable = append(unavailable, errors.Join(loadErr, err))
-				continue
+			if !keysigner.CanFallback(err) {
+				return errors.Join(loadErr, err)
 			}
-			return errors.Join(loadErr, err)
+			unavailable = append(unavailable, errors.Join(loadErr, err))
 		}
 		return errors.Join(append([]error{keysigner.ErrUnavailable}, unavailable...)...)
 	})
 	return key, created, err
 }
 
-// deleteReplaceableContext removes backend-scoped TAT state without first
-// loading metadata that may itself be unreadable.
-func (s *KeyStore) deleteReplaceableContext(ctx context.Context, id string, signer keysigner.Signer) error {
-	ref := keysigner.KeyRef{Label: id, Algorithm: keysigner.AlgES256}
-	if err := signer.DeleteKey(ctx, ref); err != nil && !errors.Is(err, keysigner.ErrKeyNotFound) {
-		return fmt.Errorf("delete replaceable DPoP key with signer %q: %w", signer.Name(), err)
-	}
-	if err := s.keychain.Remove(keychain.LarkCliService, keyAccountPrefix+id); err != nil &&
-		!errors.Is(err, keychain.ErrNotFound) {
-		return fmt.Errorf("delete replaceable DPoP public key metadata: %w", err)
-	}
-	s.pending.Delete(id)
-	return nil
-}
-
-func (s *KeyStore) Save(key *Key) error {
-	return s.SaveContext(context.Background(), key)
-}
-
-func (s *KeyStore) SaveContext(ctx context.Context, key *Key) error {
-	if s == nil || s.keychain == nil || key == nil || key.signer == nil || key.ID() == "" {
-		return errors.New("cannot store unavailable DPoP key")
-	}
-	return withKeyStoreLockContext(ctx, func() error {
-		public, err := key.signer.PublicKey(ctx, keysigner.KeyRef{Label: key.ID(), Algorithm: keysigner.AlgES256})
-		if err != nil {
-			return fmt.Errorf("validate DPoP signer key: %w", err)
-		}
-		p256, err := keysigner.P256PublicKey(public)
-		if err != nil {
-			return err
-		}
-		backendKey := newKeyWithMetadata(key.ID(), p256, key.signer, key.Provider(), key.SecurityLevel(), key.clock)
-		backendJKT, err := backendKey.Thumbprint()
-		if err != nil {
-			return err
-		}
-		keyJKT, err := key.Thumbprint()
-		if err != nil {
-			return err
-		}
-		if backendJKT != keyJKT {
-			return errors.New("DPoP signer public key changed before storage")
-		}
-		jwk, err := key.PublicJWK()
-		if err != nil {
-			return err
-		}
-		clockState := key.Clock().State()
-		payload, err := json.Marshal(storedKey{
-			Version:         storedKeyVersion,
-			Provider:        key.Provider(),
-			SecurityLevel:   string(key.SecurityLevel()),
-			JWK:             jwk,
-			JKT:             keyJKT,
-			ClockOffsetMs:   clockState.OffsetMillis,
-			ClockSyncedAtMs: clockState.SyncedAtMillis,
-		})
-		if err != nil {
-			return fmt.Errorf("encode DPoP public key metadata: %w", err)
-		}
-		if err := s.keychain.Set(keychain.LarkCliService, keyAccountPrefix+key.ID(), string(payload)); err != nil {
-			return fmt.Errorf("store DPoP public key metadata: %w", err)
-		}
-		s.pending.Delete(key.ID())
-		return nil
-	})
-}
-
-func (s *KeyStore) Load(id string) (*Key, error) {
-	return s.LoadContext(context.Background(), id)
-}
-
-func (s *KeyStore) LoadContext(ctx context.Context, id string) (*Key, error) {
+func (s *KeyStore) Load(ctx context.Context, id string) (*Key, error) {
 	if s == nil || s.keychain == nil || len(s.signers) == 0 || id == "" {
 		return nil, ErrKeyNotFound
 	}
 	var key *Key
 	err := withKeyStoreLockContext(ctx, func() error {
-		metadata, found, err := s.readMetadata(id)
-		if err != nil {
-			return err
-		}
-		if !found {
+		var err error
+		key, err = s.loadLocked(ctx, id)
+		if key == nil && err == nil {
 			return ErrKeyNotFound
 		}
-		key, err = s.loadFromMetadata(ctx, id, metadata)
 		return err
 	})
 	return key, err
@@ -475,7 +321,12 @@ func (s *KeyStore) readMetadata(id string) (storedKey, bool, error) {
 	return metadata, true, nil
 }
 
-func (s *KeyStore) loadFromMetadata(ctx context.Context, id string, metadata storedKey) (*Key, error) {
+// loadLocked returns (nil, nil) when no metadata has been committed for id.
+func (s *KeyStore) loadLocked(ctx context.Context, id string) (*Key, error) {
+	metadata, found, err := s.readMetadata(id)
+	if err != nil || !found {
+		return nil, err
+	}
 	signer := s.signerByName(metadata.Provider)
 	if signer == nil {
 		return nil, fmt.Errorf("%w: DPoP signer %q is not registered", keysigner.ErrUnavailable, metadata.Provider)
@@ -491,14 +342,13 @@ func (s *KeyStore) loadFromMetadata(ctx context.Context, id string, metadata sto
 	if err != nil {
 		return nil, err
 	}
-	level := signer.SecurityLevel()
-	if metadata.SecurityLevel != string(level) {
-		return nil, errors.New("DPoP signer protection level does not match stored metadata")
-	}
-	key := newKeyWithMetadata(id, p256, signer, signer.Name(), level, NewClockWithState(nil, ClockState{
+	key := newLocalKey(s, id, p256, signer, NewClockWithState(nil, ClockState{
 		OffsetMillis:   metadata.ClockOffsetMs,
 		SyncedAtMillis: metadata.ClockSyncedAtMs,
 	}))
+	if metadata.SecurityLevel != string(key.SecurityLevel()) {
+		return nil, errors.New("DPoP signer protection level does not match stored metadata")
+	}
 	jwk, err := key.PublicJWK()
 	if err != nil {
 		return nil, err
@@ -522,63 +372,31 @@ func (s *KeyStore) signerByName(name string) keysigner.Signer {
 	return nil
 }
 
-func (s *KeyStore) Delete(id string) error {
-	return s.DeleteContext(context.Background(), id)
-}
-
-// DeleteKeyContext removes a key using the signer capability carried by the
-// key itself. It is used to roll back a newly issued key before public metadata
-// has been committed.
-func (s *KeyStore) DeleteKeyContext(ctx context.Context, key *Key) error {
-	if key == nil || key.ID() == "" || key.signer == nil {
-		return nil
-	}
-	if s == nil {
-		return keysigner.ErrUnavailable
-	}
-	return withKeyStoreLockContext(ctx, func() error {
-		if err := key.signer.DeleteKey(ctx, keysigner.KeyRef{Label: key.ID(), Algorithm: keysigner.AlgES256}); err != nil &&
-			!errors.Is(err, keysigner.ErrKeyNotFound) {
-			return errors.Join(keysigner.ErrCleanupFailed,
-				fmt.Errorf("delete uncommitted DPoP key with signer %q: %w", key.Provider(), err))
-		}
-		if s.keychain != nil {
-			if err := s.keychain.Remove(keychain.LarkCliService, keyAccountPrefix+key.ID()); err != nil {
-				return errors.Join(keysigner.ErrCleanupFailed,
-					fmt.Errorf("delete DPoP public key metadata: %w", err))
-			}
-		}
-		s.pending.Delete(key.ID())
-		return nil
-	})
-}
-
-func (s *KeyStore) DeleteContext(ctx context.Context, id string) error {
+func (s *KeyStore) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return nil
 	}
 	if s == nil || s.keychain == nil {
 		return keysigner.ErrUnavailable
 	}
-	return withKeyStoreLockContext(ctx, func() error { return s.deleteContext(ctx, id) })
+	return withKeyStoreLockContext(ctx, func() error {
+		signers := s.signers
+		if pending, ok := s.pending.Load(id); ok {
+			signers = []keysigner.Signer{pending.(keysigner.Signer)}
+		} else if metadata, found, err := s.readMetadata(id); err != nil {
+			return err
+		} else if found {
+			signer := s.signerByName(metadata.Provider)
+			if signer == nil {
+				return fmt.Errorf("%w: DPoP signer %q is not registered", keysigner.ErrUnavailable, metadata.Provider)
+			}
+			signers = []keysigner.Signer{signer}
+		}
+		return s.deleteLocked(ctx, id, signers)
+	})
 }
 
-// deleteContext requires the store lock.
-func (s *KeyStore) deleteContext(ctx context.Context, id string) error {
-	var signers []keysigner.Signer
-	if pending, ok := s.pending.Load(id); ok {
-		signers = []keysigner.Signer{pending.(keysigner.Signer)}
-	} else if metadata, found, err := s.readMetadata(id); err != nil {
-		return err
-	} else if found {
-		signer := s.signerByName(metadata.Provider)
-		if signer == nil {
-			return fmt.Errorf("%w: DPoP signer %q is not registered", keysigner.ErrUnavailable, metadata.Provider)
-		}
-		signers = []keysigner.Signer{signer}
-	} else {
-		signers = s.signers
-	}
+func (s *KeyStore) deleteLocked(ctx context.Context, id string, signers []keysigner.Signer) error {
 	if len(signers) == 0 {
 		return keysigner.ErrUnavailable
 	}
@@ -597,8 +415,10 @@ func (s *KeyStore) deleteContext(ctx context.Context, id string) error {
 	if unavailable != nil {
 		return fmt.Errorf("delete DPoP key: %w", unavailable)
 	}
-	if err := s.keychain.Remove(keychain.LarkCliService, keyAccountPrefix+id); err != nil {
-		return fmt.Errorf("delete DPoP public key metadata: %w", err)
+	if s.keychain != nil {
+		if err := s.keychain.Remove(keychain.LarkCliService, keyAccountPrefix+id); err != nil && !errors.Is(err, keychain.ErrNotFound) {
+			return fmt.Errorf("delete DPoP public key metadata: %w", err)
+		}
 	}
 	s.pending.Delete(id)
 	return nil

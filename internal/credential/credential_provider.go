@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/larksuite/cli/errs"
 	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/dpop"
 )
 
 // DefaultAccountResolver is implemented by the default account provider.
@@ -28,6 +30,10 @@ type dpopPolicyResolver interface {
 // DefaultTokenResolver is implemented by the default token provider.
 type DefaultTokenResolver interface {
 	ResolveToken(ctx context.Context, req TokenSpec) (*TokenResult, error)
+}
+
+type tokenReissuer interface {
+	ReissueToken(ctx context.Context, original *TokenResult, rejectedTokenHash string) (*TokenResult, error)
 }
 
 var (
@@ -351,6 +357,23 @@ func (p *CredentialProvider) ResolveToken(ctx context.Context, req TokenSpec) (*
 		return result, nil
 	}
 	return nil, &TokenUnavailableError{Type: req.Type}
+}
+
+// ReissueToken obtains a replacement from the original local source. A nil result
+// with no error means the caller should return the resource's original challenge.
+func (p *CredentialProvider) ReissueToken(ctx context.Context, original *TokenResult, rejectedTokenHash string) (*TokenResult, error) {
+	reissuer, ok := p.defaultToken.(tokenReissuer)
+	if !ok || original == nil || original.Source != core.CredentialSourceLocal {
+		return nil, nil
+	}
+	next, err := reissuer.ReissueToken(ctx, original, rejectedTokenHash)
+	if err != nil {
+		return nil, err
+	}
+	if !next.replaces(rejectedTokenHash) || next.Source != original.Source {
+		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "replacement grant must return a new access token with its matching binding").WithCause(dpop.ErrBindingMismatch)
+	}
+	return next, nil
 }
 
 // ActiveExtensionProviderName reports whether an extension provider is managing

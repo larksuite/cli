@@ -18,11 +18,14 @@ import (
 	"time"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/build"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/keysigner"
 )
+
+var probeTestClientAuth = auth.ClientAuth{AppID: "cli_x", AppSecret: "secret_y"}
 
 // fakeRT routes requests to per-path handlers and records what it saw.
 type fakeRT struct {
@@ -183,7 +186,7 @@ func TestRunProbe_TATInvalidClient_ReturnsConfigError(t *testing.T) {
 	}
 	f, errBuf := fakeFactory(t, rt)
 
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil)
 
 	if rt.probeCalls != 0 {
 		t.Error("probe endpoint must not be called when TAT fails")
@@ -199,7 +202,7 @@ func TestRunProbe_TATOtherClientError_Propagates(t *testing.T) {
 		},
 	}
 	f, errBuf := fakeFactory(t, rt)
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil)
 	problem, ok := errs.ProblemOf(err)
 	if !ok || problem.Category != errs.CategoryAPI || problem.Subtype != errs.SubtypeInvalidScope || problem.Code != 20068 {
 		t.Fatalf("error = %+v, want api/invalid_scope code=20068", problem)
@@ -219,7 +222,8 @@ func TestRunProbe_TATHTTPNon200_Silent(t *testing.T) {
 			},
 		}
 		f, errBuf := fakeFactory(t, rt)
-		assertSilent(t, runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu), errBuf)
+		_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil)
+		assertSilent(t, err, errBuf)
 	}
 }
 
@@ -230,7 +234,8 @@ func TestRunProbe_TATTransportError_Silent(t *testing.T) {
 		},
 	}
 	f, errBuf := fakeFactory(t, rt)
-	assertSilent(t, runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu), errBuf)
+	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil)
+	assertSilent(t, err, errBuf)
 }
 
 func TestRunProbe_TATSuccess_ProbeFails_Silent(t *testing.T) {
@@ -240,7 +245,7 @@ func TestRunProbe_TATSuccess_ProbeFails_Silent(t *testing.T) {
 		},
 	}
 	f, errBuf := fakeFactory(t, rt)
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil)
 	if rt.probeCalls != 1 {
 		t.Errorf("probe should be called once, got %d", rt.probeCalls)
 	}
@@ -256,7 +261,7 @@ func TestRunProbe_TATSuccess_ProbePolicyError_Propagates(t *testing.T) {
 	}
 	f, errBuf := fakeFactory(t, rt)
 
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil)
 	var policyErr *errs.SecurityPolicyError
 	if !errors.As(err, &policyErr) {
 		t.Fatalf("runProbe() error = %T (%v), want *errs.SecurityPolicyError", err, err)
@@ -275,7 +280,7 @@ func TestRunProbe_ProbeRequestShape(t *testing.T) {
 		return jsonResp(http.StatusOK, `{"code":0,"access_token":"t-ok","token_type":"Bearer","expires_in":7200,"status_message":"Some scopes were silently trimmed"}`), nil
 	}}
 	f, errBuf := fakeFactory(t, rt)
-	if err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu); err != nil {
+	if _, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := errBuf.String(); got != "[lark-cli] tat-client: "+statusMessage+"\n" {
@@ -302,7 +307,7 @@ func TestRunProbe_ProbeRequestShape(t *testing.T) {
 func TestRunProbe_LarkBrand_HostRoutedCorrectly(t *testing.T) {
 	rt := &fakeRT{}
 	f, _ := fakeFactory(t, rt)
-	if err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandLark); err != nil {
+	if _, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandLark, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if rt.probeReq == nil {
@@ -319,7 +324,8 @@ func TestRunProbe_HTTPClientError_Silent(t *testing.T) {
 	f.HttpClient = func() (*http.Client, error) {
 		return nil, errors.New("client init failed")
 	}
-	assertSilent(t, runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu), errBuf)
+	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil)
+	assertSilent(t, err, errBuf)
 }
 
 func TestRunProbe_TimeoutHonored(t *testing.T) {
@@ -332,7 +338,7 @@ func TestRunProbe_TimeoutHonored(t *testing.T) {
 	f, errBuf := fakeFactory(t, rt)
 
 	start := time.Now()
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil)
 	elapsed := time.Since(start)
 
 	if elapsed > 4*time.Second {
@@ -358,7 +364,8 @@ func TestPrivateKeyJWTProbeTokenErrors(t *testing.T) {
 				return jsonResp(tc.status, `{"error":"invalid_client"}`), nil
 			}}
 			f, stderr := fakeFactory(t, rt)
-			err := runProbePrivateKeyJWTLocalKeyPair(context.Background(), f, core.BrandFeishu, "cli_x", newProbeTestSigner(t), "agent-key")
+			ca := auth.ClientAuth{AppID: "cli_x", AssertionProvider: &auth.LocalAssertionProvider{Signer: newProbeTestSigner(t), KeyLabel: "agent-key"}}
+			_, err := runProbe(context.Background(), f, ca, core.BrandFeishu, nil)
 			if tc.rejected {
 				assertConfigRejection(t, err, stderr)
 			} else {
@@ -378,7 +385,7 @@ func TestProbeInitResultRequiresRegistrationSigner(t *testing.T) {
 		AppID: "cli_x", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair,
 		KeyRef: &core.KeyRef{Source: core.KeySourceTEE, Provider: keysigner.SoftwareSignerName, ID: "k"},
 	}
-	err := probeInitResult(&ConfigInitOptions{Ctx: context.Background()}, f, result)
+	err := finishInitWithProbe(&ConfigInitOptions{Ctx: context.Background(), Factory: f}, result, func() error { t.Fatal("saved without signer"); return nil })
 	var configErr *errs.ConfigError
 	if !errors.As(err, &configErr) || configErr.Subtype != errs.SubtypeInvalidConfig {
 		t.Fatalf("error = %T %v, want config/invalid_config", err, err)
