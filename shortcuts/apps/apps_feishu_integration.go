@@ -208,16 +208,13 @@ type feishuIntegrationApp struct {
 }
 
 type feishuIntegrationBinding struct {
-	LarkAppID   string `json:"lark_app_id"`
-	Name        string `json:"name"`
-	AppStatus   string `json:"app_status"`
-	SecretValid *bool  `json:"secret_valid,omitempty"` // false also when the server could not check
-	// LatestVersionStatus is the Feishu/Lark app's newest version: under_audit,
-	// reject, wait_publish, ... Empty when the server could not read it, and
-	// always empty in the bind response.
-	LatestVersionStatus string      `json:"latest_version_status,omitempty"`
-	BoundBy             string      `json:"bound_by"`
-	BoundAt             json.Number `json:"bound_at"` // epoch ms; number or decimal string on the wire
+	LarkAppID   string      `json:"lark_app_id"`
+	Name        string      `json:"name"`
+	AppStatus   string      `json:"app_status"`
+	SecretValid *bool       `json:"secret_valid,omitempty"` // false also when the server could not check
+	AuditStatus *string     `json:"audit_status,omitempty"`
+	BoundBy     string      `json:"bound_by"`
+	BoundAt     json.Number `json:"bound_at"` // epoch ms; number or decimal string on the wire
 }
 
 type feishuIntegrationListResult struct {
@@ -324,12 +321,15 @@ func renderFeishuIntegrationState(w io.Writer, state feishuIntegrationState) {
 			continue
 		}
 		secretValid := formatFeishuStateBool(env.binding.SecretValid)
-		versionStatus := env.binding.LatestVersionStatus
-		if versionStatus == "" {
-			versionStatus = "-"
+		auditStatus := "unknown"
+		if status := env.binding.AuditStatus; status != nil {
+			auditStatus = *status
+			if auditStatus == "" {
+				auditStatus = "none"
+			}
 		}
-		rows = append(rows, []string{env.name, validate.SanitizeForTerminal(env.binding.LarkAppID), validate.SanitizeForTerminal(env.binding.Name), validate.SanitizeForTerminal(env.binding.AppStatus), secretValid, validate.SanitizeForTerminal(versionStatus)})
+		rows = append(rows, []string{env.name, validate.SanitizeForTerminal(env.binding.LarkAppID), validate.SanitizeForTerminal(env.binding.Name), validate.SanitizeForTerminal(env.binding.AppStatus), secretValid, validate.SanitizeForTerminal(auditStatus)})
 	}
-	renderAlignedTable(w, []string{"env", "lark_app_id", "name", "app_status", "secret_valid", "latest_version_status"}, rows)
+	renderAlignedTable(w, []string{"env", "lark_app_id", "name", "app_status", "secret_valid", "audit_status"}, rows)
 	fmt.Fprintf(w, "consistent: %s\nhas_unpublished_change: %s\n", formatFeishuStateBool(state.Consistent), formatFeishuStateBool(state.HasUnpublishedChange))
 }

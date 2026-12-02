@@ -125,7 +125,7 @@ func TestFeishuIntegrationGet_PassesThroughUnchanged(t *testing.T) {
 			"dev": map[string]interface{}{
 				"lark_app_id": "cli_a1", "name": "生产数据助手", "avatar_url": "", "app_status": "pending",
 				"console_url": "https://open.feishu.cn/app/cli_a1", "secret_valid": true,
-				"latest_version_status": "under_audit", "bound_by": "6912345678901234567",
+				"audit_status": "auditing", "bound_by": "6912345678901234567",
 				"bound_at":         "1762761600000",
 				"new_server_field": "kept",
 			},
@@ -139,7 +139,7 @@ func TestFeishuIntegrationGet_PassesThroughUnchanged(t *testing.T) {
 	got := stdout.String()
 	data := decodeFeishuEnvelope(t, got)["data"].(map[string]interface{})
 	dev := data["dev"].(map[string]interface{})
-	if dev["latest_version_status"] != "under_audit" || dev["secret_valid"] != true {
+	if dev["audit_status"] != "auditing" || dev["secret_valid"] != true {
 		t.Fatalf("dev binding not passed through: %v", dev)
 	}
 	// Fields are passed through unchanged, including ones the CLI does not model.
@@ -161,7 +161,7 @@ func TestFeishuIntegrationGet_PrettyShowsBothEnvironments(t *testing.T) {
 		URL:    feishuIntegrationTestBase,
 		Body: map[string]interface{}{"code": 0, "data": map[string]interface{}{
 			"online": map[string]interface{}{
-				"lark_app_id": "cli_old", "name": "旧机器人", "app_status": "enabled", "latest_version_status": "reject", "bound_by": "1", "bound_at": 1,
+				"lark_app_id": "cli_old", "name": "旧机器人", "app_status": "enabled", "audit_status": "auditing", "bound_by": "1", "bound_at": 1,
 			},
 			"consistent": false, "has_unpublished_change": true,
 		}},
@@ -171,9 +171,30 @@ func TestFeishuIntegrationGet_PrettyShowsBothEnvironments(t *testing.T) {
 		t.Fatalf("execute err=%v", err)
 	}
 	got := stdout.String()
-	for _, want := range []string{"online", "(not bound)", "cli_old", "unknown", "latest_version_status", "reject", "has_unpublished_change: true"} {
+	for _, want := range []string{"online", "(not bound)", "cli_old", "unknown", "audit_status", "auditing", "has_unpublished_change: true"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("pretty output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestFeishuIntegrationGet_PrettyMissingAndEmptyAuditStatus(t *testing.T) {
+	factory, stdout, reg := newAppsExecuteFactory(t)
+	reg.Register(&httpmock.Stub{
+		Method: http.MethodGet,
+		URL:    feishuIntegrationTestBase,
+		RawBody: []byte(`{"code":0,"data":{
+			"dev":{"lark_app_id":"cli_dev","secret_valid":true},
+			"online":{"lark_app_id":"cli_online","secret_valid":true,"audit_status":""}
+		}}`),
+	})
+	if err := runAppsShortcut(t, AppsFeishuIntegrationGet,
+		[]string{"+lark-integration-get", "--app-id", "app_x", "--format", "pretty", "--as", "user"}, factory, stdout); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []string{"dev cli_dev true unknown", "online cli_online true none"} {
+		if !strings.Contains(strings.Join(strings.Fields(stdout.String()), " "), row) {
+			t.Errorf("pretty output missing %q:\n%s", row, stdout.String())
 		}
 	}
 }
