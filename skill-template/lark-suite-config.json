@@ -13,6 +13,7 @@
     "lark-mail": ["邮箱", "邮件"],
     "lark-markdown": ["Markdown 文档", ".md", "MD 文件"],
     "lark-meeting": ["视频会议", "会议记录", "会议产物", "智能纪要", "妙记", "会议录制", "会议内容", "智能体入会", "/minutes/"],
+    "lark-mindnotes": ["思维笔记", "MindNote", "/mindnotes/"],
     "lark-note": ["lark-note"],
     "lark-okr": ["OKR"],
     "lark-openapi-explorer": ["开放平台文档", "OpenAPI"],

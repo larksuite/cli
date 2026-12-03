@@ -227,6 +227,22 @@
                       "description": "图片token",
                       "required": true,
                       "example": "img_abc123"
+                    },
+                    "width": {
+                      "type": "number",
+                      "description": "图片宽度，单位为 px",
+                      "required": false,
+                      "example": "1200",
+                      "max": "132070",
+                      "min": "0"
+                    },
+                    "height": {
+                      "type": "number",
+                      "description": "图片高度，单位为 px",
+                      "required": false,
+                      "example": "800",
+                      "max": "132070",
+                      "min": "0"
                     }
                   }
                 },
@@ -521,6 +537,22 @@
                       "description": "图片token",
                       "required": true,
                       "example": "img_abc123"
+                    },
+                    "width": {
+                      "type": "number",
+                      "description": "图片宽度，单位为 px",
+                      "required": false,
+                      "example": "1200",
+                      "max": "132070",
+                      "min": "0"
+                    },
+                    "height": {
+                      "type": "number",
+                      "description": "图片高度，单位为 px",
+                      "required": false,
+                      "example": "800",
+                      "max": "132070",
+                      "min": "0"
                     }
                   }
                 },
