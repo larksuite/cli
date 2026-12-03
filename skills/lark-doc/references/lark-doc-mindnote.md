@@ -94,7 +94,7 @@ lark-cli docs +media-upload --file ./image.png --parent-type mindnote_image --pa
 # 再把 token 写进节点
 lark-cli mindnotes nodes create \
   --mindnote-id "<mindnote_token>" \
-  --data '{"client_token":"<client_token>","nodes":[{"node_id":"node_existing123","images":[{"token":"canonical_token"}]}]}'
+  --data '{"client_token":"<client_token>","nodes":[{"node_id":"node_existing123","images":[{"token":"canonical_token","width":640.5,"height":480}]}]}'
 ```
 
 参数说明：
@@ -105,6 +105,10 @@ lark-cli mindnotes nodes create \
 | `--parent-type` | 是 | 上传目标类型；图片使用 `mindnote_image` |
 | `--parent-node` | 是 | 传 Mindnote 的 token |
 | `nodes[].images[].token` | 是 | 上传后返回的图片 token |
+| `nodes[].images[].width` | 否 | 图片宽度，单位 px；数字，可含小数，范围 0–132070 |
+| `nodes[].images[].height` | 否 | 图片高度，单位 px；数字，可含小数，范围 0–132070 |
+
+宽、高可按需分别传入；不指定尺寸时省略对应字段。`mindnotes nodes list` 返回的 `data.nodes[].images[]` 也包含宽、高。传入前可用 `lark-cli schema mindnotes.nodes.create` 核对当前版本的字段定义。
 
 ## 推荐工作流
 
