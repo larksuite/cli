@@ -1,7 +1,7 @@
 ---
 name: lark-mindnotes
 version: 1.0.0
-description: "飞书思维笔记：获取节点列表、创建和更新节点，支持图片 token 及可选的 width、height（单位 px）。当用户需要读取或编辑思维笔记节点、设置图片宽高时使用。"
+description: "飞书思维笔记：思维笔记节点列表查看、节点创建/更新。"
 metadata:
   requires:
     bins: ["lark-cli"]
