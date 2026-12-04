@@ -41,17 +41,6 @@ func featuresResponse(feat map[string]any, op map[string]any) map[string]any {
 	return map[string]any{"code": 0, "data": data}
 }
 
-func enableResponse(feat map[string]any, op map[string]any) map[string]any {
-	data := map[string]any{
-		"app_id":  "app_x",
-		"feature": feat,
-	}
-	if op != nil {
-		data["operation"] = op
-	}
-	return map[string]any{"code": 0, "data": data}
-}
-
 // echoKeyStub answers with a body built from the request's idempotent_key,
 // so responses can echo the key the CLI generated.
 func echoKeyStub(t *testing.T, method, url string, build func(key string) map[string]any) *httpmock.Stub {
@@ -289,7 +278,7 @@ func TestAppsFeatureEnable_PostsOnlyTheIdempotentKey(t *testing.T) {
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	forbidFeaturesGET(t, reg, "a new request needs no read before the enable")
 	post := echoKeyStub(t, "POST", "/open-apis/spark/v1/apps/app_x/features/database/enable", func(key string) map[string]any {
-		return enableResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
+		return featuresResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
 	})
 	reg.Register(post)
 
@@ -305,14 +294,14 @@ func TestAppsFeatureEnable_PostsOnlyTheIdempotentKey(t *testing.T) {
 		t.Fatalf("idempotent_key %q is not a UUID", key)
 	}
 	data := decodeSuccessData(t, stdout)
-	if got := sortedKeys(data); !reflect.DeepEqual(got, []string{"app_id", "feature", "idempotent_key", "next_steps", "operation"}) {
+	if got := sortedKeys(data); !reflect.DeepEqual(got, []string{"app_id", "features", "idempotent_key", "next_steps", "operation"}) {
 		t.Fatalf("output keys = %v", got)
 	}
 	if data["idempotent_key"] != key {
 		t.Fatalf("output key = %v, want %s", data["idempotent_key"], key)
 	}
-	if !reflect.DeepEqual(data["feature"], map[string]any{"name": "database", "enabled": true}) {
-		t.Fatalf("feature = %v", data["feature"])
+	if !reflect.DeepEqual(data["features"], []any{featureStatusWire(true)}) {
+		t.Fatalf("features = %v", data["features"])
 	}
 	steps, _ := json.Marshal(data["next_steps"])
 	for _, want := range []string{"+env-pull --app-id app_x", "restart", "nothing restarts it automatically", "+db-env-create --app-id app_x --environment dev --dry-run"} {
@@ -330,7 +319,7 @@ func TestAppsFeatureEnable_SandboxNextStepsLeaveTheDatabaseToThePlatform(t *test
 	t.Setenv(envKeyMiaodaAuthnCode, "sandbox-authn-code")
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	reg.Register(echoKeyStub(t, "POST", "/features/database/enable", func(key string) map[string]any {
-		return enableResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
+		return featuresResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
 	}))
 
 	if err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--as", "user"}, factory, stdout); err != nil {
@@ -353,7 +342,9 @@ func TestAppsFeatureEnable_SandboxNextStepsLeaveTheDatabaseToThePlatform(t *test
 func TestAppsFeatureEnable_ReadyWithoutOperationSucceeds(t *testing.T) {
 	fastFeatureTiming(t)
 	factory, stdout, reg := newAppsExecuteFactory(t)
-	reg.Register(&httpmock.Stub{Method: "POST", URL: "/features/database/enable", Body: enableResponse(featureStatusWire(true), nil)})
+	reg.Register(&httpmock.Stub{Method: "POST", URL: "/features/database/enable", Body: map[string]any{
+		"code": 0, "data": map[string]any{"app_id": "app_x", "feature": featureStatusWire(true)},
+	}})
 
 	if err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--as", "user"}, factory, stdout); err != nil {
 		t.Fatalf("execute err=%v", err)
@@ -361,6 +352,9 @@ func TestAppsFeatureEnable_ReadyWithoutOperationSucceeds(t *testing.T) {
 	data := decodeSuccessData(t, stdout)
 	if _, present := data["operation"]; present {
 		t.Fatalf("no operation expected for a no-change enable: %v", data["operation"])
+	}
+	if !reflect.DeepEqual(data["features"], []any{featureStatusWire(true)}) || data["feature"] != nil {
+		t.Fatalf("want the requested feature in the features array, got %v", data)
 	}
 	reg.Verify(t)
 }
@@ -375,7 +369,7 @@ func TestAppsFeatureEnable_SuccessWithoutEnabledIsNotReportedAsSuccess(t *testin
 			fastFeatureTiming(t)
 			factory, stdout, reg := newAppsExecuteFactory(t)
 			post := echoKeyStub(t, "POST", "/features/database/enable", func(key string) map[string]any {
-				return enableResponse(feat, map[string]any{"ref": key, "state": "succeeded"})
+				return featuresResponse(feat, map[string]any{"ref": key, "state": "succeeded"})
 			})
 			reg.Register(post)
 			err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--as", "user"}, factory, stdout)
@@ -400,7 +394,7 @@ func TestAppsFeatureEnable_ServerCodesAreNotRetriedWithANewKey(t *testing.T) {
 		wantHint   string
 		forbidHint string
 	}{
-		{name: "key conflict", code: featureCodeKeyConflict, wantHint: "different, superseded or still-running", forbidHint: "--operation-ref"},
+		{name: "key conflict", code: featureCodeKeyConflict, wantHint: "Pause enable requests", forbidHint: "--operation-ref"},
 		{name: "result unknown", code: featureCodeResultUnknown, wantQuery: true, wantHint: "do not start a new request with another key", forbidHint: "--idempotent-key"},
 		{name: "server step failure", code: 50001, wantQuery: true, wantHint: "to resume the same request run"},
 	}
@@ -504,9 +498,9 @@ func TestAppsFeatureEnable_ServerRejectionsAreExplainedWithoutTheOperationQuery(
 			wantHint: []string{"newer enable request replaced"},
 		},
 		{
-			name: "conflict behind the gateway label", code: 3340913, msg: "key_conflict",
+			name: "conflict behind the gateway label", code: 3340913, msg: "operation conflict",
 			wantSub:  errs.SubtypeConflict,
-			wantHint: []string{"different, superseded or still-running", "without --idempotent-key"},
+			wantHint: []string{"Pause enable requests", "+features --app-id app_x` once", "report the log_id and confirm the previous enable has finished before retrying"},
 		},
 		{
 			name: "key no longer usable", code: 3340915, msg: "operation_unavailable",
@@ -573,7 +567,7 @@ func TestAppsFeatureEnable_NetworkRetryKeepsTheSameKey(t *testing.T) {
 	failed := &httpmock.Stub{Method: "POST", URL: "/features/database/enable", Error: errors.New("connection reset by peer")}
 	reg.Register(failed)
 	ok := echoKeyStub(t, "POST", "/features/database/enable", func(key string) map[string]any {
-		return enableResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
+		return featuresResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
 	})
 	reg.Register(ok)
 
@@ -624,7 +618,7 @@ func TestAppsFeatureEnable_UpperCaseKeyIsSentInTheServerForm(t *testing.T) {
 	get := &httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Body: featuresResponse(featureStatusWire(false), nil)}
 	reg.Register(get)
 	post := echoKeyStub(t, "POST", "/features/database/enable", func(key string) map[string]any {
-		return enableResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
+		return featuresResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
 	})
 	reg.Register(post)
 
@@ -651,17 +645,16 @@ func TestAppsFeatureEnable_RejectsMalformedIdempotentKeyWithoutNetwork(t *testin
 	reg.Verify(t)
 }
 
-// The feature is a declared --feature flag: Required and Enum come from the
-// shared Flag declaration, so help, completion and machine metadata carry it.
-func TestAppsFeatureEnable_DeclaresRequiredFeatureFlagLimitedToDatabase(t *testing.T) {
+// The feature is a required flag whose values are determined by the server.
+func TestAppsFeatureEnable_DeclaresRequiredFeatureFlag(t *testing.T) {
 	var feature *common.Flag
 	for i := range AppsFeatureEnable.Flags {
 		if AppsFeatureEnable.Flags[i].Name == "feature" {
 			feature = &AppsFeatureEnable.Flags[i]
 		}
 	}
-	if feature == nil || !feature.Required || !reflect.DeepEqual(feature.Enum, []string{"database"}) {
-		t.Fatalf("--feature = %#v, want a required flag limited to database", feature)
+	if feature == nil || !feature.Required || feature.Type != "string_slice" || len(feature.Enum) != 0 {
+		t.Fatalf("--feature = %#v, want a required string slice without an enum", feature)
 	}
 
 	factory, _, _ := newAppsExecuteFactory(t)
@@ -675,8 +668,8 @@ func TestAppsFeatureEnable_DeclaresRequiredFeatureFlagLimitedToDatabase(t *testi
 	if fl == nil {
 		t.Fatal("missing --feature flag")
 	}
-	if !strings.Contains(fl.Usage, "(database)") {
-		t.Fatalf("--feature help = %q, want the allowed value (database)", fl.Usage)
+	if !strings.Contains(fl.Usage, "+features") || !strings.Contains(fl.Usage, "comma-separated for multiple names") {
+		t.Fatalf("--feature help = %q, want a pointer to +features and comma-separated syntax", fl.Usage)
 	}
 	if got := fl.Annotations[cobra.BashCompOneRequiredFlag]; !reflect.DeepEqual(got, []string{"true"}) {
 		t.Fatalf("--feature required annotation = %v, want [true]", got)
@@ -686,17 +679,17 @@ func TestAppsFeatureEnable_DeclaresRequiredFeatureFlagLimitedToDatabase(t *testi
 	}
 }
 
-// Every malformed call stops before identity-backed requests: unsupported or
-// empty values fail the shared enum/Validate path, a missing flag fails cobra's
+// Every malformed call stops before feature requests: malformed or
+// empty values fail Validate, a missing flag fails Cobra's
 // required-flag check, and positional words (such as
 // `+feature-enable database`) hit the framework's positional rejection.
 func TestAppsFeatureEnable_RejectsMalformedFeatureBeforeNetwork(t *testing.T) {
 	typed := map[string][]string{
-		"unsupported": {"+feature-enable", "--feature", "redis", "--app-id", "app_x", "--as", "user"},
-		"engine name": {"+feature-enable", "--feature", "pg", "--app-id", "app_x", "--as", "user"},
-		"untrimmed":   {"+feature-enable", "--feature", " database", "--app-id", "app_x", "--as", "user"},
-		"empty":       {"+feature-enable", "--feature", "", "--app-id", "app_x", "--as", "user"},
-		"dry-run":     {"+feature-enable", "--feature", "redis", "--app-id", "app_x", "--dry-run", "--as", "user"},
+		"untrimmed":  {"+feature-enable", "--feature", " database", "--app-id", "app_x", "--as", "user"},
+		"empty":      {"+feature-enable", "--feature", "", "--app-id", "app_x", "--as", "user"},
+		"empty item": {"+feature-enable", "--feature", "database,", "--app-id", "app_x", "--as", "user"},
+		"duplicate":  {"+feature-enable", "--feature", "database", "--feature", "database", "--app-id", "app_x", "--as", "user"},
+		"dry-run":    {"+feature-enable", "--feature", "feature/name", "--app-id", "app_x", "--dry-run", "--as", "user"},
 	}
 	for name, args := range typed {
 		t.Run(name, func(t *testing.T) {
@@ -781,7 +774,7 @@ func TestAppsFeatureEnable_WaitsOnlyWhileRunning(t *testing.T) {
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Body: featuresResponse(featureStatusWire(false), nil)})
 	post := &httpmock.Stub{Method: "POST", URL: "/features/database/enable",
-		Body: enableResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})}
+		Body: featuresResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})}
 	reg.Register(post)
 	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey,
 		Body: featuresResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})})
@@ -793,7 +786,7 @@ func TestAppsFeatureEnable_WaitsOnlyWhileRunning(t *testing.T) {
 	}
 	data := decodeSuccessData(t, stdout)
 	op, _ := data["operation"].(map[string]any)
-	if op["state"] != "succeeded" || !reflect.DeepEqual(data["feature"], map[string]any{"name": "database", "enabled": true}) {
+	if op["state"] != "succeeded" || !reflect.DeepEqual(data["features"], []any{featureStatusWire(true)}) {
 		t.Fatalf("output = %v, want the polled succeeded state", data)
 	}
 	if len(post.CapturedBodies) != 1 {
@@ -802,12 +795,10 @@ func TestAppsFeatureEnable_WaitsOnlyWhileRunning(t *testing.T) {
 	reg.Verify(t)
 }
 
-// The server answers 40913 while any enable holds the app. When a network
-// replay races this key's own first attempt, the operation kept for the key is
-// the real answer and the command follows it instead of reporting a conflict.
-func TestAppsFeatureEnable_ConflictAfterReplayFollowsTheOwnOperation(t *testing.T) {
+// A network replay may race an earlier attempt, but the conflict is not a
+// feature-aware success answer. A GET cannot establish ownership of its key.
+func TestAppsFeatureEnable_ConflictAfterReplayDoesNotClaimTheOperation(t *testing.T) {
 	fastFeatureTiming(t)
-	t.Setenv(envKeyMiaodaAuthnCode, "")
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Body: featuresResponse(featureStatusWire(false), nil)})
 	lost := &httpmock.Stub{Method: "POST", URL: "/features/database/enable", Error: errors.New("connection reset by peer")}
@@ -815,22 +806,18 @@ func TestAppsFeatureEnable_ConflictAfterReplayFollowsTheOwnOperation(t *testing.
 	raced := &httpmock.Stub{Method: "POST", URL: "/features/database/enable", Status: 400,
 		Body: map[string]any{"code": featureGatewayCodeBase + featureCodeKeyConflict, "msg": "operation conflict"}}
 	reg.Register(raced)
-	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey,
-		Body: featuresResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})})
-	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey,
-		Body: featuresResponse(featureStatusWire(true), map[string]any{"ref": testKey, "state": "succeeded"})})
-	forbidEnablePOST(t, reg, "the kept operation must be followed, not re-sent")
+	forbidFeaturesGET(t, reg, "a conflict cannot be resolved from an operation without a feature identity")
 
-	if err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--idempotent-key", testKey, "--as", "user"}, factory, stdout); err != nil {
-		t.Fatalf("execute err=%v", err)
+	err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--idempotent-key", testKey, "--as", "user"}, factory, stdout)
+	p := requireExit(t, err, output.ExitAPI)
+	if p.Code != featureGatewayCodeBase+featureCodeKeyConflict || p.Subtype != errs.SubtypeConflict {
+		t.Fatalf("conflict was masked: %+v", p)
 	}
-	data := decodeSuccessData(t, stdout)
-	op, _ := data["operation"].(map[string]any)
-	if op["state"] != "succeeded" || data["idempotent_key"] != testKey {
-		t.Fatalf("output = %v, want the followed succeeded operation", data)
+	if stdout.Len() != 0 {
+		t.Fatalf("conflict must not claim success: %s", stdout.String())
 	}
 	if sentKey(t, lost.CapturedBody) != testKey || sentKey(t, raced.CapturedBody) != testKey {
-		t.Fatalf("the replay must carry the same key")
+		t.Fatal("the replay must carry the same key")
 	}
 	reg.Verify(t)
 }
@@ -849,7 +836,7 @@ func TestAppsFeatureEnable_PollFailureKeepsTheOutcomeUnknown(t *testing.T) {
 			// --idempotent-key reads the kept operation first: none is kept yet.
 			reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Body: featuresResponse(featureStatusWire(false), nil)})
 			reg.Register(&httpmock.Stub{Method: "POST", URL: "/features/database/enable",
-				Body: enableResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})})
+				Body: featuresResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})})
 			reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Status: 400,
 				Body: map[string]any{"code": code, "msg": name}})
 
@@ -1162,7 +1149,7 @@ func TestAppsFeatureEnable_WaitTimeoutKeepsKeyAndDoesNotClaimRollback(t *testing
 	running := map[string]any{"ref": testKey, "state": "running"}
 	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Body: featuresResponse(featureStatusWire(false), nil)})
 	post := &httpmock.Stub{Method: "POST", URL: "/features/database/enable", Reusable: true,
-		Body: enableResponse(featureStatusWire(false), running)}
+		Body: featuresResponse(featureStatusWire(false), running)}
 	reg.Register(post)
 	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Reusable: true, Optional: true,
 		Body: featuresResponse(featureStatusWire(false), running)})
@@ -1196,7 +1183,7 @@ func TestAppsFeatureEnable_TerminalOperationStatesAreNotSuccessAndNotWaited(t *t
 			factory, stdout, reg := newAppsExecuteFactory(t)
 			forbidFeaturesGET(t, reg, "a terminal state must not be polled")
 			post := echoKeyStub(t, "POST", "/features/database/enable", func(key string) map[string]any {
-				return enableResponse(featureStatusWire(false), map[string]any{"ref": key, "state": tc.state, "error_reason": "resource_request_unknown"})
+				return featuresResponse(featureStatusWire(false), map[string]any{"ref": key, "state": tc.state, "error_reason": "resource_request_unknown"})
 			})
 			reg.Register(post)
 			err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--as", "user"}, factory, stdout)
@@ -1223,7 +1210,7 @@ func TestAppsFeatureEnable_ConflictedWhileWaitingStopsImmediately(t *testing.T) 
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Body: featuresResponse(featureStatusWire(false), nil)})
 	reg.Register(&httpmock.Stub{Method: "POST", URL: "/features/database/enable",
-		Body: enableResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})})
+		Body: featuresResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})})
 	poll := &httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Reusable: true,
 		Body: featuresResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "conflicted", "error_reason": "superseded"})}
 	reg.Register(poll)
@@ -1238,29 +1225,29 @@ func TestAppsFeatureEnable_ConflictedWhileWaitingStopsImmediately(t *testing.T) 
 	}
 }
 
-func TestAppsFeatureEnable_ResumeUsesTheKeptOperation(t *testing.T) {
+func TestAppsFeatureEnable_ResumeValidatesTheKeyThroughPOST(t *testing.T) {
 	cases := []struct {
 		name     string
-		op       map[string]any
+		keptOp   map[string]any
+		postOp   map[string]any
 		enabled  bool
 		wantExit int
-		wantPost bool
 	}{
-		{name: "succeeded is reported", op: map[string]any{"ref": testKey, "state": "succeeded"}, enabled: true},
-		{name: "unknown is reported", op: map[string]any{"ref": testKey, "state": "unknown"}, wantExit: output.ExitAPI},
-		{name: "conflicted is reported", op: map[string]any{"ref": testKey, "state": "conflicted"}, wantExit: output.ExitAPI},
-		{name: "non-retryable failure is reported", op: map[string]any{"ref": testKey, "state": "failed", "retryable": false}, wantExit: output.ExitAPI},
-		{name: "retryable failure resumes", op: map[string]any{"ref": testKey, "state": "failed", "retryable": true}, wantPost: true},
-		{name: "no kept operation sends", op: nil, wantPost: true},
+		{name: "succeeded is reported", keptOp: map[string]any{"ref": testKey, "state": "succeeded"}, postOp: map[string]any{"ref": testKey, "state": "succeeded"}, enabled: true},
+		{name: "unknown is reported", keptOp: map[string]any{"ref": testKey, "state": "unknown"}, postOp: map[string]any{"ref": testKey, "state": "unknown"}, wantExit: output.ExitAPI},
+		{name: "conflicted is reported", keptOp: map[string]any{"ref": testKey, "state": "conflicted"}, postOp: map[string]any{"ref": testKey, "state": "conflicted"}, wantExit: output.ExitAPI},
+		{name: "non-retryable failure is reported", keptOp: map[string]any{"ref": testKey, "state": "failed", "retryable": false}, postOp: map[string]any{"ref": testKey, "state": "failed", "retryable": false}, wantExit: output.ExitAPI},
+		{name: "retryable failure resumes", keptOp: map[string]any{"ref": testKey, "state": "failed", "retryable": true}, postOp: map[string]any{"ref": testKey, "state": "succeeded"}, enabled: true},
+		{name: "no kept operation sends", postOp: map[string]any{"ref": testKey, "state": "succeeded"}, enabled: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fastFeatureTiming(t)
 			factory, stdout, reg := newAppsExecuteFactory(t)
 			reg.Register(&httpmock.Stub{Method: "GET", URL: "/open-apis/spark/v1/apps/app_x/features?operation_ref=" + testKey,
-				Body: featuresResponse(featureStatusWire(tc.enabled), tc.op)})
-			post := &httpmock.Stub{Method: "POST", URL: "/features/database/enable", Optional: !tc.wantPost,
-				Body: enableResponse(featureStatusWire(true), map[string]any{"ref": testKey, "state": "succeeded"})}
+				Body: featuresResponse(featureStatusWire(tc.enabled), tc.keptOp)})
+			post := &httpmock.Stub{Method: "POST", URL: "/features/database/enable",
+				Body: featuresResponse(featureStatusWire(tc.enabled), tc.postOp)}
 			reg.Register(post)
 
 			err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--idempotent-key", testKey, "--as", "user"}, factory, stdout)
@@ -1269,37 +1256,42 @@ func TestAppsFeatureEnable_ResumeUsesTheKeptOperation(t *testing.T) {
 				if stdout.Len() != 0 {
 					t.Fatalf("no success output expected: %s", stdout.String())
 				}
-			} else if err != nil {
-				t.Fatalf("execute err=%v", err)
-			}
-			if sent := len(post.CapturedBodies); (sent > 0) != tc.wantPost {
-				t.Fatalf("POST sent %d times, wantPost=%t", sent, tc.wantPost)
-			}
-			if tc.wantPost {
-				body := decodeBody(t, post.CapturedBody)
-				if !reflect.DeepEqual(body, map[string]any{"idempotent_key": testKey}) {
-					t.Fatalf("resumed POST body = %v, want the same key only", body)
+			} else {
+				if err != nil {
+					t.Fatalf("execute err=%v", err)
 				}
+				data := decodeSuccessData(t, stdout)
+				if data["idempotent_key"] != testKey || !reflect.DeepEqual(data["features"], []any{featureStatusWire(true)}) {
+					t.Fatalf("validated resume changed its output: %#v", data)
+				}
+			}
+			if len(post.CapturedBodies) != 1 || !reflect.DeepEqual(decodeBody(t, post.CapturedBody), map[string]any{"idempotent_key": testKey}) {
+				t.Fatal("every resume must validate its original key through POST")
 			}
 			reg.Verify(t)
 		})
 	}
 }
 
-func TestAppsFeatureEnable_ResumeOfARunningOperationWaitsWithoutResending(t *testing.T) {
+func TestAppsFeatureEnable_ResumeOfARunningOperationValidatesKeyBeforeWaiting(t *testing.T) {
 	fastFeatureTiming(t)
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey,
 		Body: featuresResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})})
+	post := &httpmock.Stub{Method: "POST", URL: "/features/database/enable",
+		Body: featuresResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})}
+	reg.Register(post)
 	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey,
 		Body: featuresResponse(featureStatusWire(true), map[string]any{"ref": testKey, "state": "succeeded"})})
-	forbidEnablePOST(t, reg, "a running operation is waited on, not re-sent")
 
 	if err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--idempotent-key", testKey, "--as", "user"}, factory, stdout); err != nil {
 		t.Fatalf("execute err=%v", err)
 	}
 	if data := decodeSuccessData(t, stdout); data["idempotent_key"] != testKey {
 		t.Fatalf("output key = %v", data["idempotent_key"])
+	}
+	if len(post.CapturedBodies) != 1 || sentKey(t, post.CapturedBody) != testKey {
+		t.Fatal("a running operation must be validated through a same-key POST before polling")
 	}
 	reg.Verify(t)
 }
@@ -1484,44 +1476,49 @@ func TestAppsFeatureEnable_ResumeReadFailureKeepsTheCauseAndTheKey(t *testing.T)
 	}
 }
 
-// A 200 whose body is no API envelope leaves open whether the enable was
-// applied; it is not a missing route. The command reads the operation the
-// server keeps for its key and reports that.
-func TestAppsFeatureEnable_UnverifiableEnableAnswerFollowsTheKeptOperation(t *testing.T) {
+// An unverifiable POST keeps its outcome unknown. A later same-key POST can
+// validate the requested feature and recover the existing success payload.
+func TestAppsFeatureEnable_UnverifiableEnableAnswerResumesAfterPOSTValidation(t *testing.T) {
 	fastFeatureTiming(t)
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	post := &httpmock.Stub{Method: "POST", URL: "/features/database/enable", RawBody: []byte("null")}
 	reg.Register(post)
-	get := &httpmock.Stub{Method: "GET", URL: "/open-apis/spark/v1/apps/app_x/features"}
-	get.OnMatch = func(req *http.Request) {
-		get.Body = featuresResponse(featureStatusWire(true), map[string]any{"ref": req.URL.Query().Get("operation_ref"), "state": "succeeded"})
-	}
-	reg.Register(get)
+	forbidFeaturesGET(t, reg, "an invalid POST has no feature-verified operation to follow")
 
 	err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--as", "user"}, factory, stdout)
-	if err != nil {
-		t.Fatalf("an enable kept by the server must be reported from its operation: %v", err)
-	}
+	p := requireExit(t, err, output.ExitInternal)
 	key := sentKey(t, post.CapturedBody)
-	if data := decodeSuccessData(t, stdout); data["idempotent_key"] != key {
-		t.Fatalf("idempotent_key = %v, want the key the POST carried %q", data["idempotent_key"], key)
+	if !strings.Contains(p.Hint, "--feature database --app-id app_x --idempotent-key "+key) || stdout.Len() != 0 {
+		t.Fatalf("unverified answer must retain its feature and key without success: %+v / %s", p, stdout.String())
 	}
-	if len(post.CapturedBodies) != 1 {
-		t.Fatalf("POST = %d, want a single enable", len(post.CapturedBodies))
+	reg.Verify(t)
+
+	factory, stdout, reg = newAppsExecuteFactory(t)
+	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + key,
+		Body: featuresResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})})
+	validated := &httpmock.Stub{Method: "POST", URL: "/features/database/enable",
+		Body: featuresResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})}
+	reg.Register(validated)
+	if err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--idempotent-key", key, "--as", "user"}, factory, stdout); err != nil {
+		t.Fatalf("same-key POST resume: %v", err)
+	}
+	if data := decodeSuccessData(t, stdout); data["idempotent_key"] != key {
+		t.Fatalf("idempotent_key = %v, want the original key %q", data["idempotent_key"], key)
+	}
+	if len(validated.CapturedBodies) != 1 || sentKey(t, validated.CapturedBody) != key {
+		t.Fatal("a successful resume must POST the original key")
 	}
 	reg.Verify(t)
 }
 
-// When the server keeps no operation for the key either, the outcome stays
-// unknown: the error keeps the key, the read-only query and the same-key
+// An invalid POST answer leaves the outcome unknown: the error keeps the key, the read-only query and the same-key
 // resume instead of calling the API missing.
 func TestAppsFeatureEnable_UnverifiableEnableAnswerKeepsTheKey(t *testing.T) {
 	fastFeatureTiming(t)
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	post := &httpmock.Stub{Method: "POST", URL: "/features/database/enable", RawBody: []byte("null")}
 	reg.Register(post)
-	get := &httpmock.Stub{Method: "GET", URL: "/open-apis/spark/v1/apps/app_x/features", Body: featuresResponse(featureStatusWire(true), nil)}
-	reg.Register(get)
+	forbidFeaturesGET(t, reg, "a GET cannot verify the requested feature after an invalid POST")
 
 	err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--as", "user"}, factory, stdout)
 	p, ok := errs.ProblemOf(err)
@@ -1537,8 +1534,8 @@ func TestAppsFeatureEnable_UnverifiableEnableAnswerKeepsTheKey(t *testing.T) {
 			t.Fatalf("hint missing %q: %q", want, p.Hint)
 		}
 	}
-	if len(post.CapturedBodies) != 1 || len(get.CapturedBodies) != 1 {
-		t.Fatalf("POST/GET = %d/%d, want one enable and one read of its operation", len(post.CapturedBodies), len(get.CapturedBodies))
+	if len(post.CapturedBodies) != 1 {
+		t.Fatalf("POST = %d, want one enable", len(post.CapturedBodies))
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("no success output expected: %s", stdout.String())
@@ -1554,7 +1551,7 @@ func TestAppsFeatureEnable_WaitLimitCoversThePollReads(t *testing.T) {
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	reg.Register(&httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Body: featuresResponse(featureStatusWire(false), nil)})
 	reg.Register(&httpmock.Stub{Method: "POST", URL: "/features/database/enable",
-		Body: enableResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})})
+		Body: featuresResponse(featureStatusWire(false), map[string]any{"ref": testKey, "state": "running"})})
 	var carriedDeadline, cutOff atomic.Bool
 	slow := &httpmock.Stub{Method: "GET", URL: "operation_ref=" + testKey, Reusable: true,
 		Body: featuresResponse(featureStatusWire(true), map[string]any{"ref": testKey, "state": "succeeded"})}
@@ -1614,7 +1611,7 @@ func TestAppsFeatureEnable_RateLimitHintLeadsToACompletedEnable(t *testing.T) {
 	}
 
 	retry := echoKeyStub(t, "POST", "/features/database/enable", func(key string) map[string]any {
-		return enableResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
+		return featuresResponse(featureStatusWire(true), map[string]any{"ref": key, "state": "succeeded"})
 	})
 	reg.Register(retry)
 	args := append(strings.Fields(strings.TrimPrefix(next, "lark-cli apps ")), "--as", "user")
@@ -1636,10 +1633,10 @@ func rateLimitedEnableStub() *httpmock.Stub {
 		Body: map[string]any{"code": featureGatewayCodeBase + featureCodeRateLimited, "msg": "rate limit exceeded"}}
 }
 
-// A network replay that is rate limited may follow an attempt that reached
-// the server: the key is read, and the operation it names is reported with
-// the key kept instead of being traded for a new one.
-func TestAppsFeatureEnable_RateLimitedReplayFollowsTheKeptOperation(t *testing.T) {
+// A rate-limited network replay may follow an attempt that reached the server.
+// A PG-only GET still cannot identify the operation's feature, so the error
+// retains the original key until a same-key POST can validate it.
+func TestAppsFeatureEnable_RateLimitedReplayDoesNotClaimPGOnlyOperation(t *testing.T) {
 	fastFeatureTiming(t)
 	factory, stdout, reg := newAppsExecuteFactory(t)
 	lost := &httpmock.Stub{Method: "POST", URL: "/features/database/enable", Error: errors.New("connection reset by peer")}
@@ -1648,13 +1645,16 @@ func TestAppsFeatureEnable_RateLimitedReplayFollowsTheKeptOperation(t *testing.T
 	reg.Register(limited)
 	get := &httpmock.Stub{Method: "GET", URL: "/open-apis/spark/v1/apps/app_x/features"}
 	get.OnMatch = func(req *http.Request) {
-		get.Body = featuresResponse(featureStatusWire(false), map[string]any{
-			"ref": req.URL.Query().Get("operation_ref"), "state": "unknown", "error_reason": "resource request outcome unknown"})
+		get.Body = featuresResponse(featureStatusWire(true), map[string]any{
+			"ref": req.URL.Query().Get("operation_ref"), "state": "succeeded"})
 	}
 	reg.Register(get)
 
 	err := runAppsShortcut(t, AppsFeatureEnable, []string{"+feature-enable", "--feature", "database", "--app-id", "app_x", "--as", "user"}, factory, stdout)
 	p := requireExit(t, err, output.ExitAPI)
+	if p.Subtype != errs.SubtypeRateLimit || p.Code != featureGatewayCodeBase+featureCodeRateLimited || stdout.Len() != 0 {
+		t.Fatalf("a PG-only GET must not replace the rate limit with success: %+v / %s", p, stdout.String())
+	}
 	key := sentKey(t, lost.CapturedBody)
 	if got := sentKey(t, limited.CapturedBody); got != key {
 		t.Fatalf("replay carried %q, want the first attempt's key %q", got, key)

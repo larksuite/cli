@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/validate"
 	"github.com/larksuite/cli/shortcuts/common"
 )
 
@@ -20,20 +21,15 @@ import (
 // always uses featureEnableWaitLimit.
 var featureEnableMaxWait = featureEnableWaitLimit
 
-// AppsFeatureEnable enables an app business feature on the server and reports
-// the committed switch. The request carries only an idempotent key, which also
-// names the operation for later queries. It never edits local files, splits an
+// AppsFeatureEnable submits app business features as one enable operation and
+// reports the committed switches. The request body carries only the idempotent
+// key, which also names the operation for later queries. It never edits local files, splits an
 // existing database, restarts local processes, pushes code, or publishes.
 var AppsFeatureEnable = common.Shortcut{
 	Service:     appsService,
 	Command:     "+feature-enable",
-	Description: "Enable an app business feature on the server (database: the app's PostgreSQL database)",
+	Description: "Enable one or more app business features on the server",
 	Risk:        "write",
-	Tips: []string{
-		"Example: lark-cli apps +feature-enable --feature database --app-id <app_id>",
-		"Example: lark-cli apps +feature-enable --feature database --app-id <app_id> --idempotent-key b3d93913-e777-4968-a00c-afd0a1c7ce44",
-		"Tip: success means the server committed the feature; follow next_steps in the output: locally run `lark-cli apps +env-pull --app-id <app_id>` and restart the dev process, while in a Miaoda sandbox the platform applies the database by itself.",
-	},
 	// Resuming and waiting read the operation through the features endpoint,
 	// so the command declares both scopes; the enable endpoint itself only
 	// needs spark:app:write.
@@ -41,15 +37,27 @@ var AppsFeatureEnable = common.Shortcut{
 	AuthTypes: []string{"user"},
 	HasFormat: true,
 	Flags: []common.Flag{
-		{Name: "feature", Desc: "feature to enable", Required: true, Enum: []string{featurePG}},
+		{Name: "feature", Type: "string_slice", Desc: "feature names returned by +features for this app (comma-separated for multiple names)", Required: true},
 		{Name: "app-id", Desc: "app ID", Required: true},
 		{Name: "idempotent-key", Desc: "UUID of an earlier attempt to resume the same request (default: a new UUID)"},
 	},
 	Validate: func(ctx context.Context, rctx *common.RuntimeContext) error {
-		// The framework enum check skips an empty value, so an explicit
-		// --feature "" still needs this guard.
-		if rctx.Str("feature") == "" {
-			return appsValidationParamError("--feature", "--feature is required")
+		names := rctx.StrSlice("feature")
+		if len(names) == 0 {
+			return appsValidationParamError("--feature", "pass at least one feature name from +features")
+		}
+		seen := make(map[string]bool, len(names))
+		for _, name := range names {
+			if name == "" || strings.TrimSpace(name) != name || name == "." || strings.ContainsAny(name, ",/\\") {
+				return appsValidationParamError("--feature", "pass feature names from +features without empty items or surrounding whitespace")
+			}
+			if err := validate.ResourceName(name, "--feature"); err != nil {
+				return appsValidationParamError("--feature", "%s", err)
+			}
+			if seen[name] {
+				return appsValidationParamError("--feature", "feature name %q is repeated", name)
+			}
+			seen[name] = true
 		}
 		appID := strings.TrimSpace(rctx.Str("app-id"))
 		if appID == "" {
@@ -63,52 +71,47 @@ var AppsFeatureEnable = common.Shortcut{
 	DryRun: func(ctx context.Context, rctx *common.RuntimeContext) *common.DryRunAPI {
 		appID := strings.TrimSpace(rctx.Str("app-id"))
 		key := canonicalIdempotentKey(rctx.Str("idempotent-key"))
-		dr := common.NewDryRunAPI().Desc("Enable an app feature on the server")
+		dr := common.NewDryRunAPI().Desc("Submit the requested app features in one enable operation")
 		if key == "" {
 			key = "<generated at execution time>"
 		} else {
 			dr.GET(appFeaturesPath(appID)).
-				Desc("Read the operation kept for this idempotent_key; a finished or running operation is reported without a new POST").
+				Desc("Check whether this idempotent_key is still available; the same-key POST validates the requested feature before following its operation").
 				Params(map[string]any{"operation_ref": key})
 		}
 		return dr.
-			POST(appFeatureEnablePath(appID, rctx.Str("feature"))).
+			POST(appFeatureEnablePath(appID, strings.Join(rctx.StrSlice("feature"), ","))).
 			Desc("Submit the enable; network failures replay the same idempotent_key").
 			Body(map[string]any{"idempotent_key": key}).
 			Set("wait", fmt.Sprintf("only when the server answers operation.state=running: poll GET %s?operation_ref=<idempotent_key> for at most %s", appFeaturesPath(appID), featureEnableWaitLimit))
 	},
 	Execute: func(ctx context.Context, rctx *common.RuntimeContext) error {
-		return runFeatureEnable(rctx, strings.TrimSpace(rctx.Str("app-id")), rctx.Str("feature"), resolveIdempotentKey(rctx), rctx.Changed("idempotent-key"))
+		return runFeatureEnable(rctx, strings.TrimSpace(rctx.Str("app-id")), strings.Join(rctx.StrSlice("feature"), ","), resolveIdempotentKey(rctx), rctx.Changed("idempotent-key"))
 	},
 }
 
-// featureEnableOutput is the success payload: the committed server switch plus
+// featureEnableOutput is the success payload: the enabled features plus
 // the key that identifies this request and the local steps still required.
 type featureEnableOutput struct {
 	AppID         string               `json:"app_id"`
-	Feature       appFeatureStatus     `json:"feature"`
+	Features      []appFeatureStatus   `json:"features"`
 	Operation     *appFeatureOperation `json:"operation,omitempty"`
 	IdempotentKey string               `json:"idempotent_key"`
 	NextSteps     []string             `json:"next_steps"`
 }
 
 // runFeatureEnable performs one logical enable. resume is true when the caller
-// passed --idempotent-key: the operation kept for that key is read first, so a
-// request that already finished or is still running is reported as it is
-// instead of being re-sent.
+// passed --idempotent-key: the key is checked first, then the same-key POST
+// validates the requested feature. A GET operation has no feature identity,
+// regardless of the names or number of features in its accompanying list.
 func runFeatureEnable(rctx *common.RuntimeContext, appID, feature, key string, resume bool) error {
 	if resume {
-		kept, err := readKeptFeatureOperation(rctx.Ctx(), rctx, appID, feature, key)
+		err := checkFeatureOperationKey(rctx.Ctx(), rctx, appID, feature, key)
 		if err != nil {
 			if confirmFeatureAPIMissing(rctx, appID, err) {
-				return explainFeatureAPIMissing(err, appID)
+				return explainFeatureAPIMissing(err, appID, feature)
 			}
 			return err
-		}
-		// A retryable failure may continue: it is re-sent below with the same
-		// key so the server resumes its known resource steps.
-		if kept != nil && !isResumableFeatureFailure(kept.Operation) {
-			return followKeptFeatureOperation(rctx, kept, appID, feature, key)
 		}
 	}
 
@@ -116,48 +119,32 @@ func runFeatureEnable(rctx *common.RuntimeContext, appID, feature, key string, r
 	data, attempts, err := callWithIdempotentReplayAttempts(rctx.Ctx(), rctx, "POST", appFeatureEnablePath(appID, feature), nil, body)
 	if err != nil {
 		if confirmFeatureAPIMissing(rctx, appID, err) {
-			return explainFeatureAPIMissing(err, appID)
+			return explainFeatureAPIMissing(err, appID, feature)
 		}
-		// The server answers 40913 while any enable holds the app, including
-		// this key's own earlier attempt that a network replay raced; and an
-		// answer that is no API envelope (such as a 200 with a null body)
-		// leaves open whether the request was applied. Either way, if the
-		// server keeps an operation for this key, that operation is the answer.
-		conflict := featureStudioCode(problemCode(err)) == featureCodeKeyConflict
-		unverified := isInvalidFeatureResponse(err)
-		if conflict || unverified {
-			if kept, readErr := readKeptFeatureOperation(rctx.Ctx(), rctx, appID, feature, key); readErr == nil && kept != nil {
-				return followKeptFeatureOperation(rctx, kept, appID, feature, key)
-			}
-		}
-		if unverified {
-			return withUnverifiedAnswerHint(err, appID, key)
+		// Neither a conflict nor an invalid POST answer verifies which feature
+		// owns the key. A GET cannot supply that identity, so it cannot turn
+		// either failure into a successful enable.
+		if isInvalidFeatureResponse(err) {
+			return withUnverifiedAnswerHint(err, appID, feature, key)
 		}
 		// A rate limit says only that this request did nothing. After a
 		// network replay, or on a resume, the key may already name an
-		// operation, so it is read before any advice to drop it: an operation
-		// the resume rule would not re-send is reported as it is, one that is
-		// still worth resuming keeps the key, and only the server's own "not
-		// kept" answer leads to a new attempt.
+		// operation. Only the server's explicit "not kept" answer allows
+		// advice to drop it; a GET operation cannot verify its feature.
 		if featureStudioCode(problemCode(err)) == featureCodeRateLimited && (resume || attempts > 1) {
-			kept, readErr := readKeptFeatureOperation(rctx.Ctx(), rctx, appID, feature, key)
-			switch {
-			case readErr == nil && kept != nil && !isResumableFeatureFailure(kept.Operation):
-				return followKeptFeatureOperation(rctx, kept, appID, feature, key)
-			case readErr != nil && isFeatureKeyNotKept(readErr):
-				// Nothing is kept under the key: the first-request answer holds.
-			default:
-				return explainRateLimitedKeptKey(err, appID, key)
+			readErr := checkFeatureOperationKey(rctx.Ctx(), rctx, appID, feature, key)
+			if readErr == nil || !isFeatureKeyNotKept(readErr) {
+				return explainRateLimitedKeptKey(err, appID, feature, key)
 			}
 		}
-		return setFeatureRecoveryHint(err, appID, key)
+		return setFeatureRecoveryHint(err, appID, feature, key)
 	}
-	result, err := parseFeatureEnableResult(data)
+	result, err := parseFeatureEnableResult(data, feature)
 	if err == nil {
-		err = checkEnableResultIdentity(result.AppID, result.Feature.Name, result.Operation, appID, feature, key)
+		err = checkEnableOperationIdentity(result.AppID, result.Operation, appID, key)
 	}
 	if err != nil {
-		return withUnverifiedAnswerHint(err, appID, key)
+		return withUnverifiedAnswerHint(err, appID, feature, key)
 	}
 
 	if result.Operation != nil && result.Operation.State == "running" {
@@ -166,26 +153,7 @@ func runFeatureEnable(rctx *common.RuntimeContext, appID, feature, key string, r
 			return err
 		}
 	}
-	return finishFeatureEnable(rctx, result, key)
-}
-
-// followKeptFeatureOperation reports the operation the server keeps for key,
-// waiting first while it is still running.
-func followKeptFeatureOperation(rctx *common.RuntimeContext, kept *appFeatureEnableResult, appID, feature, key string) error {
-	if kept.Operation.State != "running" {
-		return finishFeatureEnable(rctx, kept, key)
-	}
-	result, err := waitFeatureOperation(rctx, appID, feature, key)
-	if err != nil {
-		return err
-	}
-	return finishFeatureEnable(rctx, result, key)
-}
-
-// isResumableFeatureFailure reports an operation the server failed but allows
-// to continue: re-sending the same key resumes its known resource steps.
-func isResumableFeatureFailure(op *appFeatureOperation) bool {
-	return op != nil && op.State == "failed" && op.Retryable != nil && *op.Retryable
+	return finishFeatureEnable(rctx, result, feature, key)
 }
 
 func problemCode(err error) int {
@@ -195,29 +163,22 @@ func problemCode(err error) int {
 	return 0
 }
 
-// readKeptFeatureOperation reads the operation the server keeps for key. It
-// returns nil when the server reports no operation, so the caller re-sends the
-// same request under the same key.
-func readKeptFeatureOperation(ctx context.Context, rctx *common.RuntimeContext, appID, feature, key string) (*appFeatureEnableResult, error) {
+// checkFeatureOperationKey checks the requested app and key against the read
+// response. Its operation has no feature identity and cannot be projected as
+// an enable result; only a matching POST can establish ownership.
+func checkFeatureOperationKey(ctx context.Context, rctx *common.RuntimeContext, appID, feature, key string) error {
 	data, err := callWithIdempotentReplay(ctx, rctx, "GET", appFeaturesPath(appID), map[string]any{"operation_ref": key}, nil)
 	if err != nil {
-		return nil, setKeptOperationReadHint(err, appID, key)
+		return setKeptOperationReadHint(err, appID, feature, key)
 	}
 	current, err := parseFeaturesResult(data)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	status, ok := findFeature(current.Features, feature)
-	if !ok {
-		return nil, featureResponseError("features does not list %q", feature)
+	if _, err := selectEnableFeatures(current.Features, feature); err != nil {
+		return err
 	}
-	if current.Operation == nil {
-		return nil, nil
-	}
-	if err := checkEnableResultIdentity(current.AppID, status.Name, current.Operation, appID, feature, key); err != nil {
-		return nil, err
-	}
-	return &appFeatureEnableResult{AppID: current.AppID, Feature: status, Operation: current.Operation}, nil
+	return checkEnableOperationIdentity(current.AppID, current.Operation, appID, key)
 }
 
 // setKeptOperationReadHint replaces the hint of a failed kept-operation read.
@@ -227,7 +188,7 @@ func readKeptFeatureOperation(ctx context.Context, rctx *common.RuntimeContext, 
 // failure leaves the operation's outcome unknown and keeps the caller on the
 // same key. Authentication, authorization and local validation failures keep
 // their own guidance, as in setFeatureRecoveryHint.
-func setKeptOperationReadHint(err error, appID, key string) error {
+func setKeptOperationReadHint(err error, appID, feature, key string) error {
 	p, ok := errs.ProblemOf(err)
 	if !ok {
 		return err
@@ -239,34 +200,31 @@ func setKeptOperationReadHint(err error, appID, key string) error {
 	case errs.CategoryAuthorization, errs.CategoryConfig, errs.CategoryValidation, errs.CategoryPolicy:
 		return err
 	}
-	if explainFeatureKeyNotKept(err, appID, key) {
+	if explainFeatureKeyNotKept(err, appID, feature, key) {
 		return err
 	}
 	if featureStudioCode(p.Code) == featureCodeKeyConflict {
 		switch {
 		case strings.Contains(p.Message, featureReasonOperationUnavailable):
 			p.Subtype = errs.SubtypeConflict
-			p.Hint = featureKeyNotKeptHint(appID, key)
+			p.Hint = featureKeyNotKeptHint(appID, feature, key)
 			return err
 		case !strings.Contains(p.Message, featureReasonOperationInProgress):
 			// Without the in-progress reason (including the gateway's fixed
 			// label) the same key may never be answered differently, so the
 			// hint must not send the caller round the same request again.
 			p.Subtype = errs.SubtypeConflict
-			p.Hint = featureConflictHint(appID, key)
+			p.Hint = featureConflictHint(appID, feature, key)
 			return err
 		}
 	}
-	p.Hint = fmt.Sprintf("reading the operation of idempotent_key=%s failed, so its outcome is unknown; retry `%s` with the same key, or check it with `%s`; do not start a new request with another key while it is unknown", key, featureEnableRetryCommand(appID, key), featureQueryCommand(appID, key))
+	p.Hint = fmt.Sprintf("reading the operation of idempotent_key=%s failed, so its outcome is unknown; retry %s with the same key, or check it with `%s`; do not start a new request with another key while it is unknown", key, featureEnableCommand(appID, feature, key), featureQueryCommand(appID, key))
 	return err
 }
 
-func checkEnableResultIdentity(gotApp, gotFeature string, op *appFeatureOperation, appID, feature, key string) error {
+func checkEnableOperationIdentity(gotApp string, op *appFeatureOperation, appID, key string) error {
 	if gotApp != appID {
 		return featureResponseError("app_id %q does not match the requested app %q", gotApp, appID)
-	}
-	if gotFeature != feature {
-		return featureResponseError("feature %q does not match the requested feature %q", gotFeature, feature)
 	}
 	if op != nil && op.Ref != key {
 		return featureResponseError("operation.ref %q does not match idempotent_key %q", op.Ref, key)
@@ -277,9 +235,9 @@ func checkEnableResultIdentity(gotApp, gotFeature string, op *appFeatureOperatio
 // withUnverifiedAnswerHint keeps an invalid-response classification but tells
 // the caller the request itself may have been applied, so the key stays the
 // way to find out and to resume.
-func withUnverifiedAnswerHint(err error, appID, key string) error {
+func withUnverifiedAnswerHint(err error, appID, feature, key string) error {
 	if p, ok := errs.ProblemOf(err); ok {
-		p.Hint = fmt.Sprintf("the enable request was sent but its answer could not be verified (idempotent_key=%s); check the state with `%s`; to resume the same request run `%s`; do not start a new request with another key until the state is known", key, featureQueryCommand(appID, key), featureEnableRetryCommand(appID, key))
+		p.Hint = fmt.Sprintf("the enable request was sent but its answer could not be verified (idempotent_key=%s); check the state with `%s`; to resume the same request run %s; do not start a new request with another key until the state is known", key, featureQueryCommand(appID, key), featureEnableCommand(appID, feature, key))
 	}
 	return err
 }
@@ -308,38 +266,38 @@ func waitFeatureOperation(rctx *common.RuntimeContext, appID, feature, key strin
 		if err != nil {
 			// The operation is already running on the server, so a failed
 			// read leaves its outcome unknown rather than rejecting a request.
-			return nil, setKeptOperationReadHint(err, appID, key)
+			return nil, setKeptOperationReadHint(err, appID, feature, key)
 		}
 		res, err := parseFeaturesResult(data)
 		if err != nil {
-			return nil, withUnverifiedAnswerHint(err, appID, key)
+			return nil, withUnverifiedAnswerHint(err, appID, feature, key)
 		}
-		status, ok := findFeature(res.Features, feature)
-		if !ok {
-			return nil, withUnverifiedAnswerHint(featureResponseError("features does not list %q", feature), appID, key)
+		targets, err := selectEnableFeatures(res.Features, feature)
+		if err != nil {
+			return nil, withUnverifiedAnswerHint(err, appID, feature, key)
 		}
 		op := res.Operation
 		if op == nil {
 			return nil, errs.NewAPIError(errs.SubtypeUnknown, "operation %s is no longer reported for app %s; its result is unknown", key, appID).
 				WithHint("check the current state with `lark-cli apps +features --app-id %s`; do not assume the enable succeeded or was rolled back", appID)
 		}
-		if err := checkEnableResultIdentity(res.AppID, status.Name, op, appID, feature, key); err != nil {
-			return nil, withUnverifiedAnswerHint(err, appID, key)
+		if err := checkEnableOperationIdentity(res.AppID, op, appID, key); err != nil {
+			return nil, withUnverifiedAnswerHint(err, appID, feature, key)
 		}
 		if op.State == "running" {
 			continue
 		}
-		return &appFeatureEnableResult{AppID: res.AppID, Feature: status, Operation: op}, nil
+		return &appFeatureEnableResult{AppID: res.AppID, Features: targets, Operation: op}, nil
 	}
 }
 
 func featureWaitStoppedError(cause error, appID, feature, key string) error {
 	query := featureQueryCommand(appID, key)
-	resume := featureEnableRetryCommand(appID, key)
+	resume := featureEnableCommand(appID, feature, key)
 	if errors.Is(cause, context.DeadlineExceeded) {
 		return errs.NewNetworkError(errs.SubtypeNetworkTimeout,
 			"%s enable (idempotent_key=%s) is still running after %s; its result is not known yet", feature, key, featureEnableMaxWait).
-			WithHint("the operation was not cancelled or rolled back; check it with `%s`, or resume waiting with `%s`", query, resume).
+			WithHint("the operation was not cancelled or rolled back; check it with `%s`, or resume waiting with %s", query, resume).
 			WithCause(cause)
 	}
 	return errs.NewNetworkError(errs.SubtypeNetworkTransport,
@@ -348,38 +306,44 @@ func featureWaitStoppedError(cause error, appID, feature, key string) error {
 		WithCause(cause)
 }
 
-func finishFeatureEnable(rctx *common.RuntimeContext, result *appFeatureEnableResult, key string) error {
+func finishFeatureEnable(rctx *common.RuntimeContext, result *appFeatureEnableResult, feature, key string) error {
 	appID, op := result.AppID, result.Operation
 	if op != nil {
 		query := featureQueryCommand(appID, key)
 		reason := reasonOrUnknown(op.ErrorReason)
 		switch op.State {
 		case "failed":
-			e := errs.NewAPIError(errs.SubtypeUnknown, "%s enable failed for app %s: %s", result.Feature.Name, appID, reason)
+			e := errs.NewAPIError(errs.SubtypeUnknown, "%s enable failed for app %s: %s", feature, appID, reason)
 			if op.Retryable != nil && *op.Retryable {
-				return e.WithRetryable().WithHint("the feature was not committed (idempotent_key=%s); resume the same request with `%s`", key, featureEnableRetryCommand(appID, key))
+				return e.WithRetryable().WithHint("the feature was not committed (idempotent_key=%s); resume the same request with %s", key, featureEnableCommand(appID, feature, key))
 			}
 			return e.WithHint("the feature was not committed (idempotent_key=%s); check the state with `%s`", key, query)
 		case "unknown":
-			return errs.NewAPIError(errs.SubtypeUnknown, "%s enable result is unknown for app %s: %s", result.Feature.Name, appID, reason).
+			return errs.NewAPIError(errs.SubtypeUnknown, "%s enable result is unknown for app %s: %s", feature, appID, reason).
 				WithHint("the resource request outcome is unknown (idempotent_key=%s); check it with `%s`; do not start a new request with another key while it is unknown", key, query)
 		case "conflicted":
-			return errs.NewAPIError(errs.SubtypeConflict, "%s enable conflicted with a newer change for app %s: %s", result.Feature.Name, appID, reason).
+			return errs.NewAPIError(errs.SubtypeConflict, "%s enable conflicted with a newer change for app %s: %s", feature, appID, reason).
 				WithHint("the app's features changed concurrently (idempotent_key=%s); review `lark-cli apps +features --app-id %s` and decide again; nothing was overwritten", key, appID)
 		}
 	}
-	if !result.Feature.Enabled {
-		return withUnverifiedAnswerHint(featureResponseError("the enable answered success but feature %s is not enabled", result.Feature.Name), appID, key)
-	}
 	out := &featureEnableOutput{
 		AppID:         appID,
-		Feature:       result.Feature,
+		Features:      result.Features,
 		Operation:     op,
 		IdempotentKey: key,
-		NextSteps:     featureEnableNextSteps(appID),
+		NextSteps:     []string{},
+	}
+	for _, status := range result.Features {
+		if !status.Enabled {
+			return withUnverifiedAnswerHint(featureResponseError("the enable answered success but feature %s is not enabled", status.Name), appID, feature, key)
+		}
+		out.NextSteps = append(out.NextSteps, featureEnableNextSteps(appID, status.Name)...)
 	}
 	rctx.OutFormat(out, nil, func(w io.Writer) {
-		fmt.Fprintf(w, "✓ %s enabled on the server for %s\n", out.Feature.Name, appID)
+		fmt.Fprintf(w, "✓ %s enabled on the server for %s\n", feature, appID)
+		if len(out.NextSteps) == 0 {
+			return
+		}
 		fmt.Fprintln(w, "Next:")
 		for _, step := range out.NextSteps {
 			fmt.Fprintf(w, "  - %s\n", step)
@@ -397,13 +361,19 @@ func inMiaodaSandbox() bool {
 	return strings.TrimSpace(os.Getenv(envKeyMiaodaAuthnCode)) != ""
 }
 
-// featureEnableNextSteps states what remains after the server commit. In a
-// Miaoda sandbox the platform applies the new database to the app, and the
+// featureEnableNextSteps keeps Base workflow guidance in its skill. For
+// PostgreSQL, in a Miaoda sandbox the platform applies the new database to the app, and the
 // sandbox build has no +env-pull. Locally the commit alone never makes a
 // running process use the database, and an enabled switch does not mean a dev
 // database exists for local development: +env-pull reports that through the
 // env API.
-func featureEnableNextSteps(appID string) []string {
+func featureEnableNextSteps(appID, feature string) []string {
+	if feature == featureBase {
+		return []string{"for Base setup and development, read lark-apps/references/lark-apps-db-base.md"}
+	}
+	if feature != featurePG {
+		return []string{}
+	}
 	if inMiaodaSandbox() {
 		return []string{
 			"in a Miaoda sandbox the platform applies the new database settings to the app by itself; nothing needs to be pulled or restarted by hand",

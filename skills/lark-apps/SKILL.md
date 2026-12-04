@@ -44,10 +44,11 @@ lark-cli auth login --domain apps
 | 管理应用环境变量（查看/设置/删除） | `+env-list`, `+env-set`, `+env-delete` | [`lark-apps-env.md`](references/lark-apps-env.md) |
 | 网页/另一台电脑开通数据库后同步本地环境变量 | `+env-pull`（之后重启本地开发进程） | [`lark-apps-env-pull.md`](references/lark-apps-env-pull.md) |
 | 给应用绑定 / 换绑 / 解绑飞书企业自建应用（应用代码要调用飞书 OpenAPI：发消息、读写文档、查日程等）；查看当前绑定 | 先 `+lark-integration-get` 看真实绑定；未绑定时用 `+lark-integration-list` 查候选，目标或授权未确定时优先用 `ask_user_question` 询问，再 bind；换绑 / 解绑按用户授权执行 | [`lark-apps-lark-integration.md`](references/lark-apps-lark-integration.md) |
-| 查应用是否已开启数据库；给应用开启数据库 | `+features --app-id <app_id>`；确认需求后 `+feature-enable --feature database --app-id <app_id>` | [`lark-apps-features.md`](references/lark-apps-features.md) |
+| 查应用数据库能力；开通 PostgreSQL 或 Base | `+features --app-id <app_id>`；按 `name` 选择 `database`（PG）或 `larkbase`（Base），确认需求后 `+feature-enable --feature <name>` | [`lark-apps-features.md`](references/lark-apps-features.md) |
 | 查线上日志、Trace、请求数、错误率、延迟、CPU、memory、PV/UV/访问量 | `+log-list`, `+log-get`, `+trace-list`, `+trace-get`, `+metric-list`, `+analytics-list` | [`lark-apps-observability.md`](references/lark-apps-observability.md) |
-| 看表 / 看结构 / 初始化多环境 / 导入导出数据 / 变更追溯 / 行级审计 / dev→online 发布 / 时间点恢复 / 查 DB 用量 | `+db-table-list`、`+db-table-get`、`+db-env-create`、`+db-data-export`/`+db-data-import`、`+db-changelog-list`、`+db-audit-status`/`+db-audit-enable`/`+db-audit-disable`/`+db-audit-list`、`+db-env-diff`/`+db-env-migrate`、`+db-recovery-diff`/`+db-recovery-apply`、`+db-quota-get` | [`lark-apps-db.md`](references/lark-apps-db.md) |
-| 逐条执行 SQL（SELECT / DML / DDL）；建表 / 改表 / 写 SQL 的平台规范 | `+db-execute` | [`lark-apps-db-execute.md`](references/lark-apps-db-execute.md)（含「平台 SQL 规范」：审计列 / RLS / `user_profile` / 禁用 SQL / PG 陷阱） |
+| PostgreSQL：看表 / 看结构 / 初始化多环境 / 导入导出数据 / 变更追溯 / 行级审计 / dev→online 发布 / 时间点恢复 / 查 DB 用量 | `+db-table-list`、`+db-table-get`、`+db-env-create`、`+db-data-export`/`+db-data-import`、`+db-changelog-list`、`+db-audit-status`/`+db-audit-enable`/`+db-audit-disable`/`+db-audit-list`、`+db-env-diff`/`+db-env-migrate`、`+db-recovery-diff`/`+db-recovery-apply`、`+db-quota-get` | [`lark-apps-db.md`](references/lark-apps-db.md) |
+| PostgreSQL：执行 SQL（SELECT / DML / DDL）；建表 / 改表规范 | `+db-execute` | [`lark-apps-db-execute.md`](references/lark-apps-db-execute.md)（审计列 / RLS / `user_profile` / PG 陷阱） |
+| Base 作为应用数据源：查看 / 新建 / 绑定 / 解绑、查表结构或执行 Base SQL | 查表结构用 `+db-base-table-get`；其余操作见 `+db-base-list/create/bind/unbind/execute` | [`lark-apps-db-base.md`](references/lark-apps-db-base.md) |
 | 管理应用文件存储：上传/下载本地文件、列出/查看/删除已存文件、生成临时分享链接、查存储用量 | `+file-upload`/`+file-download`/`+file-list`/`+file-get`/`+file-sign`/`+file-delete`/`+file-quota-get` | [`lark-apps-file.md`](references/lark-apps-file.md) |
 | 调试应用运行时缓存：查看/删除单个业务 key、清空指定环境缓存 | `+cache-get`/`+cache-delete`/`+cache-clear` | [`lark-apps-cache.md`](references/lark-apps-cache.md) |
 | **部署/上线应用**（"部署""上线""推上去并部署""发布到云端"）；查发布状态/历史 | 本地开发链路先按 [`lark-apps-local-dev.md`](references/lark-apps-local-dev.md) 确认本次改动已 git commit + git push，再用 `+release-create` / `+release-get`；查历史用 `+release-list` | [`lark-apps-local-dev.md`](references/lark-apps-local-dev.md), [`lark-apps-release-create.md`](references/lark-apps-release-create.md), [`lark-apps-release-get.md`](references/lark-apps-release-get.md), [`lark-apps-release-list.md`](references/lark-apps-release-list.md) |
@@ -109,7 +110,7 @@ lark-cli apps +member-settings-set --app-id <app_id> --external-access disabled 
 
 | 信号 | 判定 |
 |---|---|
-| 含数据库 / 后端持久化：登录 / 增删改查 / 报名·投票·站会存记录 / 多人协作 / 泛称"系统·工具"且明确要存数据 | `app_type=full_stack`；创建后用 `+features` 看 `database` 的 `enabled`，为 `false` 时按 [`lark-apps-features.md`](references/lark-apps-features.md) 用 `+feature-enable --feature database` 开数据库 |
+| 含数据库 / 后端持久化：登录 / 增删改查 / 报名·投票·站会存记录 / 多人协作 / 泛称"系统·工具"且明确要存数据 | `app_type=full_stack`。创建后按[数据源选择](#数据源选择)检查和开通所需能力。 |
 | 纯静态展示（给人"看"的物料，无 JS 交互）：PPT/deck / demo / 落地页 / 海报 / UI mockup / 线框图 / 静态仪表盘 / 视觉探索 | `app_type=html`，加载 [`creative-design/creative-design.md`](creative-design/creative-design.md)（含完整开发与发布流程） |
 | 有 JS 交互但无数据库（给人"用"的前端应用）：可交互原型 / SPA / 表单校验 / 动态计算 / 调用外部 API / 泛称"工具·系统"但未明确要存数据 | `app_type=frontend`（**默认倾向**：用户未明确提出数据库需求时默认引导 frontend，不默认 full_stack） |
 | 类型模糊（尤其"要不要存数据"不清） | **追问**，话术偏向 frontend，例："看起来是个前端应用，需要保存数据吗？"；确认要存数据再转 full_stack，确认纯展示再转 html |
@@ -119,7 +120,11 @@ lark-cli apps +member-settings-set --app-id <app_id> --external-access disabled 
 | 修改已有 + 当前目录是 `.spark/meta.json` 项目 | 直接继续本地按意图路由，不必问也不必判云端 |
 | 修改已有 + 有云端偏好 | 云端会话；未表达偏好且非本地项目 → 默认本地；判不准先问 |
 
-**后续加数据库 / 类型升级**：应用后续需要数据库时，先 `+features --app-id <app_id>`：列出 `database` 且 `enabled=false` 时经用户确认后 `+feature-enable --feature database`，再 `+env-pull` 并重启本地开发进程（见 [`lark-apps-features.md`](references/lark-apps-features.md)）；没列出 `database`、`+features` 报错或服务端拒绝启用时，本地 CLI 不提供类型升级，引导用户到云端会话（打开 `https://miaoda.feishu.cn/app/{app_id}`），用自然语言描述后端需求（如"给这个应用加登录和数据存储"）即可触发升级，无需特殊指令。
+### 数据源选择
+
+新建和已有应用都先按需求确定数据源。用 `+features --app-id <app_id>` 按 `name` 查目标能力。选择 PostgreSQL 时查 `database`，选择飞书 Base 时查 `larkbase`。仅对已列出且 `enabled=false` 的所需能力执行 `+feature-enable`。开通流程见 [`lark-apps-features.md`](references/lark-apps-features.md)。Base 开通后按 [`lark-apps-db-base.md`](references/lark-apps-db-base.md) 创建或绑定表。
+
+目标能力未列出、查询失败或服务端拒绝时，停止开通流程并转述实际结果。已有本地项目在开通后执行 `+env-pull` 并重启进程。需要升级应用类型时，进入妙搭云端会话（`https://miaoda.feishu.cn/app/{app_id}`）描述后端需求。
 
 ## 发布态护栏
 

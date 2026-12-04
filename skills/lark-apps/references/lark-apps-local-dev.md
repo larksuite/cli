@@ -1,6 +1,6 @@
 # lark-apps 本地开发
 
-适用：用户要把妙搭应用（full_stack、frontend 或 html）源码拉到本地，用本地 code agent/IDE 开发、再发布。调试数据库只适用于 `+get` 返回 `full_stack`、且 `+features` 里 `database` 为 `enabled=true` 的应用；frontend / html 应用没有数据库。
+适用：用户要把妙搭应用（full_stack、frontend 或 html）源码拉到本地，用本地 code agent/IDE 开发、再发布。数据库能力按[数据源选择](../SKILL.md#数据源选择)检查和开通。
 
 ## 新建 vs 已有应用
 
@@ -13,14 +13,16 @@
 
 ### full_stack
 
-`+create(full_stack)` -> 需要数据库时 `+features` 看 `database`，`enabled=false` 时 `+feature-enable --feature database`（见 [`lark-apps-features.md`](lark-apps-features.md)）-> `+init`（或手动 `+git-credential-init` + `git clone`）-> 读仓库 Skill -> `npm install && npm run dev` -> 按需 `+db-*` 调库 -> 非自动化改动按本页 commit/push/release；包含自动化 handler 时，在任何 release 前转到 [automation SOP](lark-apps-automation.md)，由它接管状态门禁和完整发布。
+`+create(full_stack)` → 按[数据源选择](../SKILL.md#数据源选择)检查和开通所需能力 → `+init`（或手动 `+git-credential-init` + `git clone`）→ 读仓库 Skill → `npm install && npm run dev` → 按项目指引验证读写 → 非自动化改动按本页 commit/push/release。包含自动化 handler 时，在任何 release 前转到 [automation SOP](lark-apps-automation.md)，由它接管状态门禁和完整发布。
+
+例如新建库存应用且只用飞书 Base，按需开通 `larkbase`，再按 [Base 指南](lark-apps-db-base.md) 创建或绑定表。下方是选择 PostgreSQL 的审批系统示例。
 
 ```bash
 # 新建 full_stack 应用
 lark-cli apps +create --as user --name "审批系统" --app-type full_stack \
   --description "支持登录、提交申请、多级审批、状态查询"
 
-# 需要数据库且 +features 显示 database enabled=false 时，先在服务端开启（+init 不会自动开库）
+# 本例选用 PostgreSQL，仅在 +features 列出 database 且 enabled=false 时执行开通
 lark-cli apps +features --as user --app-id app_xxx
 lark-cli apps +feature-enable --feature database --as user --app-id app_xxx
 
@@ -44,8 +46,8 @@ lark-cli apps +release-create --as user --app-id app_xxx --branch sprint/default
 
 `--app-type frontend` 表示用户没提数据库需求，建出来是哪种工程由服务端决定：以 `+create` 之后 `+get` 返回的 `app_type` 为准，`+init` 也按它拉工程。
 
-- 返回 `frontend`：纯前端应用（vite-react，无数据库）。流程与 full_stack 基本一致——`+init` 装依赖、`npm run dev`、commit/push/release——差别是无 `+db-*` 调库步骤。后续需要数据库/后端能力时不在本地升级，按 SKILL.md「后续加数据库 / 类型升级」引导到云端会话。
-- 返回 `full_stack`：按上面 full_stack 的流程开发，数据库默认未开启。需要数据库时按 [`lark-apps-features.md`](lark-apps-features.md) 用 `+features` / `+feature-enable --feature database` 开启，不用去云端会话。
+- 返回 `frontend`：纯前端应用（vite-react，无数据库）。流程与 full_stack 基本一致——`+init` 装依赖、`npm run dev`、commit/push/release——差别是无 `+db-*` 调库步骤。后续需要数据库/后端能力时不在本地升级，按[数据源选择](../SKILL.md#数据源选择)进入云端会话升级应用类型。
+- 返回 `full_stack`：按上面的 full_stack 流程开发。需要数据库时按[数据源选择](../SKILL.md#数据源选择)检查和开通所需能力。
 
 下面示例是返回 `frontend` 的情况：
 
