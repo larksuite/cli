@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -22,10 +23,15 @@ import (
 	"github.com/larksuite/cli/shortcuts/common"
 )
 
-// featurePG is the only feature +feature-enable accepts in this release: the
-// app's database (PostgreSQL). The public name says what the app gets, not
-// which engine backs it.
-const featurePG = "database"
+// These feature names select feature-specific guidance.
+const (
+	featurePG   = "database"
+	featureBase = "larkbase"
+)
+
+// Bare words preserve the usual recovery command spelling. Other feature
+// names must be quoted when printed as shell arguments.
+var featureBareShellWord = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
 
 // featureEnableWaitLimit bounds how long +feature-enable waits for an operation
 // the server reports as running. The server executes the enable synchronously,
@@ -55,7 +61,7 @@ const (
 	featureCodeFeatureUnsupported   = 40009 // the server does not offer this feature name
 	featureCodeRevisionChanged      = 40912 // the app configuration changed while enabling
 	featureCodeKeyConflict          = 40913 // operation conflict; the reason leads the message
-	featureCodeEnableUnsupported    = 40914 // the app cannot enable features (not a new-contract app)
+	featureCodeEnableUnsupported    = 40914 // the app cannot enable this feature; reasons depend on the feature
 	featureCodeOperationUnavailable = 40915 // the key names no operation this caller can follow
 	featureCodeRateLimited          = 42900 // per-API rate limit, checked before anything else
 	featureCodeResultUnknown        = 50008 // resource request outcome is unknown
@@ -120,9 +126,9 @@ type appFeaturesResult struct {
 
 // appFeatureEnableResult is POST /apps/:app_id/features/:feature_name/enable.
 type appFeatureEnableResult struct {
-	AppID     string               `json:"app_id"`
-	Feature   appFeatureStatus     `json:"feature"`
-	Operation *appFeatureOperation `json:"operation,omitempty"`
+	AppID     string
+	Features  []appFeatureStatus
+	Operation *appFeatureOperation
 }
 
 // Wire shapes: pointers distinguish an absent field from its zero value, so a
@@ -143,12 +149,6 @@ type wireFeatureOperation struct {
 type wireFeaturesResult struct {
 	AppID     *string               `json:"app_id"`
 	Features  *[]wireFeatureStatus  `json:"features"`
-	Operation *wireFeatureOperation `json:"operation"`
-}
-
-type wireFeatureEnableResult struct {
-	AppID     *string               `json:"app_id"`
-	Feature   *wireFeatureStatus    `json:"feature"`
 	Operation *wireFeatureOperation `json:"operation"`
 }
 
@@ -254,24 +254,39 @@ func parseFeaturesResult(data map[string]any) (*appFeaturesResult, error) {
 	return &appFeaturesResult{AppID: appID, Features: features, Operation: op}, nil
 }
 
-func parseFeatureEnableResult(data map[string]any) (*appFeatureEnableResult, error) {
-	var w wireFeatureEnableResult
-	if err := decodeFeatureWire(data, &w); err != nil {
-		return nil, err
+func parseFeatureEnableResult(data map[string]any, requested string) (*appFeatureEnableResult, error) {
+	// Older servers can return only feature for a single enable. Normalize it
+	// before the usual typed validation. A present features field is authoritative.
+	if _, hasFeatures := data["features"]; !hasFeatures && !strings.Contains(requested, ",") {
+		if legacy, hasFeature := data["feature"]; hasFeature {
+			data = maps.Clone(data)
+			data["features"] = []any{legacy}
+		}
 	}
-	appID, err := requireNonEmptyString("app_id", w.AppID)
+	result, err := parseFeaturesResult(data)
 	if err != nil {
 		return nil, err
 	}
-	feature, err := projectFeatureStatus("feature", w.Feature)
+	features, err := selectEnableFeatures(result.Features, requested)
 	if err != nil {
 		return nil, err
 	}
-	op, err := projectFeatureOperation(w.Operation)
-	if err != nil {
-		return nil, err
+	return &appFeatureEnableResult{AppID: result.AppID, Features: features, Operation: result.Operation}, nil
+}
+
+// Both the enable response and the operation query must cover every target.
+// The query includes unrelated app capabilities, so select by requested name.
+func selectEnableFeatures(all []appFeatureStatus, requested string) ([]appFeatureStatus, error) {
+	names := strings.Split(requested, ",")
+	selected := make([]appFeatureStatus, 0, len(names))
+	for _, name := range names {
+		feature, ok := findFeature(all, name)
+		if !ok {
+			return nil, featureResponseError("features does not list %q", name)
+		}
+		selected = append(selected, feature)
 	}
-	return &appFeatureEnableResult{AppID: appID, Feature: feature, Operation: op}, nil
+	return selected, nil
 }
 
 func findFeature(features []appFeatureStatus, name string) (appFeatureStatus, bool) {
@@ -396,8 +411,15 @@ func featureQueryCommand(appID, key string) string {
 	return fmt.Sprintf("lark-cli apps +features --app-id %s --operation-ref %s", appID, key)
 }
 
-func featureEnableRetryCommand(appID, key string) string {
-	return fmt.Sprintf("lark-cli apps +feature-enable --feature %s --app-id %s --idempotent-key %s", featurePG, appID, key)
+func featureEnableCommand(appID, feature, key string) string {
+	if !featureBareShellWord.MatchString(feature) {
+		feature = recovery.ShellQuote(feature)
+	}
+	cmd := fmt.Sprintf("lark-cli apps +feature-enable --feature %s --app-id %s", feature, appID)
+	if key != "" {
+		cmd += " --idempotent-key " + key
+	}
+	return recovery.InlineCode(cmd)
 }
 
 // setFeatureRecoveryHint explains a failed enable request and what to do next.
@@ -407,7 +429,7 @@ func featureEnableRetryCommand(appID, key string) string {
 // name the original key, the read-only query and the same-key resume.
 // Authentication, authorization and local validation failures keep their own
 // guidance: those are fixed by the caller, not by replaying the request.
-func setFeatureRecoveryHint(err error, appID, key string) error {
+func setFeatureRecoveryHint(err error, appID, feature, key string) error {
 	p, ok := errs.ProblemOf(err)
 	if !ok {
 		return err
@@ -419,7 +441,7 @@ func setFeatureRecoveryHint(err error, appID, key string) error {
 	case errs.CategoryAuthorization, errs.CategoryConfig, errs.CategoryValidation, errs.CategoryPolicy:
 		return err
 	}
-	if explainFeatureRejection(p, appID, key) {
+	if explainFeatureRejection(p, appID, feature, key) {
 		return err
 	}
 	if isFeatureNonAPIAnswer(p) {
@@ -429,7 +451,13 @@ func setFeatureRecoveryHint(err error, appID, key string) error {
 		p, err = asFeatureServerAnswer(err)
 		p.Subtype = errs.SubtypeFeatureNotAvailable
 		p.Retryable = false
-		p.Hint = "do not retry: the gateway has no route for enabling app features yet. Ask for the server to be upgraded, or enable the database for this app in Miaoda cloud development; report the log_id if app features should already be available"
+		p.Hint = "do not retry: the gateway has no route for enabling app features yet. Ask for the server to be upgraded; report the log_id if app features should already be available"
+		switch feature {
+		case featurePG:
+			p.Hint = "do not retry: the gateway has no route for enabling app features yet. Ask for the server to be upgraded, or enable the database for this app in Miaoda cloud development; report the log_id if app features should already be available"
+		case featureBase:
+			p.Hint = "do not retry: the gateway has no route for enabling larkbase yet. Ask for the server to be upgraded; for Base workflows read lark-apps/references/lark-apps-db-base.md"
+		}
 		return err
 	}
 	query := featureQueryCommand(appID, key)
@@ -437,9 +465,9 @@ func setFeatureRecoveryHint(err error, appID, key string) error {
 	case featureStudioCode(p.Code) == featureCodeResultUnknown:
 		p.Hint = fmt.Sprintf("the resource request outcome is unknown (idempotent_key=%s); check it with `%s`; do not start a new request with another key while it is unknown", key, query)
 	case p.Category == errs.CategoryNetwork:
-		p.Hint = fmt.Sprintf("the request may or may not have been applied (idempotent_key=%s); check it with `%s`; to resume the same request run `%s`", key, query, featureEnableRetryCommand(appID, key))
+		p.Hint = fmt.Sprintf("the request may or may not have been applied (idempotent_key=%s); check it with `%s`; to resume the same request run %s", key, query, featureEnableCommand(appID, feature, key))
 	default:
-		p.Hint = fmt.Sprintf("the enable may have stopped partway (idempotent_key=%s); check it with `%s`; to resume the same request run `%s`", key, query, featureEnableRetryCommand(appID, key))
+		p.Hint = fmt.Sprintf("the enable may have stopped partway (idempotent_key=%s); check it with `%s`; to resume the same request run %s", key, query, featureEnableCommand(appID, feature, key))
 	}
 	return err
 }
@@ -447,7 +475,7 @@ func setFeatureRecoveryHint(err error, appID, key string) error {
 // explainFeatureRejection rewrites a Studio 4xx answer to the enable request
 // and reports whether it did. These answers are final for the request as sent:
 // re-sending it, or asking for its operation, does not change them.
-func explainFeatureRejection(p *errs.Problem, appID, key string) bool {
+func explainFeatureRejection(p *errs.Problem, appID, feature, key string) bool {
 	code := featureStudioCode(p.Code)
 	if code < 40000 || code >= 50000 {
 		return false
@@ -457,6 +485,14 @@ func explainFeatureRejection(p *errs.Problem, appID, key string) bool {
 	switch code {
 	case featureCodeEnableUnsupported:
 		p.Subtype = errs.SubtypeFailedPrecondition
+		if feature == featureBase {
+			p.Hint = "the server rejected enabling larkbase; check the server reason and report the log_id to the Miaoda platform. For Base workflows read lark-apps/references/lark-apps-db-base.md"
+			return true
+		}
+		if feature != featurePG {
+			p.Hint = "check the server reason and report the log_id to the Miaoda platform"
+			return true
+		}
 		if strings.Contains(p.Message, featureReasonAppIdentityMissing) {
 			p.Message = fmt.Sprintf("app %s has no resolvable tenant or owner, so the server cannot request database resources for it (server: %s)", appID, p.Message)
 			p.Hint = "the platform has to repair this app's ownership data; report the log_id to the Miaoda platform. Retrying, with or without --idempotent-key, will not help"
@@ -476,18 +512,18 @@ func explainFeatureRejection(p *errs.Problem, appID, key string) bool {
 		p.Hint = fmt.Sprintf("the app's configuration changed while the enable was running (idempotent_key=%s); nothing was overwritten and resources already requested are kept; review `%s` and decide again whether the feature is still needed", key, features)
 	case featureCodeOperationUnavailable:
 		p.Subtype = errs.SubtypeFailedPrecondition
-		p.Hint = featureKeyNotKeptHint(appID, key)
+		p.Hint = featureKeyNotKeptHint(appID, feature, key)
 	case featureCodeKeyConflict:
 		p.Subtype = errs.SubtypeConflict
 		switch {
 		case strings.Contains(p.Message, featureReasonOperationInProgress):
-			p.Hint = fmt.Sprintf("another enable is still running for app %s; do not send a new request. Check `%s` in a minute: enabled=true means it is done; if it stays false for several minutes, start a new attempt without --idempotent-key", appID, features)
+			p.Hint = fmt.Sprintf("another enable is still running for app %s; do not send a new request. Check `%s` in a minute; if a requested feature is still disabled after the other enable finishes, start a new attempt without --idempotent-key", appID, features)
 		case strings.Contains(p.Message, featureReasonOperationUnavailable):
-			p.Hint = featureKeyNotKeptHint(appID, key)
+			p.Hint = featureKeyNotKeptHint(appID, feature, key)
 		case strings.Contains(p.Message, featureReasonOperationSuperseded):
 			p.Hint = fmt.Sprintf("a newer enable request replaced idempotent_key=%s and decides the outcome; review `%s` instead of re-sending this one", key, features)
 		default:
-			p.Hint = featureConflictHint(appID, key)
+			p.Hint = featureConflictHint(appID, feature, key)
 		}
 	case featureCodeRateLimited:
 		// The limit is checked before anything else, so the limited request
@@ -499,7 +535,7 @@ func explainFeatureRejection(p *errs.Problem, appID, key string) bool {
 		// for any key the server does not keep.
 		p.Subtype = errs.SubtypeRateLimit
 		p.Retryable = true
-		p.Hint = fmt.Sprintf("the enable API is rate limited and did not act on this request, so idempotent_key=%s has nothing to resume; wait about a minute, then run `lark-cli apps +feature-enable --feature %s --app-id %s` again without --idempotent-key", key, featurePG, appID)
+		p.Hint = fmt.Sprintf("the enable API is rate limited and did not act on this request, so idempotent_key=%s has nothing to resume; wait about a minute, then run %s again without --idempotent-key", key, featureEnableCommand(appID, feature, ""))
 	default:
 		p.Hint = "the server rejected the enable request; the message says why, so fix that before trying again"
 	}
@@ -511,14 +547,14 @@ func explainFeatureRejection(p *errs.Problem, appID, key string) bool {
 // attempt may have reached the server, or a resume. The limited request did
 // nothing, but the key is still the way to that operation, so the hint keeps
 // it instead of asking for a new one.
-func explainRateLimitedKeptKey(err error, appID, key string) error {
+func explainRateLimitedKeptKey(err error, appID, feature, key string) error {
 	p, ok := errs.ProblemOf(err)
 	if !ok {
 		return err
 	}
 	p.Subtype = errs.SubtypeRateLimit
 	p.Retryable = true
-	p.Hint = fmt.Sprintf("the enable API is rate limited and did not act on this request, but idempotent_key=%s may already name an operation on the server; wait about a minute, check it with `%s`, then resume the same request with `%s`; do not start a new request with another key while that operation may exist", key, featureQueryCommand(appID, key), featureEnableRetryCommand(appID, key))
+	p.Hint = fmt.Sprintf("the enable API is rate limited and did not act on this request, but idempotent_key=%s may already name an operation on the server; wait about a minute, check it with `%s`, then resume the same request with %s; do not start a new request with another key while that operation may exist", key, featureQueryCommand(appID, key), featureEnableCommand(appID, feature, key))
 	return err
 }
 
@@ -638,7 +674,7 @@ func confirmFeatureAPIMissing(rctx *common.RuntimeContext, appID string, err err
 
 // explainFeatureAPIMissing reports a confirmed missing app features API as
 // final: retrying the same command cannot succeed until the server changes.
-func explainFeatureAPIMissing(err error, appID string) error {
+func explainFeatureAPIMissing(err error, appID, feature string) error {
 	p, err := asFeatureServerAnswer(err)
 	if p == nil {
 		return err
@@ -650,33 +686,41 @@ func explainFeatureAPIMissing(err error, appID string) error {
 	p.Subtype = errs.SubtypeFeatureNotAvailable
 	p.Retryable = false
 	p.Message = fmt.Sprintf("the server did not run the app features API for app %s: the call %s and a read-only re-check was answered the same way, which is how a server without app features answers (server: %s)", appID, answer, p.Message)
-	p.Hint = "do not retry: this server does not offer app features yet. Ask for the server to be upgraded, or enable the database for this app in Miaoda cloud development; report the log_id if app features should already be available"
+	p.Hint = "do not retry: this server does not offer app features yet. Ask for the server to be upgraded, or manage the intended feature in Miaoda cloud development; report the log_id if app features should already be available"
+	switch feature {
+	case featurePG:
+		p.Hint = "do not retry: this server does not offer app features yet. Ask for the server to be upgraded, or enable the database for this app in Miaoda cloud development; report the log_id if app features should already be available"
+	case featureBase:
+		p.Hint = "do not retry: this server does not offer app features yet. Ask for the server to be upgraded; for Base workflows read lark-apps/references/lark-apps-db-base.md"
+	}
 	return err
 }
 
-// featureConflictHint answers a 40913 whose reason is not known, which holds
-// for every reason the server gives it.
-func featureConflictHint(appID, key string) string {
-	return fmt.Sprintf("idempotent_key=%s belongs to a different, superseded or still-running enable request; review `lark-cli apps +features --app-id %s`, and start a new attempt without --idempotent-key only if the feature is still not enabled", key, appID)
+// A generic 40913 can hide an enable that is still running.
+func featureConflictHint(appID, feature, key string) string {
+	return fmt.Sprintf("enable conflict for %s (idempotent_key=%s). Pause enable requests and run `lark-cli apps +features --app-id %s` once after about a minute. If a requested feature is still disabled, report the log_id and confirm the previous enable has finished before retrying", feature, key, appID)
 }
 
 // featureKeyNotKeptHint answers the server's operation_unavailable: the key
 // names no operation this caller can follow, so the same key can never
 // succeed and only a new attempt can help.
-func featureKeyNotKeptHint(appID, key string) string {
-	return fmt.Sprintf("idempotent_key=%s is no longer usable for app %s (replaced by a later operation, owned by another caller, or never created); check the database state with `lark-cli apps +features --app-id %s`: if database is already enabled there is nothing to do; if it is still needed, run `lark-cli apps +feature-enable --feature %s --app-id %s` without --idempotent-key so a new key is generated; do not retry with the same key", key, appID, appID, featurePG, appID)
+func featureKeyNotKeptHint(appID, feature, key string) string {
+	if feature == "" {
+		return fmt.Sprintf("idempotent_key=%s is no longer usable for app %s (replaced by a later operation, owned by another caller, or never created); check the intended feature by name with `lark-cli apps +features --app-id %s`; if it is still needed, start a new +feature-enable for that feature without --idempotent-key so a new key is generated; do not retry with the same key", key, appID, appID)
+	}
+	return fmt.Sprintf("idempotent_key=%s is no longer usable for app %s (replaced by a later operation, owned by another caller, or never created); check the %s state with `lark-cli apps +features --app-id %s`: if %s is already enabled there is nothing to do; if it is still needed, run %s without --idempotent-key so a new key is generated; do not retry with the same key", key, appID, feature, appID, feature, featureEnableCommand(appID, feature, ""))
 }
 
 // explainFeatureKeyNotKept reports whether err is the server's 40915 answer
 // and, if so, explains it for key. It is final: the subtype says the key's
 // state, not a transient failure, and the same key is never retried.
-func explainFeatureKeyNotKept(err error, appID, key string) bool {
+func explainFeatureKeyNotKept(err error, appID, feature, key string) bool {
 	p, ok := errs.ProblemOf(err)
 	if !ok || featureStudioCode(p.Code) != featureCodeOperationUnavailable {
 		return false
 	}
 	p.Subtype = errs.SubtypeFailedPrecondition
 	p.Retryable = false
-	p.Hint = featureKeyNotKeptHint(appID, key)
+	p.Hint = featureKeyNotKeptHint(appID, feature, key)
 	return true
 }
