@@ -136,18 +136,41 @@ the ASI and DPoP proof from the same Helper response. An incompatible provider s
 before the OAuth request. Failure to prepare the pair returns
 `authentication/client_assertion_failed` and preserves the underlying cause.
 
-Each Helper connection must receive a valid `running` heartbeat before requesting a proof.
-The CLI reports Helper business errors, malformed replies and failures during proof issuance immediately.
+Each Helper proof request is preceded by a valid `running` heartbeat over its local IPC HTTP `/rpc` endpoint.
+The CLI reports Helper business errors (preserving optional `code`, `stage`, `reason`, `message`, and `retryable` fields without rejecting partial error objects), malformed replies, and failures during proof issuance immediately; `retryable: true` from a Helper business error is surfaced on the CLI's typed error.
 On first acquisition a local IPC outage allows the next configured enterprise provider.
-When every candidate is unavailable, the CLI warns and tries ordinary application authentication once.
+When every candidate is unavailable, the CLI warns and tries ordinary application authentication once; if that
+fallback fails with a `policy` error (such as `21001` or `21002`), the returned error preserves the upstream
+policy fields and appends the local enterprise proof unavailability reason to `hint`.
 An initial `config init` can also verify the application with an ordinary token request if
 Terminal discovery is unavailable. The warning identifies the failed lookup and the profile
-is saved only after that request succeeds.
+is saved only after that request succeeds. Once an enterprise proof method succeeds for an
+app, the CLI caches `preferredProofProvider` in `config.json`. Subsequent grants and UAT
+Terminal checks evaluate candidates in the server's Terminal priority order (for example,
+trying `auth-helper` before `device-cert` when `[auth-helper, device-cert]` is returned) and
+fail closed rather than falling back to ordinary authentication unless Terminal explicitly
+returns an empty list (`[]`).
 
-For an existing Bearer UAT, the CLI tries to bind a new token with an available
-enterprise proof provider and the stored refresh token, even while the access
-token is valid. Ordinary authentication follows the first-acquisition fallback
-rules above. A binding change without a refresh token requires user authorization.
+Daily user API calls with a valid stored UAT restore its persisted binding
+directly without querying Terminal. The CLI queries Terminal for user tokens
+when refreshing a token, reissuing after an OpenAPI
+`21002` challenge, recovering from an unreachable Helper, running
+`auth status --verify`, or restoring an enterprise token whose stored record
+lacks binding parameters. When a consulted Terminal policy requires a new grant
+or lists a higher-priority enterprise candidate ahead of a refreshable stored
+UAT (such as `[auth-helper, device-cert]` for a `device-cert` UAT, or upgrading
+an existing Bearer UAT), the CLI tries the higher-priority candidate first and,
+if unavailable, falls back to the next allowed enterprise candidate (preserving
+a still-valid `device-cert` UAT without rotating it when `auth-helper` is
+unreachable); unbound tokens follow the candidate ordering and fallback rules
+above, and a mandatory binding change without a refresh token requires user
+authorization. If Terminal discovery fails with a network error or HTTP 404
+during an ordinary unbound UAT refresh, the CLI warns and continues with
+ordinary authentication; enterprise-bound refreshes and challenge recoveries
+fail closed and preserve the stored token. An explicitly empty Terminal policy
+(`[]`) clears any cached `preferredProofProvider` when ordinary authentication
+succeeds; transient lookup failures and malformed 2xx Terminal responses do not
+clear it.
 
 If a previously selected Helper is unreachable, the CLI queries Terminal again. An allowed
 device certificate requires a new grant, and an explicitly empty policy permits ordinary
@@ -155,10 +178,14 @@ authentication. A Helper-only policy returns the original IPC error and sandbox 
 A resource request uses the replacement token and its associated proof only after the grant
 succeeds. A Token Endpoint `21001` stops the flow and preserves the server's code and guidance.
 
-A pending device login and a Helper-bound UAT record the selected endpoint's
-fingerprint. The CLI uses it to select the same endpoint from the current Terminal
-configuration when several Helpers are listed. Older records without a fingerprint
-use the first configured Helper for the platform.
+A pending device login and a Helper-bound UAT record the selected Helper IPC
+endpoint (plus Helper timeouts on the UAT), and a device-certificate UAT
+records its issuer CN / SAN selector. When Terminal configuration is consulted,
+a Helper-bound login or UAT requires a candidate matching that exact endpoint
+(Unix socket paths match byte-for-byte; Windows named pipes match
+case-insensitively); an empty or missing endpoint fails closed with
+`authentication/dpop_proof_failed` and never falls back to the first configured
+Helper for the platform.
 
 OpenAPI code `21000` maps to `policy/challenge_required` and `21001` maps
 to `policy/access_denied`. For `21002`, the CLI preserves the server's explicit

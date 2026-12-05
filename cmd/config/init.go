@@ -787,6 +787,7 @@ func finishInitWithProbe(opts *ConfigInitOptions, result *configInitResult, save
 	}
 
 	var providers auth.ProofProviderConfigList
+	clearProofProvider := false
 	if f.QueryTerminalConfig != nil && ca.AssertionProvider == nil {
 		httpClient, err := f.HttpClient()
 		if err != nil {
@@ -801,6 +802,7 @@ func finishInitWithProbe(opts *ConfigInitOptions, result *configInitResult, save
 			}
 			return save()
 		}
+		clearProofProvider = providers != nil && len(providers) == 0
 	}
 
 	if len(providers) != 0 || opts.PrivateKeyFile != "" {
@@ -814,11 +816,15 @@ func finishInitWithProbe(opts *ConfigInitOptions, result *configInitResult, save
 	if err := save(); err != nil {
 		return err
 	}
-	if result.AppSecret == "" && ca.AssertionProvider == nil {
-		return nil
+	if result.AppSecret != "" || ca.AssertionProvider != nil {
+		if _, err := runProbe(opts.Ctx, f, ca, result.Brand, providers); err != nil {
+			return err
+		}
 	}
-	_, err := runProbe(opts.Ctx, f, ca, result.Brand, providers)
-	return err
+	if clearProofProvider {
+		return auth.ClearProofMethod(result.Brand, result.AppID)
+	}
+	return nil
 }
 
 // A new registration returns the app secret only once. Preserve it without replacing

@@ -326,6 +326,22 @@ func (m *MultiAppConfig) SetPreferredProofProvider(brand LarkBrand, appID, provi
 	return changed
 }
 
+// ClearPreferredProofProvider removes any cached enterprise provider for the app.
+func (m *MultiAppConfig) ClearPreferredProofProvider(brand LarkBrand, appID string) bool {
+	if m == nil {
+		return false
+	}
+	changed := false
+	for i := range m.Apps {
+		app := &m.Apps[i]
+		if app.matchesApp(brand, appID) && app.PreferredProofProvider != "" {
+			app.PreferredProofProvider = ""
+			changed = true
+		}
+	}
+	return changed
+}
+
 // SaveMultiAppConfig saves config to disk.
 func SaveMultiAppConfig(config *MultiAppConfig) error {
 	if config == nil {

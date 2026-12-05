@@ -33,23 +33,21 @@ type pairedTokenRequest struct {
 	method, url string
 }
 
-// Keep the eagerly obtained pair for the first send, including on a plain http.Client.
-type preparedPairBody struct {
-	io.ReadCloser
-	proof string
-	sent  atomic.Bool
+type preparedTokenProof struct {
+	method, url, proof string
 }
 
 type tokenEndpointProof struct {
 	pair      *pairedTokenRequest
 	key       *Key
 	operation TokenOperation
+	prepared  atomic.Pointer[preparedTokenProof]
 }
 
 // PrepareTokenRequest signs even when the HTTP client has no DPoP transport.
-// A DPoP transport re-signs each network attempt using the same provider.
+// A DPoP transport reuses that initial proof once, then re-signs any retry or URL rewrite.
 func PrepareTokenRequest(req *http.Request, key *Key, operation TokenOperation, body AssertionBody) (*http.Request, error) {
-	endpoint := tokenEndpointProof{key: key, operation: operation}
+	endpoint := &tokenEndpointProof{key: key, operation: operation}
 	if body != nil {
 		endpoint.pair = &pairedTokenRequest{body: body, method: req.Method, url: req.URL.String()}
 	}
@@ -60,10 +58,25 @@ func PrepareTokenRequest(req *http.Request, key *Key, operation TokenOperation, 
 		}
 		return nil, err
 	}
+	endpoint.prepared.Store(&preparedTokenProof{
+		method: req.Method,
+		url:    req.URL.String(),
+		proof:  req.Header.Get(ProofHeader),
+	})
 	return req, nil
 }
 
-func (p tokenEndpointProof) sign(req *http.Request) error {
+func (p *tokenEndpointProof) sign(req *http.Request) error {
+	if p.pair != nil && (req.Method != p.pair.method || req.Response != nil) {
+		return authhelper.ProofError(errs.SubtypeClientAssertionFailed, errors.New("cannot forward paired token credentials to a different target"))
+	}
+	if prep := p.prepared.Swap(nil); prep != nil &&
+		req.Response == nil &&
+		req.Method == prep.method &&
+		req.URL.String() == prep.url &&
+		req.Header.Get(ProofHeader) == prep.proof {
+		return nil
+	}
 	if p.pair != nil {
 		if err := p.signPair(req); err != nil {
 			return authhelper.ProofError(errs.SubtypeClientAssertionFailed, err)
@@ -78,15 +91,7 @@ func (p tokenEndpointProof) sign(req *http.Request) error {
 	return nil
 }
 
-func (p tokenEndpointProof) signPair(req *http.Request) error {
-	// A transport extension may rewrite the destination before signing. HTTP
-	// redirects start a separate request and must never reconstruct this grant.
-	if req.Method != p.pair.method || req.Response != nil {
-		return errors.New("cannot forward paired token credentials to a different target")
-	}
-	if body, ok := req.Body.(*preparedPairBody); ok && req.URL.String() == p.pair.url && body.proof == req.Header.Get(ProofHeader) && !body.sent.Swap(true) {
-		return nil
-	}
+func (p *tokenEndpointProof) signPair(req *http.Request) error {
 	helper := p.key.authHelper()
 	if helper == nil {
 		return errors.New("paired token credentials require an Auth-Helper key")
@@ -100,7 +105,7 @@ func (p tokenEndpointProof) signPair(req *http.Request) error {
 		return err
 	}
 	closeRequestBody(req)
-	req.Body = &preparedPairBody{ReadCloser: io.NopCloser(bytes.NewReader(payload)), proof: proofs.Proof}
+	req.Body = io.NopCloser(bytes.NewReader(payload))
 	req.ContentLength = int64(len(payload))
 	// Redirects and transparent retries must not replay the ASI. A retry above
 	// Transport can reconstruct the entire grant from the paired body encoder.
@@ -118,10 +123,13 @@ func WithTokenEndpointKey(ctx context.Context, key *Key) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, tokenEndpointKeyContextKey{}, tokenEndpointProof{key: key, operation: TokenAcquire})
+	if key == nil {
+		return context.WithValue(ctx, tokenEndpointKeyContextKey{}, (*tokenEndpointProof)(nil))
+	}
+	return context.WithValue(ctx, tokenEndpointKeyContextKey{}, &tokenEndpointProof{key: key, operation: TokenAcquire})
 }
 
-func tokenEndpointProofFromContext(ctx context.Context) (tokenEndpointProof, bool) {
-	p, ok := ctx.Value(tokenEndpointKeyContextKey{}).(tokenEndpointProof)
-	return p, ok && p.key != nil
+func tokenEndpointProofFromContext(ctx context.Context) (*tokenEndpointProof, bool) {
+	p, ok := ctx.Value(tokenEndpointKeyContextKey{}).(*tokenEndpointProof)
+	return p, ok && p != nil && p.key != nil
 }

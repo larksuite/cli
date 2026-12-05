@@ -25,6 +25,10 @@ const (
 	LocalKeyProviderName   = "local-key"
 	DeviceCertProviderName = "device-cert"
 	AuthHelperProviderName = "auth-helper"
+
+	// DeviceCertUnavailableHint guides callers when no matching enterprise device
+	// certificate can be read or used to sign from the OS certificate store.
+	DeviceCertUnavailableHint = "ensure a matching enterprise device certificate is installed in the OS certificate store/Keychain and accessible to this process; if sandbox restrictions block certificate/Keychain access, retry outside the sandbox"
 )
 
 var ErrUnknownProofProvider = errors.New("unknown DPoP proof provider")
@@ -284,18 +288,11 @@ func (p authHelperProvider) GenerateDPoPKey(_ context.Context, _ string) (*Key, 
 	return key, false, err
 }
 
-func (p authHelperProvider) RestoreDPoPKey(ctx context.Context, id string) (*Key, error) {
+func (p authHelperProvider) RestoreDPoPKey(_ context.Context, id string) (*Key, error) {
 	if id == "" {
 		return nil, ErrBindingMismatch
 	}
-	key, err := p.key(id)
-	if err != nil {
-		return nil, err
-	}
-	if err := p.client.Heartbeat(ctx); err != nil {
-		return nil, err
-	}
-	return key, nil
+	return p.key(id)
 }
 
 // UsesAuthHelper reports whether the key and assertion can share one IPC request.
@@ -310,6 +307,29 @@ func (k *Key) AuthHelperEndpoint() string {
 		return h.provider.client.Endpoint
 	}
 	return ""
+}
+
+// AuthHelperClient returns the IPC client configuration bound to this key.
+func (k *Key) AuthHelperClient() (authhelper.IPCClient, bool) {
+	if h := k.authHelper(); h != nil {
+		return h.provider.client, true
+	}
+	return authhelper.IPCClient{}, false
+}
+
+// DeviceCertSelector returns the certificate selector bound to this key.
+func (k *Key) DeviceCertSelector() (keysigner.DeviceCertSelector, bool) {
+	if k == nil {
+		return keysigner.DeviceCertSelector{}, false
+	}
+	p, ok := k.handle.(deviceCertProvider)
+	if !ok {
+		return keysigner.DeviceCertSelector{}, false
+	}
+	return keysigner.DeviceCertSelector{
+		CommonNames: slices.Clone(p.selector.CommonNames),
+		CertSAN:     p.selector.CertSAN,
+	}, true
 }
 
 func (k *Key) authHelper() *authHelperKeyHandle {
@@ -371,11 +391,8 @@ func (h *authHelperKeyHandle) bind(kid, jkt string) error {
 	return nil
 }
 
-func (h *authHelperKeyHandle) probeWritable(ctx context.Context) error {
-	return h.provider.client.Heartbeat(ctx)
-}
-
-// Auth-Helper owns the signing key. The token record owns the CLI's binding.
+// Auth-Helper owns the signing key and probes via heartbeat before each proof IPC call.
+func (*authHelperKeyHandle) probeWritable(context.Context) error       { return nil }
 func (*authHelperKeyHandle) save(context.Context, *Key) error          { return nil }
 func (*authHelperKeyHandle) delete(context.Context, string) error      { return nil }
 func (authHelperProvider) DeleteDPoPKey(context.Context, string) error { return nil }

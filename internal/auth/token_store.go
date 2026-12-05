@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/larksuite/cli/errs"
@@ -26,22 +27,25 @@ const (
 
 // StoredUAToken represents a stored user access token.
 type StoredUAToken struct {
-	UserOpenId           string `json:"userOpenId"`
-	AppId                string `json:"appId"`
-	AccessToken          string `json:"accessToken"`
-	RefreshToken         string `json:"refreshToken"`
-	ExpiresAt            int64  `json:"expiresAt"`        // Unix ms
-	RefreshExpiresAt     int64  `json:"refreshExpiresAt"` // Unix ms
-	Scope                string `json:"scope"`
-	GrantedAt            int64  `json:"grantedAt"` // Unix ms
-	TokenType            string `json:"tokenType,omitempty"`
-	DPoPProvider         string `json:"dpopProvider,omitempty"`
-	AuthHelperEndpoint   string `json:"authHelperEndpoint,omitempty"`
-	DPoPKeyID            string `json:"dpopKeyId,omitempty"`
-	DPoPJKT              string `json:"dpopJkt,omitempty"`
-	DPoPKeySecurityLevel string `json:"dpopKeySecurityLevel,omitempty"`
-	ClockOffsetMs        int64  `json:"clockOffsetMs,omitempty"`
-	ClockSyncedAtMs      int64  `json:"clockSyncedAtMs,omitempty"`
+	UserOpenId           string                        `json:"userOpenId"`
+	AppId                string                        `json:"appId"`
+	AccessToken          string                        `json:"accessToken"`
+	RefreshToken         string                        `json:"refreshToken"`
+	ExpiresAt            int64                         `json:"expiresAt"`        // Unix ms
+	RefreshExpiresAt     int64                         `json:"refreshExpiresAt"` // Unix ms
+	Scope                string                        `json:"scope"`
+	GrantedAt            int64                         `json:"grantedAt"` // Unix ms
+	TokenType            string                        `json:"tokenType,omitempty"`
+	DPoPProvider         string                        `json:"dpopProvider,omitempty"`
+	AuthHelperEndpoint   string                        `json:"authHelperEndpoint,omitempty"`
+	AuthHelperConnectMs  int32                         `json:"authHelperConnectMs,omitempty"`
+	AuthHelperRequestMs  int32                         `json:"authHelperRequestMs,omitempty"`
+	DeviceCertSelector   *keysigner.DeviceCertSelector `json:"deviceCertSelector,omitempty"`
+	DPoPKeyID            string                        `json:"dpopKeyId,omitempty"`
+	DPoPJKT              string                        `json:"dpopJkt,omitempty"`
+	DPoPKeySecurityLevel string                        `json:"dpopKeySecurityLevel,omitempty"`
+	ClockOffsetMs        int64                         `json:"clockOffsetMs,omitempty"`
+	ClockSyncedAtMs      int64                         `json:"clockSyncedAtMs,omitempty"`
 }
 
 const refreshAheadMs = 5 * 60 * 1000 // 5 minutes
@@ -140,6 +144,12 @@ func (token *StoredUAToken) restoreDPoPBinding(ctx context.Context, store *dpop.
 		}
 		if errors.Is(err, keysigner.ErrDeviceCertSelector) {
 			return nil, errs.NewAuthenticationError(errs.SubtypeDeviceCertUnavailable, "device certificate signing requires a Terminal certificate selection policy").WithCause(err).WithHint("supply the current Terminal issuer CN or SAN policy for this profile")
+		}
+		if token.DPoPProvider == dpop.DeviceCertProviderName {
+			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
+				"stored enterprise device certificate is unavailable: %v", err).
+				WithCause(err).
+				WithHint("%s", dpop.DeviceCertUnavailableHint)
 		}
 		if problem, ok := errs.ProblemOf(err); ok && problem.Hint != "" {
 			return nil, err
@@ -279,6 +289,47 @@ func (token *StoredUAToken) matchesProofProvider(name, endpoint string) bool {
 		authhelper.SameEndpoint(token.AuthHelperEndpoint, endpoint))
 }
 
+func (token *StoredUAToken) storedProofProviderConfig() (ProofProviderConfig, bool) {
+	if token == nil {
+		return ProofProviderConfig{}, false
+	}
+	switch token.DPoPProvider {
+	case dpop.AuthHelperProviderName:
+		if token.AuthHelperEndpoint == "" {
+			return ProofProviderConfig{}, false
+		}
+		return ProofProviderConfig{
+			Name: dpop.AuthHelperProviderName,
+			AuthHelper: authhelper.IPCClient{
+				Endpoint:       token.AuthHelperEndpoint,
+				ConnectTimeout: time.Duration(token.AuthHelperConnectMs) * time.Millisecond,
+				RequestTimeout: time.Duration(token.AuthHelperRequestMs) * time.Millisecond,
+			},
+		}, true
+	case dpop.DeviceCertProviderName:
+		if token.DeviceCertSelector == nil {
+			return ProofProviderConfig{}, false
+		}
+		return ProofProviderConfig{
+			Name: dpop.DeviceCertProviderName,
+			DeviceCertSelector: keysigner.DeviceCertSelector{
+				CommonNames: slices.Clone(token.DeviceCertSelector.CommonNames),
+				CertSAN:     token.DeviceCertSelector.CertSAN,
+			},
+		}, true
+	default:
+		return ProofProviderConfig{Name: token.DPoPProvider}, true
+	}
+}
+
+func (token *StoredUAToken) requiresTerminalConfigForRestore() bool {
+	if token == nil || token.TokenType != StoredTokenTypeDPoP || !dpop.IsEnterpriseProvider(token.DPoPProvider) {
+		return false
+	}
+	_, ok := token.storedProofProviderConfig()
+	return !ok
+}
+
 func (token *StoredUAToken) isSameDPoPKey(other *StoredUAToken) bool {
 	return other != nil && token.DPoPKeyID == other.DPoPKeyID &&
 		token.matchesProofProvider(other.proofProviderName(), other.AuthHelperEndpoint)
@@ -416,7 +467,18 @@ func applyClockState(token *StoredUAToken, clock *dpop.AdjustableClock) {
 func (token *StoredUAToken) SetDPoPBinding(binding *dpop.Binding) {
 	token.TokenType = StoredTokenTypeDPoP
 	token.DPoPProvider = binding.Key().ProofProviderName()
-	token.AuthHelperEndpoint = binding.Key().AuthHelperEndpoint()
+	token.AuthHelperEndpoint = ""
+	token.AuthHelperConnectMs = 0
+	token.AuthHelperRequestMs = 0
+	token.DeviceCertSelector = nil
+	if hc, ok := binding.Key().AuthHelperClient(); ok {
+		token.AuthHelperEndpoint = hc.Endpoint
+		token.AuthHelperConnectMs = int32(hc.ConnectTimeout / time.Millisecond)
+		token.AuthHelperRequestMs = int32(hc.RequestTimeout / time.Millisecond)
+	}
+	if sel, ok := binding.Key().DeviceCertSelector(); ok {
+		token.DeviceCertSelector = &sel
+	}
 	token.DPoPKeyID = binding.KeyID
 	token.DPoPJKT = binding.JKT
 	token.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)

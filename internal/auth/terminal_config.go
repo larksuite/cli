@@ -85,7 +85,7 @@ func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand cor
 		if warnings != nil {
 			fmt.Fprintf(warnings, "[lark-cli] [WARN] %s. Continuing with ordinary application authentication.\n", problem.Message)
 		}
-		return ProofProviderConfigList{}, nil
+		return nil, nil
 	}
 	return nil, err
 }

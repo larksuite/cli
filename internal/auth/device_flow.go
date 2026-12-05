@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -135,12 +136,18 @@ func (f DeviceFlow) tryProviders(ctx context.Context, grant DeviceAuthResponse, 
 		}
 		return nil, attempt(p)
 	}
+	if grant.ProofProvider == dpop.DeviceCertProviderName {
+		matched := slices.DeleteFunc(slices.Clone(providers), func(p ProofProviderConfig) bool {
+			return p.Name != dpop.DeviceCertProviderName
+		})
+		return nil, matched.Try(ctx, dpop.DeviceCertProviderName, len(providers) > 0, f.ErrOut, nil, attempt)
+	}
+	if grant.DeviceCode != "" && grant.ProofProvider == "" {
+		return nil, attempt(ProofProviderConfig{})
+	}
 	preferred, err := providers.Preferred(f.Brand, f.ClientAuth.AppID)
 	if err != nil {
 		return nil, err
-	}
-	if grant.ProofProvider != "" {
-		preferred = grant.ProofProvider
 	}
 	var refreshed ProofProviderConfigList
 	err = providers.Try(ctx, preferred, preferred != "", f.ErrOut, func(failure error) (ProofProviderConfigList, error) {
@@ -155,7 +162,10 @@ func (f DeviceFlow) authorizeWithProvider(ctx context.Context, scope string, p P
 	httpClient := f.HTTPClient
 	if p.Name == dpop.DeviceCertProviderName {
 		if _, err := dpop.NewDeviceCertProvider(p.DeviceCertSelector).RestoreDPoPKey(ctx, ""); err != nil {
-			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed, "could not obtain the device certificate").WithCause(errors.Join(dpop.ErrProofUnavailable, err))
+			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
+				"could not obtain the enterprise device certificate: %v", err).
+				WithCause(errors.Join(dpop.ErrProofUnavailable, err)).
+				WithHint("%s", dpop.DeviceCertUnavailableHint)
 		}
 	}
 	ca := f.ClientAuth.WithProofProvider(p)
@@ -291,7 +301,10 @@ func (f DeviceFlow) pollWithProvider(ctx context.Context, grant DeviceAuthRespon
 			return nil, err
 		}
 		if provider.Name == dpop.DeviceCertProviderName {
-			err = errors.Join(err, dpop.ErrProofUnavailable)
+			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
+				"could not obtain the enterprise device certificate: %v", err).
+				WithCause(errors.Join(err, dpop.ErrProofUnavailable)).
+				WithHint("%s", dpop.DeviceCertUnavailableHint)
 		}
 		result = &DeviceFlowResult{OK: false, Error: deviceFlowErrorDPoPKeyGenerationFailed, Message: "failed to generate DPoP key", Err: errs.NewAuthenticationError(
 			errs.SubtypeDPoPProofFailed, "failed to generate DPoP key: %v", err).WithCause(err)}

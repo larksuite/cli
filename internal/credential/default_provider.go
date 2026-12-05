@@ -215,11 +215,10 @@ func (p *DefaultTokenProvider) resolveUAT(ctx context.Context, original *TokenRe
 	if err != nil {
 		return nil, err
 	}
-	providers, err := auth.FetchTerminalConfig(ctx, httpClient, cfg.Brand, auth.ClientAuthFromConfig(cfg, signer), p.errOut)
-	if err != nil {
-		return nil, err
+	opts := auth.NewUATCallOptions(cfg, p.errOut, signer, nil)
+	if cfg.CredentialSource == "" || cfg.CredentialSource == core.CredentialSourceLocal {
+		opts.QueryTerminalConfig = auth.FetchTerminalConfig
 	}
-	opts := auth.NewUATCallOptions(cfg, p.errOut, signer, providers)
 	var resolved *auth.AccessTokenResult
 	if original == nil {
 		resolved, err = auth.GetValidAccessToken(ctx, httpClient, opts)
@@ -387,8 +386,12 @@ func (p *DefaultTokenProvider) doResolveTAT(ctx context.Context, previous *Token
 			return result.Token, result.DPoP, WithClientAssertionProvider(ctx, result.ClientAssertionProvider), nil
 		}
 	}
-	if token.DPoP != nil {
+	if token.DPoP != nil && dpop.IsEnterpriseProvider(token.DPoP.Key().ProofProviderName()) {
 		if err := auth.RememberProofMethod(acct.Brand, acct.AppID, token.DPoP.Key().ProofProviderName()); err != nil {
+			return nil, 0, err
+		}
+	} else if providers != nil && len(providers) == 0 {
+		if err := auth.ClearProofMethod(acct.Brand, acct.AppID); err != nil {
 			return nil, 0, err
 		}
 	}

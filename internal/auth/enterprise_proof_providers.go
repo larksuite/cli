@@ -11,7 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"slices"
-	"sort"
+	"strings"
 
 	"github.com/larksuite/cli/errs"
 	extcred "github.com/larksuite/cli/extension/credential"
@@ -19,6 +19,7 @@ import (
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/keysigner"
 	"github.com/larksuite/cli/internal/keysigner/authhelper"
+	"github.com/larksuite/cli/internal/recovery"
 )
 
 // ProofProviderConfigList holds the app's enterprise proof configurations in Terminal policy order.
@@ -84,17 +85,28 @@ func (c ProofProviderConfigList) boundAuthHelper(endpoint string) (ProofProvider
 			return p, nil
 		}
 	}
-	var err error
 	if endpoint == "" {
-		err = errors.New("Auth-Helper has no IPC endpoint for this platform")
-	} else {
-		err = errors.New("the bound Auth-Helper endpoint is missing from the current Terminal configuration")
+		err := authhelper.ProofError(errs.SubtypeDPoPProofFailed, errors.New("Auth-Helper has no IPC endpoint for this platform"))
+		if problem, ok := errs.ProblemOf(err); ok {
+			problem.Hint = "Auth-Helper has no IPC endpoint configured for this platform in Terminal; use a supported platform or contact your administrator"
+		}
+		return ProofProviderConfig{}, err
 	}
-	return ProofProviderConfig{}, authhelper.ProofError(errs.SubtypeDPoPProofFailed, err)
+	return ProofProviderConfig{}, recovery.Attach(
+		authhelper.ProofError(errs.SubtypeDPoPProofFailed, errors.New("the bound Auth-Helper endpoint is missing from the current Terminal configuration")),
+		dpopReauthorizationHint("run `lark-cli auth login` to re-authorize under the current Terminal configuration"),
+	)
 }
 
 // RestoreBinding tries only candidates for the provider recorded on this UAT.
+// When c is nil (no Terminal lookup was performed for this call), it restores
+// directly from the provider parameters persisted on stored.
 func (c ProofProviderConfigList) RestoreBinding(ctx context.Context, stored *StoredUAToken, store *dpop.KeyStore) (*dpop.Binding, error) {
+	if c == nil && stored != nil && stored.TokenType == StoredTokenTypeDPoP {
+		if p, ok := stored.storedProofProviderConfig(); ok {
+			return stored.restoreDPoPBinding(ctx, store, p)
+		}
+	}
 	if stored != nil && stored.TokenType == StoredTokenTypeDPoP && stored.DPoPProvider == dpop.AuthHelperProviderName {
 		p, err := c.boundAuthHelper(stored.AuthHelperEndpoint)
 		if err != nil {
@@ -119,15 +131,11 @@ func (c ProofProviderConfigList) RestoreBinding(ctx context.Context, stored *Sto
 	return stored.restoreDPoPBinding(ctx, store, ProofProviderConfig{})
 }
 
-// Try uses the first candidate that can produce the requested proof. Only failures
-// before the OAuth request was sent may move the grant to another provider.
+// Try uses the first candidate in Terminal policy order that can produce the requested proof.
+// Only failures before the OAuth request was sent may move the grant to another provider.
 func (c ProofProviderConfigList) Try(ctx context.Context, preferred string, required bool, warnings io.Writer, requery func(error) (ProofProviderConfigList, error), attempt func(ProofProviderConfig) error) error {
 	var last, helperUnavailable error
-	ordered := slices.Clone(c)
-	if preferred != "" {
-		sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Name == preferred && ordered[j].Name != preferred })
-	}
-	for _, p := range ordered {
+	for _, p := range c {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -135,7 +143,9 @@ func (c ProofProviderConfigList) Try(ctx context.Context, preferred string, requ
 			return errs.NewConfigError(errs.SubtypeInvalidConfig, "unknown enterprise proof provider %q", p.Name)
 		}
 		if p.Name == dpop.AuthHelperProviderName && p.AuthHelper.Endpoint == "" {
-			last = errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed, "Auth-Helper has no IPC endpoint for this platform").WithCause(dpop.ErrProofUnavailable)
+			last = errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed, "Auth-Helper has no IPC endpoint for this platform").
+				WithCause(dpop.ErrProofUnavailable).
+				WithHint("Auth-Helper has no IPC endpoint configured for this platform in Terminal; use a supported platform or contact your administrator")
 			continue
 		}
 		err := attempt(p)
@@ -143,16 +153,17 @@ func (c ProofProviderConfigList) Try(ctx context.Context, preferred string, requ
 			return err
 		}
 		if errors.Is(err, authhelper.ErrEndpointUnavailable) {
-			if p.Name == dpop.AuthHelperProviderName && preferred == p.Name && requery != nil {
-				alternatives, queryErr := requery(err)
-				if queryErr != nil {
-					return queryErr
-				}
-				return alternatives.Try(ctx, "", len(alternatives) > 0, warnings, nil, attempt)
-			}
 			helperUnavailable = err
 		}
 		last = err
+	}
+	if helperUnavailable != nil && preferred == dpop.AuthHelperProviderName && requery != nil &&
+		!slices.ContainsFunc(c, func(p ProofProviderConfig) bool { return p.Name == dpop.DeviceCertProviderName }) {
+		alternatives, queryErr := requery(helperUnavailable)
+		if queryErr != nil {
+			return queryErr
+		}
+		return alternatives.Try(ctx, "", len(alternatives) > 0, warnings, nil, attempt)
 	}
 	if helperUnavailable != nil {
 		last = helperUnavailable
@@ -164,13 +175,34 @@ func (c ProofProviderConfigList) Try(ctx context.Context, preferred string, requ
 		return errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed, "no enterprise proof provider is available for this request")
 	}
 	if last != nil && warnings != nil {
-		reason := last.Error()
-		if p, ok := errs.ProblemOf(helperUnavailable); ok && p.Hint != "" {
-			reason = p.Message + ". " + p.Hint
-		}
-		fmt.Fprintf(warnings, "[lark-cli] enterprise proof unavailable (%s); trying application authentication\n", reason)
+		fmt.Fprintf(warnings, "[lark-cli] enterprise proof unavailable (%s); trying application authentication\n", enterpriseUnavailableSummary(last))
 	}
-	return attempt(ProofProviderConfig{})
+	err := attempt(ProofProviderConfig{})
+	if last != nil {
+		if problem, ok := errs.ProblemOf(err); ok && problem.Category == errs.CategoryPolicy {
+			if cloned, ok := recovery.CloneTyped(err); ok {
+				err = cloned
+				problem, _ = errs.ProblemOf(err)
+			}
+			note := "configured enterprise proof was unavailable locally (" + enterpriseUnavailableSummary(last) + ")"
+			if problem.Hint == "" {
+				problem.Hint = note
+			} else if !strings.Contains(problem.Hint, note) {
+				problem.Hint += "; " + note
+			}
+		}
+	}
+	return err
+}
+
+func enterpriseUnavailableSummary(err error) string {
+	if p, ok := errs.ProblemOf(err); ok {
+		if p.Hint != "" {
+			return p.Message + ". " + p.Hint
+		}
+		return p.Message
+	}
+	return err.Error()
 }
 
 // Only the successfully used method is cached. Endpoints and selectors come from the current policy.
@@ -202,6 +234,22 @@ func RememberProofMethod(brand core.LarkBrand, appID, name string) error {
 	}
 	if err != nil {
 		return errs.NewInternalError(errs.SubtypeStorage, "could not store the app's proof method").WithCause(err)
+	}
+	return nil
+}
+
+// ClearProofMethod removes a cached enterprise proof preference after Terminal
+// explicitly returns an empty candidate list.
+func ClearProofMethod(brand core.LarkBrand, appID string) error {
+	config, err := core.LoadMultiAppConfig()
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, core.ErrEmptyAppList) {
+		return nil
+	}
+	if err == nil && config.ClearPreferredProofProvider(brand, appID) {
+		err = core.SaveMultiAppConfig(config)
+	}
+	if err != nil {
+		return errs.NewInternalError(errs.SubtypeStorage, "could not clear the app's proof method").WithCause(err)
 	}
 	return nil
 }

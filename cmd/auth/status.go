@@ -151,6 +151,14 @@ func addStatusNote(result map[string]interface{}, d identitydiag.Result, canAuth
 		}
 		result["note"] = note
 	case !d.User.Available && d.Bot.Available:
+		if d.User.Status == identitydiag.StatusVerifyFailed || d.User.DPoPKeyStatus == "missing" {
+			note := d.User.Message + "; bot identity is ready for bot/tenant API calls."
+			if d.User.Hint != "" {
+				note += " " + d.User.Hint
+			}
+			result["note"] = note
+			return
+		}
 		note := "User identity is " + identitydiag.StatusMessage(d.User.Status) + "; bot identity is ready for bot/tenant API calls."
 		if canAuthLogin {
 			note += " Run `lark-cli auth login` to enable user identity."
@@ -159,10 +167,25 @@ func addStatusNote(result map[string]interface{}, d identitydiag.Result, canAuth
 	case d.User.Status == identitydiag.StatusNeedsRefresh:
 		result["note"] = "User identity needs refresh and will be refreshed automatically on the next user API call."
 	case !d.User.Available && !d.Bot.Available:
-		note := "No usable identity is available. Configure bot credentials"
-		if canAuthLogin {
-			note += " or run `lark-cli auth login`"
+		switch {
+		case d.User.Status == identitydiag.StatusVerifyFailed || d.User.DPoPKeyStatus == "missing":
+			note := "No usable identity is available (" + d.User.Message + ")."
+			if d.User.Hint != "" {
+				note += " " + d.User.Hint
+			}
+			result["note"] = note
+		case d.Bot.Status == identitydiag.StatusVerifyFailed:
+			note := "No usable identity is available (" + d.Bot.Message + ")."
+			if d.Bot.Hint != "" {
+				note += " " + d.Bot.Hint
+			}
+			result["note"] = note
+		default:
+			note := "No usable identity is available. Configure bot credentials"
+			if canAuthLogin {
+				note += " or run `lark-cli auth login`"
+			}
+			result["note"] = note + "."
 		}
-		result["note"] = note + "."
 	}
 }

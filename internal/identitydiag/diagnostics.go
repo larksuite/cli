@@ -9,13 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/larksuite/cli/errs"
 	extcred "github.com/larksuite/cli/extension/credential"
 	larkauth "github.com/larksuite/cli/internal/auth"
+	"github.com/larksuite/cli/internal/client"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/credential"
@@ -104,20 +107,51 @@ func FilterRecovery(result Result, projector *recovery.Projector) Result {
 	return result
 }
 
+const verifyNetworkHint = "check network connectivity or proxy settings; if running inside a network-isolated sandbox, retry outside the sandbox"
+
 func withVerificationError(identity Identity, label string, err error) Identity {
 	var typed errs.TypedError
 	if !errors.As(err, &typed) {
-		return identity
+		var urlErr *url.Error
+		var netErr net.Error
+		if !errors.As(err, &urlErr) && !errors.As(err, &netErr) {
+			return identity
+		}
+		if !errors.As(client.WrapDoAPIError(err), &typed) {
+			return identity
+		}
 	}
 	problem := typed.ProblemDetail()
 	if problem == nil {
 		return identity
 	}
-	if errors.Is(err, authhelper.ErrProofFailed) {
+	switch problem.Category {
+	case errs.CategoryPolicy:
+		if problem.Hint != "" {
+			identity.Hint = problem.Hint
+			identity.recoveryTarget = ""
+			identity.recoveryError = err
+		}
+	case errs.CategoryNetwork:
 		identity.Message = label + " identity: verify failed: " + problem.Message
-		identity.Hint = problem.Hint
+		hint := problem.Hint
+		if hint == "" {
+			hint = verifyNetworkHint
+			if cloned, ok := recovery.CloneTyped(typed); ok && errors.As(cloned, &typed) {
+				typed.ProblemDetail().Hint = hint
+			}
+		}
+		identity.Hint = hint
 		identity.recoveryTarget = ""
-	} else if problem.Category != errs.CategoryPolicy {
+		identity.recoveryError = nil
+	case errs.CategoryAuthentication, errs.CategoryConfig:
+		identity.Message = label + " identity: verify failed: " + problem.Message
+		if problem.Hint != "" || errors.Is(err, authhelper.ErrProofFailed) {
+			identity.Hint = problem.Hint
+			identity.recoveryTarget = ""
+			identity.recoveryError = err
+		}
+	default:
 		return identity
 	}
 	// Keep the concrete typed value: reducing it to Problem would discard
@@ -247,7 +281,11 @@ func externalVerifyFailed(id Identity, label, provider string, err error) Identi
 	id.TokenStatus = ""
 	id.Message = label + " identity: verify failed: " + err.Error()
 	id.Hint = externalCredentialHint(provider)
-	return withVerificationError(id, label, err)
+	var typed errs.TypedError
+	if errors.As(err, &typed) && typed.ProblemDetail() != nil && typed.ProblemDetail().Category == errs.CategoryPolicy {
+		id.Error = typed
+	}
+	return id
 }
 
 // externalCredentialHint reports the constraint, not a remediation: the
@@ -361,24 +399,35 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	fillTokenFields(&id, stored)
 	id.TokenType = stored.TokenType
 	var candidates larkauth.ProofProviderConfigList
-	if stored.TokenType == larkauth.StoredTokenTypeDPoP && dpop.IsEnterpriseProvider(stored.DPoPProvider) {
-		// An enterprise binding can only be checked with the current Terminal configuration.
+	if stored.TokenType == larkauth.StoredTokenTypeDPoP {
 		id.DPoPKeyStatus = "unverified"
 		id.DPoPKeyProvider = stored.DPoPProvider
-		id.DPoPKeySecurityLevel = stored.DPoPKeySecurityLevel
-	} else if !verify {
-		binding, bindingErr := candidates.RestoreBinding(ctx, stored, nil)
-		if bindingErr != nil {
-			id.Status = StatusMissing
-			id.DPoPKeyStatus = "missing"
-			id.Message = "User identity: missing (DPoP key unavailable or inconsistent)"
-			problem, _ := errs.ProblemOf(bindingErr)
-			return withCommandRecovery(id, recovery.TargetAuthLogin, problem.Hint)
+		if id.DPoPKeyProvider == "" {
+			id.DPoPKeyProvider = dpop.LocalKeyProviderName
 		}
-		if binding != nil {
-			id.DPoPKeyStatus = "available"
-			id.DPoPKeyProvider = binding.Key().Provider()
-			id.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)
+		id.DPoPKeySecurityLevel = stored.DPoPKeySecurityLevel
+		if !verify && !dpop.IsEnterpriseProvider(stored.DPoPProvider) {
+			binding, bindingErr := candidates.RestoreBinding(ctx, stored, nil)
+			if bindingErr != nil {
+				id.Status = StatusMissing
+				id.DPoPKeyStatus = "missing"
+				id.Message = "User identity: missing (DPoP key unavailable or inconsistent)"
+				if problem, ok := errs.ProblemOf(bindingErr); ok {
+					id.Hint = problem.Hint
+					var typed errs.TypedError
+					if errors.As(bindingErr, &typed) {
+						id.Error = typed
+					}
+					id.recoveryError = bindingErr
+					return id
+				}
+				return withCommandRecovery(id, recovery.TargetAuthLogin, "run: lark-cli auth login --help")
+			}
+			if binding != nil {
+				id.DPoPKeyStatus = "available"
+				id.DPoPKeyProvider = binding.Key().Provider()
+				id.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)
+			}
 		}
 	}
 	switch larkauth.TokenStatus(stored) {
@@ -436,12 +485,7 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 		candidates, err = f.QueryTerminalConfig(queryCtx, httpClient, cfg.Brand, larkauth.ClientAuthFromConfig(cfg, signer), f.IOStreams.ErrOut)
 		cancel()
 		if err != nil {
-			id = markVerifyFailed(err.Error(), "", "")
-			var typed errs.TypedError
-			if errors.As(err, &typed) {
-				id.Error = typed
-			}
-			return id
+			return withVerificationError(markVerifyFailed(err.Error(), "", ""), "User", err)
 		}
 	}
 	opts := larkauth.NewUATCallOptions(cfg, f.IOStreams.ErrOut, signer, candidates)
@@ -452,7 +496,13 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 			id.Status = StatusMissing
 			id.Available = false
 			id.Message = "User identity: missing (DPoP key unavailable or inconsistent)"
-			return withCommandRecovery(id, recovery.TargetAuthLogin, problem.Hint)
+			id.Hint = problem.Hint
+			var typed errs.TypedError
+			if errors.As(err, &typed) {
+				id.Error = typed
+			}
+			id.recoveryError = err
+			return id
 		}
 		return withVerificationError(
 			markVerifyFailed("token unusable: "+err.Error(), "run: lark-cli auth login --help", recovery.TargetAuthLogin),
@@ -461,9 +511,13 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	}
 	if token.DPoP != nil {
 		id.TokenType = larkauth.StoredTokenTypeDPoP
-		id.DPoPKeyStatus = "available"
 		id.DPoPKeyProvider = token.DPoP.Key().Provider()
 		id.DPoPKeySecurityLevel = string(token.DPoP.KeyStoreSecureLevel)
+		if dpop.IsEnterpriseProvider(token.DPoP.Key().ProofProviderName()) {
+			id.DPoPKeyStatus = "unverified"
+		} else {
+			id.DPoPKeyStatus = "available"
+		}
 	} else {
 		id.TokenType = larkauth.StoredTokenTypeBearer
 		id.DPoPKeyStatus, id.DPoPKeyProvider, id.DPoPKeySecurityLevel = "", "", ""
@@ -476,10 +530,21 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	defer cancel()
 	verifyCtx = core.WithCredentialSource(verifyCtx, core.CredentialSourceLocal)
 	if err := larkauth.VerifyUserToken(verifyCtx, sdk, token.AccessToken, token.DPoP); err != nil {
+		if problem, ok := errs.ProblemOf(err); ok {
+			switch problem.Subtype {
+			case errs.SubtypeDPoPKeyMissing, errs.SubtypeDPoPBindingMismatch, errs.SubtypeDeviceCertUnavailable:
+				id.DPoPKeyStatus = "missing"
+			case errs.SubtypeDPoPProofFailed:
+				id.DPoPKeyStatus = "unverified"
+			}
+		}
 		return withVerificationError(
 			markVerifyFailed("server rejected token: "+err.Error(), "run: lark-cli auth login --help", recovery.TargetAuthLogin),
 			"User", err,
 		)
+	}
+	if token.DPoP != nil {
+		id.DPoPKeyStatus = "available"
 	}
 
 	id.Verified = boolPtr(true)

@@ -198,14 +198,18 @@ func TestAuthStatusRun_VerifyReportsBotPolicyError(t *testing.T) {
 	if problem.ChallengeURL != challengeURL {
 		t.Fatalf("identity.error challenge URL = %q, want %q", problem.ChallengeURL, challengeURL)
 	}
+	if !strings.Contains(got.Note, message) || strings.Contains(got.Note, "Configure bot credentials") {
+		t.Fatalf("note = %q, want verification failure instead of configure-credentials prompt", got.Note)
+	}
 }
 
 type statusOutput struct {
-	AuthMethod string `json:"authMethod"`
-	Identity   string `json:"identity"`
-	Verified   *bool  `json:"verified"`
-	Note       string `json:"note"`
-	Identities struct {
+	AuthMethod    string `json:"authMethod"`
+	Identity      string `json:"identity"`
+	Verified      *bool  `json:"verified"`
+	DPoPKeyStatus string `json:"dpopKeyStatus"`
+	Note          string `json:"note"`
+	Identities    struct {
 		Bot  statusIdentity `json:"bot"`
 		User statusIdentity `json:"user"`
 	} `json:"identities"`

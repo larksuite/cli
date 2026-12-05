@@ -5,12 +5,14 @@
 package authhelper
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -19,7 +21,12 @@ import (
 	"github.com/larksuite/cli/errs"
 )
 
-const protocolVersion = "1"
+const (
+	protocolVersion = "1"
+	maxReplyBytes   = 1 << 20
+	//nolint:urlrewrite // local Auth-Helper IPC synthetic URL routed exclusively over a Unix socket or named pipe
+	rpcEndpointURL = "http://localhost/rpc"
+)
 
 // IPCClient connects to the configured local endpoint for each operation.
 // Zero timeouts use 2s for dialing and 30s per request.
@@ -53,12 +60,48 @@ type heartbeatResult struct {
 }
 
 // AuthHelperError is a business error returned by the helper.
+// All fields are optional so partial error payloads remain valid.
 type AuthHelperError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code      string `json:"code,omitempty"`
+	Stage     string `json:"stage,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Message   string `json:"message,omitempty"`
+	Retryable *bool  `json:"retryable,omitempty"`
 }
 
-func (e *AuthHelperError) Error() string { return e.Code + ": " + e.Message }
+func (e *AuthHelperError) Error() string {
+	if e == nil {
+		return ""
+	}
+	code := strings.TrimSpace(e.Code)
+	msg := strings.TrimSpace(e.Message)
+	var details []string
+	if stage := strings.TrimSpace(e.Stage); stage != "" {
+		details = append(details, "stage="+stage)
+	}
+	if reason := strings.TrimSpace(e.Reason); reason != "" {
+		details = append(details, "reason="+reason)
+	}
+	head := code
+	if len(details) > 0 {
+		detailStr := "(" + strings.Join(details, ", ") + ")"
+		if head != "" {
+			head += " " + detailStr
+		} else {
+			head = detailStr
+		}
+	}
+	switch {
+	case head != "" && msg != "":
+		return head + ": " + msg
+	case head != "":
+		return head
+	case msg != "":
+		return msg
+	default:
+		return "auth-helper error"
+	}
+}
 
 // ErrProtocol indicates that the helper sent a response the CLI cannot use.
 var ErrProtocol = errors.New("invalid auth-helper response")
@@ -80,6 +123,10 @@ func ProofError(subtype errs.Subtype, err error) error {
 		return err
 	}
 	failure := errs.NewAuthenticationError(subtype, "%v", err).WithCause(errors.Join(err, ErrProofFailed))
+	var helperErr *AuthHelperError
+	if errors.As(err, &helperErr) && helperErr.Retryable != nil && *helperErr.Retryable {
+		failure.WithRetryable()
+	}
 	if unavailable {
 		failure.WithHint("check that Auth-Helper is running and its local IPC endpoint is accessible. If sandbox restrictions block access, retry outside the sandbox")
 	}
@@ -87,29 +134,16 @@ func ProofError(subtype errs.Subtype, err error) error {
 }
 
 func (c IPCClient) Heartbeat(ctx context.Context) error {
-	return ProofError(errs.SubtypeDPoPProofFailed, c.call(ctx, "heartbeat", nil, nil))
+	return ProofError(errs.SubtypeDPoPProofFailed, c.call(ctx, "heartbeat", struct{}{}, nil))
 }
 
 func (c IPCClient) call(ctx context.Context, operation string, params, result any) error {
-	connectTimeout := c.ConnectTimeout
-	if connectTimeout == 0 {
-		connectTimeout = 2 * time.Second
-	}
-	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
-	conn, err := dial(connectCtx, c.Endpoint)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("connect to auth-helper: %w", probeError(ctx, err))
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-
-	// Keep a single JSON stream for both replies, bounded until the connection closes.
-	const maxReplyBytes = 1 << 20
-	decoder := json.NewDecoder(io.LimitReader(conn, maxReplyBytes))
 	var heartbeat heartbeatResult
-	if err := c.exchange(ctx, conn, decoder, "heartbeat", struct{}{}, &heartbeat); err != nil {
+	dialFailed, err := c.exchange(ctx, "heartbeat", struct{}{}, &heartbeat)
+	if err != nil {
+		if dialFailed {
+			return fmt.Errorf("connect to auth-helper: %w", probeError(ctx, err))
+		}
 		return fmt.Errorf("auth-helper heartbeat: %w", probeError(ctx, err))
 	}
 	if heartbeat.Status != "running" {
@@ -118,7 +152,7 @@ func (c IPCClient) call(ctx context.Context, operation string, params, result an
 	if operation == "heartbeat" {
 		return nil
 	}
-	if err := c.exchange(ctx, conn, decoder, operation, params, result); err != nil {
+	if _, err := c.exchange(ctx, operation, params, result); err != nil {
 		return fmt.Errorf("auth-helper %s: %w", operation, err)
 	}
 	return nil
@@ -136,23 +170,27 @@ func probeError(ctx context.Context, err error) error {
 
 func isTransportError(err error) bool {
 	var netErr net.Error
-	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe)
+	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe)
 }
 
-func (c IPCClient) exchange(ctx context.Context, conn net.Conn, decoder *json.Decoder, operation string, params, result any) error {
-	timeout := c.RequestTimeout
-	if timeout == 0 {
-		timeout = 30 * time.Second
+func (c IPCClient) exchange(ctx context.Context, operation string, params, result any) (bool, error) {
+	connectTimeout := c.ConnectTimeout
+	if connectTimeout == 0 {
+		connectTimeout = 2 * time.Second
+	}
+	requestTimeout := c.RequestTimeout
+	if requestTimeout == 0 {
+		requestTimeout = 30 * time.Second
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
-	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
-		return err
+	if params == nil {
+		params = struct{}{}
 	}
 	id, err := uuid.NewRandom()
 	if err != nil {
-		return err
+		return false, err
 	}
 	request := requestEnvelope{
 		ProtocolVersion: protocolVersion,
@@ -160,30 +198,85 @@ func (c IPCClient) exchange(ctx context.Context, conn net.Conn, decoder *json.De
 		Operation:       operation,
 		Params:          params,
 	}
-	if err := json.NewEncoder(conn).Encode(request); err != nil {
-		return fmt.Errorf("write request: %w", errors.Join(ctx.Err(), err))
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return false, fmt.Errorf("encode request: %w", err)
 	}
+
+	var dialErr error
+	transport := &http.Transport{
+		Proxy:              nil,
+		DisableCompression: true,
+		DisableKeepAlives:  true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			cctx, cancel := context.WithTimeout(dialCtx, connectTimeout)
+			defer cancel()
+			conn, err := dial(cctx, c.Endpoint)
+			if err != nil {
+				dialErr = err
+				return nil, err
+			}
+			return conn, nil
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, rpcEndpointURL, bytes.NewReader(payload))
+	if err != nil {
+		return false, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	httpResp, err := (&http.Client{Transport: transport}).Do(httpReq)
+	if err != nil {
+		if dialErr != nil {
+			return true, errors.Join(ctx.Err(), dialErr)
+		}
+		return false, fmt.Errorf("send request: %w", errors.Join(ctx.Err(), err))
+	}
+	body, readErr := io.ReadAll(io.LimitReader(httpResp.Body, maxReplyBytes+1))
+	_ = httpResp.Body.Close()
+	if readErr != nil {
+		if ctx.Err() != nil || isTransportError(readErr) {
+			return false, fmt.Errorf("read response: %w", errors.Join(ctx.Err(), readErr))
+		}
+		return false, fmt.Errorf("%w: read response: %w", ErrProtocol, readErr)
+	}
+	if len(body) > maxReplyBytes {
+		return false, fmt.Errorf("%w: response exceeds size limit", ErrProtocol)
+	}
+
 	var response responseEnvelope
-	if err := decoder.Decode(&response); err != nil {
-		if ctx.Err() != nil || isTransportError(err) {
-			return fmt.Errorf("read response: %w", errors.Join(ctx.Err(), err))
+	decodeErr := json.Unmarshal(body, &response)
+	if decodeErr == nil && response.Error != nil {
+		if (response.ProtocolVersion != "" && response.ProtocolVersion != protocolVersion) ||
+			(response.RequestID != "" && response.RequestID != request.RequestID) ||
+			hasNonNullJSON(response.Result) {
+			return false, fmt.Errorf("%w: malformed error envelope", ErrProtocol)
 		}
-		return fmt.Errorf("%w: decode envelope: %w", ErrProtocol, err)
+		return false, response.Error
 	}
-	if response.ProtocolVersion != protocolVersion || response.RequestID != request.RequestID {
-		return fmt.Errorf("%w: protocol_version or request_id mismatch", ErrProtocol)
+	if httpResp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("%w: unexpected HTTP status %d", ErrProtocol, httpResp.StatusCode)
 	}
-	if response.Error != nil {
-		if response.Result != nil || response.Error.Code == "" || response.Error.Message == "" {
-			return fmt.Errorf("%w: malformed error envelope", ErrProtocol)
-		}
-		return response.Error
+	if decodeErr != nil {
+		return false, fmt.Errorf("%w: decode envelope: %w", ErrProtocol, decodeErr)
+	}
+	if (response.ProtocolVersion != "" && response.ProtocolVersion != protocolVersion) || response.RequestID != request.RequestID {
+		return false, fmt.Errorf("%w: protocol_version or request_id mismatch", ErrProtocol)
 	}
 	if len(response.Result) == 0 || response.Result[0] != '{' {
-		return fmt.Errorf("%w: missing result object", ErrProtocol)
+		return false, fmt.Errorf("%w: missing result object", ErrProtocol)
 	}
 	if err := json.Unmarshal(response.Result, result); err != nil {
-		return fmt.Errorf("%w: decode result: %w", ErrProtocol, err)
+		return false, fmt.Errorf("%w: decode result: %w", ErrProtocol, err)
 	}
-	return nil
+	return false, nil
+}
+
+func hasNonNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }

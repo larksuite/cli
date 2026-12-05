@@ -350,12 +350,12 @@ func TestStoredDPoPTokenRestoresExactBindingAndFailsClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := *token
 			tc.mutate(&changed)
-			result, err := accessTokenResultFromStored(context.Background(), &changed, UATCallOptions{
+			result, err := accessTokenResult(context.Background(), &changed, nil, UATCallOptions{
 				DPoPMode: core.DPoPModeRequired, DPoPKeyStore: store,
 			})
 			problem, ok := errs.ProblemOf(err)
 			if result != nil || !ok || problem.Subtype != tc.subtype || problem.Hint == "" {
-				t.Fatalf("accessTokenResultFromStored() = (%+v, %v), want %s", result, err, tc.subtype)
+				t.Fatalf("accessTokenResult() = (%+v, %v), want %s", result, err, tc.subtype)
 			}
 		})
 	}

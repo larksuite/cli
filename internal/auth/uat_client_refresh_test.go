@@ -132,7 +132,7 @@ func TestDoRefreshToken_UncertainRequestThenSigningFailurePreservesToken(t *test
 			return nil
 		},
 	}}, &calls)
-	refreshed, err := doRefreshToken(context.Background(), client, &opts, stored, false)
+	refreshed, _, err := doRefreshToken(context.Background(), client, &opts, stored, false)
 	if !errors.Is(err, signErr) || refreshed != nil || calls.Load() != 1 {
 		t.Fatalf("doRefreshToken() = (%v, %v), HTTP calls=%d, want signing error after one request", refreshed, err, calls.Load())
 	}
@@ -350,7 +350,7 @@ func TestRefreshDPoPTokenRecoversClockAndKeepsBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	expiresIn, refreshExpiresIn := int64(7200), int64(86400)
-	if _, err := saveRefreshResponse(opts, current, refreshResponse{
+	if _, _, err := saveRefreshResponse(opts, current, refreshResponse{
 		AccessToken:           "substituted",
 		RefreshToken:          "substituted",
 		TokenType:             StoredTokenTypeDPoP,

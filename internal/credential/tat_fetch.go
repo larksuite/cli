@@ -154,11 +154,14 @@ func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand
 			if provider.Name == dpop.AuthHelperProviderName {
 				return nil, err
 			}
-			if provider.Name == dpop.DeviceCertProviderName {
-				err = errors.Join(err, dpop.ErrProofUnavailable)
-			}
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
+			}
+			if provider.Name == dpop.DeviceCertProviderName {
+				return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
+					"could not obtain the enterprise device certificate: %v", err).
+					WithCause(errors.Join(err, dpop.ErrProofUnavailable)).
+					WithHint("%s", dpop.DeviceCertUnavailableHint)
 			}
 			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 				"failed to prepare replaceable DPoP key: %v", err).

@@ -46,10 +46,14 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			if endpoint.pair != nil || endpoint.key.ProofProviderName() == AuthHelperProviderName {
 				return nil, err
 			}
+			hint := KeyStoreUnavailableHint
+			if endpoint.key.ProofProviderName() == DeviceCertProviderName {
+				hint = DeviceCertUnavailableHint
+			}
 			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
 				"failed to generate Token Endpoint DPoP proof: %v", err).
 				WithCause(err).
-				WithHint("%s", KeyStoreUnavailableHint)
+				WithHint("%s", hint)
 		}
 		return roundTripWithoutReplay(base, request)
 	}
@@ -92,10 +96,14 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if binding.Key().ProofProviderName() == AuthHelperProviderName {
 			return nil, err
 		}
+		hint := KeyAccessUnavailableHint
+		if binding.Key().ProofProviderName() == DeviceCertProviderName {
+			hint = DeviceCertUnavailableHint
+		}
 		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
 			"failed to generate DPoP proof: %v", err).
 			WithCause(err).
-			WithHint("%s", KeyAccessUnavailableHint)
+			WithHint("%s", hint)
 	}
 	request.Header.Set("Authorization", fmt.Sprintf("%s %s", Scheme, binding.Token))
 	request.Header.Set(ProofHeader, proof)
