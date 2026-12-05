@@ -278,6 +278,7 @@ func (p authHelperProvider) key(id string) (*Key, error) {
 		handle:            &authHelperKeyHandle{provider: p, kid: id},
 		proofProviderName: p.Name(),
 		backendName:       p.Name(),
+		securityLevel:     keysigner.SecurityLevelL1,
 		clock:             NewClock(nil),
 	}, nil
 }

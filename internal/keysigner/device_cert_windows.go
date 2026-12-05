@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Lark Technologies Pte. Ltd.
 // SPDX-License-Identifier: MIT
 
+//go:build windows
+
 package keysigner
 
 import (
@@ -29,18 +31,32 @@ func scanDeviceCertificates(ctx context.Context, scan *deviceCertScan) error {
 	}
 	if scan.publicOnly && len(scan.certs) > 1 {
 		for _, location := range []uint32{windows.CERT_SYSTEM_STORE_CURRENT_USER, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE} {
-			if err := scanWindowsStore(ctx, location, "CA", scan); err != nil {
-				scan.failures = append(scan.failures, err)
+			if err := ctx.Err(); err != nil {
+				return err
 			}
+			// CA stores provide optional issuer keys for OCSP ranking only;
+			// missing or inaccessible CA stores degrade to Unknown rather than failing selection.
+			_ = scanWindowsStore(ctx, location, "CA", scan)
 		}
 	}
 	return nil
+}
+
+func isMissingWindowsStoreErr(err error) bool {
+	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND)
+}
+
+func isEndOfWindowsStoreErr(err error) bool {
+	return errors.Is(err, syscall.Errno(windows.CRYPT_E_NOT_FOUND)) || errors.Is(err, windows.ERROR_NO_MORE_FILES)
 }
 
 func scanWindowsStore(ctx context.Context, location uint32, storeName string, scan *deviceCertScan) error {
 	name := windows.StringToUTF16Ptr(storeName)
 	store, err := windows.CertOpenStore(windows.CERT_STORE_PROV_SYSTEM_W, 0, 0,
 		location|windows.CERT_STORE_READONLY_FLAG|windows.CERT_STORE_OPEN_EXISTING_FLAG, uintptr(unsafe.Pointer(name)))
+	if isMissingWindowsStoreErr(err) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("open Windows %s store (%#x): %w", storeName, location, err)
 	}
@@ -49,7 +65,7 @@ func scanWindowsStore(ctx context.Context, location uint32, storeName string, sc
 	for {
 		// Each enumeration consumes the previous context, even at end of store.
 		cert, err = windows.CertEnumCertificatesInStore(store, cert)
-		if errors.Is(err, syscall.Errno(windows.CRYPT_E_NOT_FOUND)) {
+		if isEndOfWindowsStoreErr(err) {
 			return nil
 		}
 		if err != nil {

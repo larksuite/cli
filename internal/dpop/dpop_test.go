@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
 
 type fixedClock struct{ now time.Time }
@@ -55,6 +57,39 @@ func TestDeviceKeyKeepsPolicyAcrossCertificateRotation(t *testing.T) {
 	activeCert = ""
 	if err := key.ProbeWritable(ctx); !errors.Is(err, keysigner.ErrDeviceCertNotFound) {
 		t.Fatalf("probe after certificate removal = %v", err)
+	}
+}
+
+func TestAuthHelperProviderReportsL1SecurityLevel(t *testing.T) {
+	ctx := context.Background()
+	provider := NewAuthHelperProvider(
+		authhelper.IPCClient{Endpoint: "/tmp/auth-helper.sock"},
+		authhelper.Identity{ClientID: "cli_test", CredentialType: extcred.TokenTypeUAT},
+	)
+
+	key, created, err := provider.GenerateDPoPKey(ctx, "")
+	if err != nil || created {
+		t.Fatalf("GenerateDPoPKey() = (%v, %v, %v), want (key, false, nil)", key, created, err)
+	}
+	if key.ProofProviderName() != AuthHelperProviderName || key.Provider() != AuthHelperProviderName || key.SecurityLevel() != keysigner.SecurityLevelL1 {
+		t.Fatalf("generated key = (%q, %q, %q), want (%q, %q, %q)",
+			key.ProofProviderName(), key.Provider(), key.SecurityLevel(),
+			AuthHelperProviderName, AuthHelperProviderName, keysigner.SecurityLevelL1)
+	}
+
+	restored, err := provider.RestoreDPoPKey(ctx, "kid_1")
+	if err != nil {
+		t.Fatalf("RestoreDPoPKey() error = %v", err)
+	}
+	if restored.SecurityLevel() != keysigner.SecurityLevelL1 {
+		t.Fatalf("restored SecurityLevel() = %q, want %q", restored.SecurityLevel(), keysigner.SecurityLevelL1)
+	}
+	binding, err := RestoreBinding("u-token", "kid_1", "jkt_1", restored)
+	if err != nil {
+		t.Fatalf("RestoreBinding() error = %v", err)
+	}
+	if binding.KeyStoreSecureLevel != keysigner.SecurityLevelL1 {
+		t.Fatalf("binding.KeyStoreSecureLevel = %q, want %q", binding.KeyStoreSecureLevel, keysigner.SecurityLevelL1)
 	}
 }
 
