@@ -26,7 +26,7 @@ import (
 
 // probeTimeout is the total wall-clock budget for the credential probe step
 // (covering both TAT acquisition and the subsequent probe request).
-const probeTimeout = 3 * time.Second
+var probeTimeout = 30 * time.Second
 
 // A new app can still verify its credentials when Terminal discovery is unavailable.
 // A failed lookup must never override an existing enterprise binding or a server rejection.
@@ -70,7 +70,7 @@ func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAu
 	httpClient, err := factory.HttpClient()
 	if err != nil {
 		if len(candidates) > 0 {
-			return "", errs.NewNetworkError(errs.SubtypeNetworkTransport, "could not create the enterprise probe client").WithCause(err)
+			return "", errs.NewNetworkError(errs.SubtypeNetworkTransport, "could not create the enterprise probe client: %v", err).WithCause(err)
 		}
 		return "", nil
 	}
@@ -89,7 +89,7 @@ func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAu
 			return "", err
 		}
 		if len(candidates) > 0 {
-			return "", errs.NewNetworkError(errs.SubtypeNetworkTransport, "could not verify the enterprise tenant grant").WithCause(err)
+			return "", errs.NewNetworkError(errs.SubtypeNetworkTransport, "could not verify the enterprise tenant grant: %v", err).WithCause(err)
 		}
 		return "", nil
 	}
@@ -108,7 +108,7 @@ func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAu
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		if len(candidates) > 0 {
-			return "", errs.NewInternalError(errs.SubtypeSDKError, "could not create the enterprise probe request").WithCause(err)
+			return "", errs.NewInternalError(errs.SubtypeSDKError, "could not create the enterprise probe request: %v", err).WithCause(err)
 		}
 		return "", nil
 	}
@@ -121,7 +121,7 @@ func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAu
 			return "", err
 		}
 		if len(candidates) > 0 {
-			return "", errs.NewNetworkError(errs.SubtypeNetworkTransport, "enterprise TAT resource probe failed").WithCause(err)
+			return "", errs.NewNetworkError(errs.SubtypeNetworkTransport, "enterprise TAT resource probe failed: %v", err).WithCause(err)
 		}
 		return "", nil
 	}
@@ -144,7 +144,10 @@ func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAu
 					return "", apiErr
 				}
 			}
-			return "", errs.NewInternalError(errs.SubtypeInvalidResponse, "enterprise TAT probe did not succeed (HTTP %d)", resp.StatusCode).WithCause(err)
+			if err != nil {
+				return "", errs.NewInternalError(errs.SubtypeInvalidResponse, "enterprise TAT probe did not succeed (HTTP %d): %v", resp.StatusCode, err).WithCause(err)
+			}
+			return "", errs.NewInternalError(errs.SubtypeInvalidResponse, "enterprise TAT probe did not succeed (HTTP %d)", resp.StatusCode)
 		}
 		if result.DPoP != nil {
 			if name := result.DPoP.Key().ProofProviderName(); dpop.IsEnterpriseProvider(name) {

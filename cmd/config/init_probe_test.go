@@ -329,6 +329,13 @@ func TestRunProbe_HTTPClientError_Silent(t *testing.T) {
 }
 
 func TestRunProbe_TimeoutHonored(t *testing.T) {
+	if probeTimeout != 30*time.Second {
+		t.Fatalf("default probeTimeout = %v, want 30s", probeTimeout)
+	}
+	prev := probeTimeout
+	probeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { probeTimeout = prev })
+
 	rt := &fakeRT{
 		tatHandler: func(req *http.Request) (*http.Response, error) {
 			<-req.Context().Done()
@@ -341,8 +348,8 @@ func TestRunProbe_TimeoutHonored(t *testing.T) {
 	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, nil)
 	elapsed := time.Since(start)
 
-	if elapsed > 4*time.Second {
-		t.Errorf("runProbe took %v, expected <= ~3s", elapsed)
+	if elapsed > time.Second {
+		t.Errorf("runProbe took %v, expected <= 1s", elapsed)
 	}
 	// A timeout is an ambiguous failure (context deadline → untyped), so it
 	// must stay silent and not block.
@@ -392,5 +399,16 @@ func TestProbeInitResultRequiresRegistrationSigner(t *testing.T) {
 	}
 	if rt.tatCalls != 0 || errBuf.Len() != 0 {
 		t.Errorf("probe made %d token requests, stderr = %q", rt.tatCalls, errBuf.String())
+	}
+}
+
+func TestRunProbe_EnterpriseCausePropagation(t *testing.T) {
+	enterprise := auth.ProofProviderConfigList{{Name: "auth-helper"}}
+	f, _ := fakeFactory(t, &fakeRT{})
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := runProbe(expiredCtx, f, probeTestClientAuth, core.BrandFeishu, enterprise); err == nil ||
+		!strings.Contains(err.Error(), "could not verify the enterprise tenant grant: context deadline exceeded") {
+		t.Fatalf("runProbe() error = %v, want cause propagated", err)
 	}
 }
