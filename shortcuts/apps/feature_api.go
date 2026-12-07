@@ -449,9 +449,6 @@ func setFeatureRecoveryHint(err error, appID, feature, key string) error {
 		// enable: no key can reach the API, so a same-key resume would only
 		// repeat the 404.
 		p, err = asFeatureServerAnswer(err)
-		if p == nil {
-			return err
-		}
 		p.Subtype = errs.SubtypeFeatureNotAvailable
 		p.Retryable = false
 		p.Hint = "do not retry: the gateway has no route for enabling app features yet. Ask for the server to be upgraded; report the log_id if app features should already be available"

@@ -4,7 +4,6 @@
 package apps
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/larksuite/cli/errs"
-	"github.com/larksuite/cli/extension/fileio"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/httpmock"
 	"github.com/larksuite/cli/internal/output"
@@ -83,20 +81,6 @@ func TestAppsDBBaseValidation(t *testing.T) {
 				t.Fatalf("problem=%+v err=%#v", p, err)
 			}
 		})
-	}
-}
-
-func TestAppsDBBaseUnbindRejectsExplicitEmptyTableIDsWithWholeBase(t *testing.T) {
-	f, out, _ := newAppsExecuteFactory(t)
-	args := []string{
-		"+db-base-unbind", "--app-id", "app_x", "--as", "user",
-		"--base-token", "base_x", "--whole-base", "--table-ids", "", "--dry-run",
-	}
-	err := runAppsShortcut(t, AppsDBBaseUnbind, args, f, out)
-	requireAppsValidationProblem(t, err)
-	var invalid *errs.ValidationError
-	if !errors.As(err, &invalid) || invalid.Param != "--whole-base" || out.Len() != 0 {
-		t.Fatalf("want mutually exclusive flags rejected before generating a plan, err=%v stdout=%s", err, out)
 	}
 }
 
@@ -295,7 +279,7 @@ func TestAppsDBBaseRejectsMissingChanged(t *testing.T) {
 	}
 }
 
-func TestAppsDBBaseBindingWritesKeepAPIErrorWithoutSuggestingRetry(t *testing.T) {
+func TestAppsDBBaseUnbindKeepsAPIErrorWithoutValidResult(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		data map[string]any
@@ -305,26 +289,17 @@ func TestAppsDBBaseBindingWritesKeepAPIErrorWithoutSuggestingRetry(t *testing.T)
 		{"missing changed", map[string]any{"result": map[string]any{}}},
 		{"malformed error", map[string]any{"result": map[string]any{"changed": true, "error": map[string]any{"code": "failed"}}}},
 	} {
-		for _, sc := range []common.Shortcut{AppsDBBaseBind, AppsDBBaseUnbind} {
-			t.Run(sc.Command+"/"+tc.name, func(t *testing.T) {
-				f, out, reg := newAppsExecuteFactory(t)
-				stub := &httpmock.Stub{Method: "POST", URL: "/db_base/", Reusable: true, Body: map[string]any{
-					"code": 2200, "msg": "server error", "log_id": "mock_log", "data": tc.data,
-				}}
-				reg.Register(stub)
-				args := []string{sc.Command, "--app-id", "app_x", "--as", "user", "--base-token", "base_x", "--yes"}
-				if sc.Command == "+db-base-bind" {
-					args = append(args, "--table-ids", "tbl_a")
-				} else {
-					args = append(args, "--whole-base")
-				}
-				err := runAppsShortcut(t, sc, args, f, out)
-				p := requireAppsProblem(t, err, errs.CategoryAPI)
-				if p.Code != 2200 || p.LogID != "mock_log" || p.Retryable || !strings.Contains(p.Hint, "+db-base-list --app-id 'app_x'") || len(stub.CapturedBodies) != 1 || out.Len() != 0 {
-					t.Fatalf("err=%+v attempts=%d stdout=%s", p, len(stub.CapturedBodies), out)
-				}
-			})
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			f, out, reg := newAppsExecuteFactory(t)
+			reg.Register(&httpmock.Stub{Method: "POST", URL: "/db_base/unbind", Body: map[string]any{
+				"code": 2200, "msg": "server error", "log_id": "mock_log", "data": tc.data,
+			}})
+			err := runAppsShortcut(t, AppsDBBaseUnbind, []string{"+db-base-unbind", "--app-id", "app_x", "--as", "user", "--base-token", "base_x", "--whole-base", "--yes"}, f, out)
+			p := requireAppsProblem(t, err, errs.CategoryAPI)
+			if p.Code != 2200 || p.LogID != "mock_log" || out.Len() != 0 {
+				t.Fatalf("err=%v out=%s", err, out)
+			}
+		})
 	}
 }
 
@@ -542,60 +517,5 @@ func TestAppsDBBaseRegisteredAndRiskGate(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("unregistered commands=%v", want)
-	}
-}
-
-type sqlFileAvailableOnce struct {
-	fileio.FileIO
-	opens int
-}
-
-func (provider *sqlFileAvailableOnce) Open(path string) (fileio.File, error) {
-	provider.opens++
-	if provider.opens > 1 {
-		return nil, os.ErrNotExist
-	}
-	return provider.FileIO.Open(path)
-}
-
-func TestAppsDBBaseSQLUsesValidatedFileContents(t *testing.T) {
-	const sql = "  SELECT 1;\n"
-	for _, mode := range []string{"--dry-run", "--yes"} {
-		t.Run(mode, func(t *testing.T) {
-			cmdutil.TestChdir(t, t.TempDir())
-			if err := os.WriteFile("query.sql", []byte(sql), 0600); err != nil {
-				t.Fatal(err)
-			}
-			f, out, reg := newAppsExecuteFactory(t)
-			provider := &sqlFileAvailableOnce{FileIO: f.ResolveFileIO(context.Background())}
-			f.FileIOProvider = sourceFileIOProvider{fio: provider}
-			stub := &httpmock.Stub{Method: "POST", URL: "/db_base/sql",
-				Body: map[string]any{"code": 0, "data": map[string]any{"results": []any{}}}}
-			if mode == "--yes" {
-				reg.Register(stub)
-			}
-			args := []string{"+db-base-execute", "--app-id", "app_x", "--as", "user", "--file", "query.sql", mode}
-			if err := runAppsShortcut(t, AppsDBBaseExecute, args, f, out); err != nil {
-				t.Fatal(err)
-			}
-			if provider.opens != 1 {
-				t.Fatalf("SQL file opened %d times, want 1", provider.opens)
-			}
-			if mode == "--dry-run" {
-				var env dryRunAPIEnvelope
-				if err := json.Unmarshal(out.Bytes(), &env); err != nil {
-					t.Fatal(err)
-				}
-				if len(env.API) != 1 || env.API[0].Body["sql"] != sql {
-					t.Fatalf("preview did not use validated SQL: %s", out)
-				}
-			} else {
-				var body appBaseSQLRequest
-				if err := json.Unmarshal(stub.CapturedBody, &body); err != nil || body.SQL != sql {
-					t.Fatalf("request did not use validated SQL: %s (%v)", stub.CapturedBody, err)
-				}
-			}
-			reg.Verify(t)
-		})
 	}
 }

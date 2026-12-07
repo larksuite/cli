@@ -21,8 +21,6 @@ import (
 // always uses featureEnableWaitLimit.
 var featureEnableMaxWait = featureEnableWaitLimit
 
-type appFeatureSelectionKey struct{}
-
 // AppsFeatureEnable submits app business features as one enable operation and
 // reports the committed switches. The request body carries only the idempotent
 // key, which also names the operation for later queries. It never edits local files, splits an
@@ -39,18 +37,18 @@ var AppsFeatureEnable = common.Shortcut{
 	AuthTypes: []string{"user"},
 	HasFormat: true,
 	Flags: []common.Flag{
-		{Name: "feature", Type: "string_array", Desc: "feature names returned by +features (comma-separated for multiple names, or repeat --feature)", Required: true},
+		{Name: "feature", Type: "string_slice", Desc: "feature names returned by +features for this app (comma-separated for multiple names)", Required: true},
 		{Name: "app-id", Desc: "app ID", Required: true},
 		{Name: "idempotent-key", Desc: "UUID of an earlier attempt to resume the same request (default: a new UUID)"},
 	},
 	Validate: func(ctx context.Context, rctx *common.RuntimeContext) error {
-		names, err := parseFeatureEnableNames(rctx.StrArray("feature"))
-		if err != nil {
-			return err
+		names := rctx.StrSlice("feature")
+		if len(names) == 0 {
+			return appsValidationParamError("--feature", "pass at least one feature name from +features")
 		}
 		seen := make(map[string]bool, len(names))
 		for _, name := range names {
-			if name == "" || strings.TrimSpace(name) != name || name == "." || strings.ContainsAny(name, "/\\") {
+			if name == "" || strings.TrimSpace(name) != name || name == "." || strings.ContainsAny(name, ",/\\") {
 				return appsValidationParamError("--feature", "pass feature names from +features without empty items or surrounding whitespace")
 			}
 			if err := validate.ResourceName(name, "--feature"); err != nil {
@@ -68,13 +66,9 @@ var AppsFeatureEnable = common.Shortcut{
 		if err := validateRealAppID(appID); err != nil {
 			return err
 		}
-		if err := validateIdempotentKeyFlag(rctx); err != nil {
-			return err
-		}
-		rctx.Cmd.SetContext(context.WithValue(ctx, appFeatureSelectionKey{}, strings.Join(names, ",")))
-		return nil
+		return validateIdempotentKeyFlag(rctx)
 	},
-	DryRun: func(_ context.Context, rctx *common.RuntimeContext) *common.DryRunAPI {
+	DryRun: func(ctx context.Context, rctx *common.RuntimeContext) *common.DryRunAPI {
 		appID := strings.TrimSpace(rctx.Str("app-id"))
 		key := canonicalIdempotentKey(rctx.Str("idempotent-key"))
 		dr := common.NewDryRunAPI().Desc("Submit the requested app features in one enable operation")
@@ -86,29 +80,14 @@ var AppsFeatureEnable = common.Shortcut{
 				Params(map[string]any{"operation_ref": key})
 		}
 		return dr.
-			POST(appFeatureEnablePath(appID, rctx.Cmd.Context().Value(appFeatureSelectionKey{}).(string))).
+			POST(appFeatureEnablePath(appID, strings.Join(rctx.StrSlice("feature"), ","))).
 			Desc("Submit the enable; network failures replay the same idempotent_key").
 			Body(map[string]any{"idempotent_key": key}).
 			Set("wait", fmt.Sprintf("only when the server answers operation.state=running: poll GET %s?operation_ref=<idempotent_key> for at most %s", appFeaturesPath(appID), featureEnableWaitLimit))
 	},
-	Execute: func(_ context.Context, rctx *common.RuntimeContext) error {
-		feature := rctx.Cmd.Context().Value(appFeatureSelectionKey{}).(string)
-		return runFeatureEnable(rctx, strings.TrimSpace(rctx.Str("app-id")), feature, resolveIdempotentKey(rctx), rctx.Changed("idempotent-key"))
+	Execute: func(ctx context.Context, rctx *common.RuntimeContext) error {
+		return runFeatureEnable(rctx, strings.TrimSpace(rctx.Str("app-id")), strings.Join(rctx.StrSlice("feature"), ","), resolveIdempotentKey(rctx), rctx.Changed("idempotent-key"))
 	},
-}
-
-func parseFeatureEnableNames(values []string) ([]string, error) {
-	if len(values) == 0 || (len(values) == 1 && values[0] == "") {
-		return nil, appsValidationParamError("--feature", "pass at least one feature name from +features")
-	}
-	var names []string
-	for _, raw := range values {
-		if raw == "" || strings.ContainsAny(raw, "\r\n") {
-			return nil, appsValidationParamError("--feature", "pass a non-empty, single-line value for each --feature")
-		}
-		names = append(names, strings.Split(raw, ",")...)
-	}
-	return names, nil
 }
 
 // featureEnableOutput is the success payload: the enabled features plus

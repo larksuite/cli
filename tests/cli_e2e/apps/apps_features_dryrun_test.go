@@ -76,7 +76,6 @@ func TestAppsFeatureEnableDryRun(t *testing.T) {
 		{name: "Single", feature: "database", pathSegment: "database"},
 		{name: "ForwardedFeature", feature: "future-feature", pathSegment: "future-feature"},
 		{name: "Batch", feature: "database,larkbase", pathSegment: "database%2Clarkbase"},
-		{name: "LiteralQuote", feature: `database,report"beta`, pathSegment: "database%2Creport%22beta"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -116,10 +115,9 @@ func TestAppsFeatureEnableDryRun(t *testing.T) {
 		args []string
 		want string
 	}{
-		"MissingFeature":       {[]string{"apps", "+feature-enable", "--app-id", "app_x", "--dry-run"}, `required flag(s) "feature" not set`},
-		"EmptyFeature":         {[]string{"apps", "+feature-enable", "--feature", "", "--app-id", "app_x", "--dry-run"}, "pass at least one feature name"},
-		"EmptyRepeatedFeature": {[]string{"apps", "+feature-enable", "--feature", "database", "--feature", "", "--app-id", "app_x", "--dry-run"}, "non-empty"},
-		"MalformedKey":         {[]string{"apps", "+feature-enable", "--feature", "database", "--app-id", "app_x", "--idempotent-key", "retry-1", "--dry-run"}, "--idempotent-key"},
+		"MissingFeature": {[]string{"apps", "+feature-enable", "--app-id", "app_x", "--dry-run"}, `required flag(s) "feature" not set`},
+		"EmptyFeature":   {[]string{"apps", "+feature-enable", "--feature", "", "--app-id", "app_x", "--dry-run"}, "pass at least one feature name"},
+		"MalformedKey":   {[]string{"apps", "+feature-enable", "--feature", "database", "--app-id", "app_x", "--idempotent-key", "retry-1", "--dry-run"}, "--idempotent-key"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
