@@ -373,6 +373,7 @@ func TestPreferredDPoPRefreshKeepsRotatedBearerResponse(t *testing.T) {
 	stored.DPoPKeyID = key.ID()
 	stored.DPoPJKT = jkt
 	stored.DPoPKeySecurityLevel = string(key.SecurityLevel())
+	stored.RefreshExpiresAt = time.Now().Add(24 * time.Hour).UnixMilli()
 	seedLegacyToken(t, stored)
 
 	tokenCalls := 0
@@ -380,7 +381,7 @@ func TestPreferredDPoPRefreshKeepsRotatedBearerResponse(t *testing.T) {
 		switch req.URL.Path {
 		case dpop.HeartbeatPath:
 			return refreshHTTPResponse(req, `{"code":0,"data":{"now":"`+
-				strconv.FormatInt(time.Now().Unix(), 10)+`"}}`), nil
+				strconv.FormatInt(time.Now().Add(2*time.Hour).Unix(), 10)+`"}}`), nil
 		case core.OAuthTokenV3Path:
 			tokenCalls++
 			if tokenCalls > 1 {
@@ -410,6 +411,15 @@ func TestPreferredDPoPRefreshKeepsRotatedBearerResponse(t *testing.T) {
 	if current == nil || current.TokenType != StoredTokenTypeBearer || current.RefreshToken != "refresh-new" ||
 		current.DPoPKeyID != "" {
 		t.Fatalf("stored token = %#v, want rotated Bearer credential", current)
+	}
+	// ExpiresAt was computed on the proof clock; the stored clock state must
+	// match so expiry is not judged against the local clock.
+	if current.ClockSyncedAtMs == 0 || current.ClockOffsetMs < time.Hour.Milliseconds() {
+		t.Fatalf("stored clock = offset:%d synced:%d, want proof clock state",
+			current.ClockOffsetMs, current.ClockSyncedAtMs)
+	}
+	if remaining := time.Duration(current.ExpiresAt-tokenNow(current).UnixMilli()) * time.Millisecond; remaining > 2*time.Hour {
+		t.Fatalf("remaining access token lifetime = %s, want at most expires_in", remaining)
 	}
 }
 

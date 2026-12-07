@@ -718,6 +718,10 @@ func saveRefreshResponse(opts UATCallOptions, stored *StoredUAToken, response re
 		GrantedAt:        stored.GrantedAt,
 		TokenType:        StoredTokenTypeBearer,
 	}
+	if proofKey != nil {
+		// ExpiresAt uses the proof clock, so TokenStatus must use it too.
+		applyClockState(updated, proofKey.Clock())
+	}
 	if proofKey != nil && strings.EqualFold(response.TokenType, dpop.TokenType) {
 		if stored.TokenType != StoredTokenTypeDPoP || proofKey.ID() != stored.DPoPKeyID {
 			return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch,
@@ -733,7 +737,6 @@ func saveRefreshResponse(opts UATCallOptions, stored *StoredUAToken, response re
 		updated.DPoPKeyID = binding.KeyID
 		updated.DPoPJKT = binding.JKT
 		updated.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)
-		applyClockState(updated, proofKey.Clock())
 	}
 	current, swapped, err := compareAndSwapStoredToken(opts.AppId, opts.UserOpenId, stored, updated)
 	if err != nil {
