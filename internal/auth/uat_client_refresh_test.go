@@ -358,6 +358,61 @@ func TestRefreshDPoPTokenRecoversClockAndKeepsBinding(t *testing.T) {
 	}
 }
 
+func TestPreferredDPoPRefreshKeepsRotatedBearerResponse(t *testing.T) {
+	setupStoredTokenTest(t)
+	store, key := newAuthDPoPStore(t)
+	if err := store.SaveContext(context.Background(), key); err != nil {
+		t.Fatal(err)
+	}
+	jkt, err := key.Thumbprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := newRefreshTestToken()
+	stored.TokenType = StoredTokenTypeDPoP
+	stored.DPoPKeyID = key.ID()
+	stored.DPoPJKT = jkt
+	stored.DPoPKeySecurityLevel = string(key.SecurityLevel())
+	seedLegacyToken(t, stored)
+
+	tokenCalls := 0
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case dpop.HeartbeatPath:
+			return refreshHTTPResponse(req, `{"code":0,"data":{"now":"`+
+				strconv.FormatInt(time.Now().Unix(), 10)+`"}}`), nil
+		case core.OAuthTokenV3Path:
+			tokenCalls++
+			if tokenCalls > 1 {
+				// The first 200 already rotated refresh-old server-side.
+				return refreshHTTPResponse(req, `{"code":20064,"error":"invalid_grant"}`), nil
+			}
+			return refreshHTTPResponse(req,
+				`{"code":0,"access_token":"access-new","refresh_token":"refresh-new","token_type":"Bearer","expires_in":7200,"refresh_token_expires_in":86400}`), nil
+		default:
+			t.Fatalf("unexpected request path %q", req.URL.Path)
+			return nil, nil
+		}
+	})}
+	opts := newRefreshTestOptions(stored)
+	opts.DPoPMode = core.DPoPModePreferred
+	opts.DPoPKeyStore = store
+	for i := 0; i < 2; i++ {
+		result, err := GetValidAccessToken(context.Background(), client, opts)
+		if err != nil || result == nil || result.AccessToken != "access-new" || result.DPoP != nil {
+			t.Fatalf("GetValidAccessToken() call %d = (%+v, %v)", i+1, result, err)
+		}
+	}
+	if tokenCalls != 1 {
+		t.Fatalf("token requests = %d, want 1", tokenCalls)
+	}
+	current := mustGetStoredToken(t, stored.AppId, stored.UserOpenId)
+	if current == nil || current.TokenType != StoredTokenTypeBearer || current.RefreshToken != "refresh-new" ||
+		current.DPoPKeyID != "" {
+		t.Fatalf("stored token = %#v, want rotated Bearer credential", current)
+	}
+}
+
 func TestRefreshFailureDeterminesStoredTokenDisposition(t *testing.T) {
 	sentinel := errors.New("transport unavailable")
 	sharedNetworkErr := errs.NewNetworkError(errs.SubtypeNetworkTransport,
