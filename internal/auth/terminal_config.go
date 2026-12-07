@@ -6,8 +6,10 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"path"
@@ -46,10 +48,13 @@ type terminalConfigResponseBody struct {
 	Candidates       []terminalCandidate `json:"client_assertion_config_list"`
 }
 
+// TerminalConfigQuery looks up the app's Terminal proof policy.
+type TerminalConfigQuery func(context.Context, *http.Client, core.LarkBrand, ClientAuth) (ProofProviderConfigList, error)
+
 // FetchTerminalConfig discovers the ordered proof providers for the current application.
-// A malformed success response warns and allows ordinary authentication. Local
-// private_key_jwt skips the lookup and returns nil.
-func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca ClientAuth, warnings io.Writer) (ProofProviderConfigList, error) {
+// Every failure, including a malformed success response, is returned; callers apply
+// ContinueAfterTerminalLookupFailure. Local private_key_jwt skips the lookup and returns nil.
+func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca ClientAuth) (ProofProviderConfigList, error) {
 	if ca.AssertionProvider != nil {
 		if ca.AssertionProvider.Name() == dpop.LocalKeyProviderName {
 			return nil, nil
@@ -76,33 +81,63 @@ func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand cor
 		return nil, errs.NewNetworkError(errs.SubtypeNetworkTransport, "Terminal configuration request failed").WithCause(err)
 	}
 	defer resp.Body.Close()
-
-	providers, err := readTerminalConfig(resp, brand, ca)
-	if err == nil || resp.StatusCode/100 != 2 || ctx.Err() != nil {
-		return providers, err
-	}
-	if problem, ok := errs.ProblemOf(err); ok && problem.Category == errs.CategoryInternal && problem.Subtype == errs.SubtypeInvalidResponse {
-		if warnings != nil {
-			fmt.Fprintf(warnings, "[lark-cli] [WARN] %s. Continuing with ordinary application authentication.\n", problem.Message)
-		}
-		return nil, nil
-	}
-	return nil, err
+	return readTerminalConfig(resp, brand, ca)
 }
 
+// ContinueAfterTerminalLookupFailure applies the Terminal lookup failure rules.
+// An app without an enterprise record (no saved proof preference and no
+// enterpriseBound credential) may continue once with ordinary authentication
+// after a network failure, HTTP 404, or malformed success response; the caller
+// must neither store nor clear the proof preference. Any other failure, and any
+// failure for an enterprise-bound app, returns lookupErr unchanged.
+func ContinueAfterTerminalLookupFailure(ctx context.Context, lookupErr error, brand core.LarkBrand, appID string, enterpriseBound bool, warnings io.Writer) error {
+	if ctx.Err() != nil || enterpriseBound || !terminalLookupUnavailable(lookupErr) {
+		return lookupErr
+	}
+	config, err := core.LoadMultiAppConfig()
+	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, core.ErrEmptyAppList) {
+		return lookupErr
+	}
+	if config.PreferredProofProvider(brand, appID) != "" {
+		return lookupErr
+	}
+	if warnings != nil {
+		fmt.Fprintf(warnings, "[lark-cli] [WARN] Terminal configuration lookup failed (%v); continuing with ordinary application authentication\n", lookupErr)
+	}
+	return nil
+}
+
+// terminalLookupUnavailable reports failures that do not express a server
+// decision: transport failures and timeouts, server errors, HTTP 404, and a
+// malformed success response. Credential, policy, and rate-limit rejections do.
+func terminalLookupUnavailable(err error) bool {
+	p, ok := errs.ProblemOf(err)
+	if !ok {
+		return false
+	}
+	return p.Category == errs.CategoryNetwork ||
+		(p.Category == errs.CategoryAPI && p.Code == http.StatusNotFound) ||
+		(p.Category == errs.CategoryInternal && p.Subtype == errs.SubtypeInvalidResponse)
+}
+
+// readTerminalConfig reports SubtypeInvalidResponse only for a 2xx response, so
+// an unreadable error body keeps its HTTP status classification.
 func readTerminalConfig(resp *http.Response, brand core.LarkBrand, ca ClientAuth) (ProofProviderConfigList, error) {
 	const maxResponse = 1 << 20
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
-	if err != nil {
-		return nil, errs.NewInternalError(errs.SubtypeInvalidResponse, "could not read Terminal configuration response").WithCause(err)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	var result terminalConfigResponseBody
+	var decodeErr error
+	if readErr == nil && len(body) <= maxResponse {
+		decodeErr = json.Unmarshal(body, &result)
+	}
+	if resp.StatusCode/100 != 2 || result.Code != 0 || result.Error != "" {
+		return nil, result.responseError(resp, brand, ca)
+	}
+	if readErr != nil {
+		return nil, errs.NewInternalError(errs.SubtypeInvalidResponse, "could not read Terminal configuration response").WithCause(readErr)
 	}
 	if len(body) > maxResponse {
 		return nil, errs.NewInternalError(errs.SubtypeInvalidResponse, "Terminal configuration response exceeds the size limit")
-	}
-	var result terminalConfigResponseBody
-	decodeErr := json.Unmarshal(body, &result)
-	if resp.StatusCode/100 != 2 || result.Code != 0 || result.Error != "" {
-		return nil, result.responseError(resp, brand, ca)
 	}
 	if decodeErr != nil || result.Candidates == nil {
 		return nil, errs.NewInternalError(errs.SubtypeInvalidResponse, "Terminal configuration response requires client_assertion_config_list").WithCause(decodeErr)

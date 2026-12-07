@@ -795,7 +795,7 @@ func finishInitWithProbe(opts *ConfigInitOptions, result *configInitResult, save
 		}
 		ctx, cancel := context.WithTimeout(opts.Ctx, probeTimeout)
 		defer cancel()
-		providers, err = f.QueryTerminalConfig(ctx, httpClient, result.Brand, ca, f.IOStreams.ErrOut)
+		providers, err = f.QueryTerminalConfig(ctx, httpClient, result.Brand, ca)
 		if err != nil {
 			if err := probeAfterTerminalLookupFailure(opts.Ctx, httpClient, ca, result.Brand, err, f.IOStreams.ErrOut); err != nil {
 				return retainRegisteredSecret(f, result, err)

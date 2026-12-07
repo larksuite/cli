@@ -65,7 +65,14 @@ func RequeryAfterHelperFailure(ctx context.Context, httpClient *http.Client, bra
 	if !errors.Is(failure, authhelper.ErrEndpointUnavailable) || errors.Is(failure, ErrGrantAttempted) {
 		return nil, failure
 	}
-	providers, err := FetchTerminalConfig(ctx, httpClient, brand, ca, warnings)
+	providers, err := FetchTerminalConfig(ctx, httpClient, brand, ca)
+	if p, ok := errs.ProblemOf(err); ok && p.Category == errs.CategoryInternal && p.Subtype == errs.SubtypeInvalidResponse {
+		// A malformed policy cannot replace the bound Helper; report the Helper failure.
+		if warnings != nil {
+			fmt.Fprintf(warnings, "[lark-cli] [WARN] %s\n", p.Message)
+		}
+		return nil, failure
+	}
 	if err != nil {
 		return nil, err
 	}

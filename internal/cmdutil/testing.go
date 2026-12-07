@@ -6,7 +6,6 @@ package cmdutil
 import (
 	"bytes"
 	"context"
-	"io"
 	"net/http"
 	"os"
 	"testing"
@@ -67,7 +66,7 @@ func TestFactory(t *testing.T, config *core.CliConfig) (*Factory, *bytes.Buffer,
 	)
 
 	f := &Factory{
-		QueryTerminalConfig: func(context.Context, *http.Client, core.LarkBrand, auth.ClientAuth, io.Writer) (auth.ProofProviderConfigList, error) {
+		QueryTerminalConfig: func(context.Context, *http.Client, core.LarkBrand, auth.ClientAuth) (auth.ProofProviderConfigList, error) {
 			return auth.ProofProviderConfigList{}, nil
 		},
 		Config:         func() (*core.CliConfig, error) { return config, nil },

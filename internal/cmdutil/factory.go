@@ -42,7 +42,7 @@ type InvocationContext struct {
 // All function fields are lazily initialized and cached after first call.
 // In tests, replace any field to stub out external dependencies.
 type Factory struct {
-	QueryTerminalConfig func(context.Context, *http.Client, core.LarkBrand, auth.ClientAuth, io.Writer) (auth.ProofProviderConfigList, error)
+	QueryTerminalConfig auth.TerminalConfigQuery
 	APICatalog          apicatalog.Catalog              // Immutable API metadata selected once for this command build.
 	Affordance          *affordance.Resolver            // Command guidance mapped against APICatalog; nil means no guidance.
 	Config              func() (*core.CliConfig, error) // lazily loads app config from Credential

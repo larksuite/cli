@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"io"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -73,7 +72,7 @@ func TestConfigInitNewDefaultsToClientSecret(t *testing.T) {
 	rt := &fakeRT{}
 	f, _ := fakeFactory(t, rt)
 	queries := 0
-	f.QueryTerminalConfig = func(_ context.Context, _ *http.Client, brand core.LarkBrand, ca larkauth.ClientAuth, _ io.Writer) (larkauth.ProofProviderConfigList, error) {
+	f.QueryTerminalConfig = func(_ context.Context, _ *http.Client, brand core.LarkBrand, ca larkauth.ClientAuth) (larkauth.ProofProviderConfigList, error) {
 		queries++
 		if brand != core.BrandFeishu || ca.AppID != "cli_test" || ca.AppSecret != "test-secret" || ca.AssertionProvider != nil {
 			t.Fatal("Terminal lookup did not use the registered app secret")
@@ -118,7 +117,7 @@ func registrationTokenTransport(t *testing.T, appID string) *fakeRT {
 	}}
 }
 
-func unexpectedTerminalLookup(context.Context, *http.Client, core.LarkBrand, larkauth.ClientAuth, io.Writer) (larkauth.ProofProviderConfigList, error) {
+func unexpectedTerminalLookup(context.Context, *http.Client, core.LarkBrand, larkauth.ClientAuth) (larkauth.ProofProviderConfigList, error) {
 	return nil, errors.New("unexpected Terminal configuration lookup for private_key_jwt")
 }
 

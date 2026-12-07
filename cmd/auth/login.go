@@ -333,7 +333,7 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 	if err != nil {
 		return err
 	}
-	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient)
+	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient, false)
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err
@@ -457,7 +457,7 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 	if err != nil {
 		return err
 	}
-	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient)
+	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient, localCredentials && dpop.IsEnterpriseProvider(pending.ProofProvider))
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err
@@ -606,7 +606,9 @@ func rollbackCommittedLoginToken(appID, openID string, cause error) error {
 	return cause
 }
 
-func newLoginDeviceFlow(ctx context.Context, f *cmdutil.Factory, config *core.CliConfig, httpClient *http.Client) (larkauth.DeviceFlow, error) {
+// newLoginDeviceFlow applies the Terminal lookup failure rules. enterpriseBound
+// marks a pending device grant that an enterprise provider already obtained.
+func newLoginDeviceFlow(ctx context.Context, f *cmdutil.Factory, config *core.CliConfig, httpClient *http.Client, enterpriseBound bool) (larkauth.DeviceFlow, error) {
 	ca, err := resolveClientAuth(f, config)
 	if err != nil {
 		return larkauth.DeviceFlow{}, err
@@ -622,7 +624,11 @@ func newLoginDeviceFlow(ctx context.Context, f *cmdutil.Factory, config *core.Cl
 		flow.DPoPMode = config.DPoPMode
 	}
 	if f.QueryTerminalConfig != nil && (config.CredentialSource == "" || config.CredentialSource == core.CredentialSourceLocal) {
-		flow.ProofProviderConfigs, err = f.QueryTerminalConfig(ctx, httpClient, config.Brand, ca, f.IOStreams.ErrOut)
+		flow.ProofProviderConfigs, err = f.QueryTerminalConfig(ctx, httpClient, config.Brand, ca)
+		if err != nil {
+			// Unavailable lookups leave ProofProviderConfigs nil: ordinary login that neither stores nor clears the preference.
+			err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, config.Brand, config.AppID, enterpriseBound, f.IOStreams.ErrOut)
+		}
 	}
 	return flow, err
 }

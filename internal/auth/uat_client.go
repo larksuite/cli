@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -33,7 +32,7 @@ import (
 // UATCallOptions contains options for UAT API calls.
 type UATCallOptions struct {
 	ProofProviderConfigs ProofProviderConfigList
-	QueryTerminalConfig  func(context.Context, *http.Client, core.LarkBrand, ClientAuth, io.Writer) (ProofProviderConfigList, error)
+	QueryTerminalConfig  TerminalConfigQuery
 	UserOpenId           string
 	AppId                string
 	AppSecret            string
@@ -207,24 +206,16 @@ func (opts *UATCallOptions) ensureTerminalConfig(ctx context.Context, httpClient
 		return nil
 	}
 	ca := ClientAuth{AppID: opts.AppId, AppSecret: opts.AppSecret, AssertionProvider: opts.AssertionProvider}
-	providers, err := opts.QueryTerminalConfig(ctx, httpClient, opts.Domain, ca, opts.ErrOut)
+	providers, err := opts.QueryTerminalConfig(ctx, httpClient, opts.Domain, ca)
 	if err == nil {
 		opts.ProofProviderConfigs = providers
 		return nil
 	}
-	if requireSuccess || ctx.Err() != nil || (stored != nil && dpop.IsEnterpriseProvider(stored.DPoPProvider)) {
+	if requireSuccess {
 		return err
 	}
-	if p, ok := errs.ProblemOf(err); ok && p.Category != errs.CategoryNetwork && !(p.Category == errs.CategoryAPI && p.Code == http.StatusNotFound) {
-		return err
-	}
-	if config, loadErr := core.LoadMultiAppConfig(); (loadErr != nil && !errors.Is(loadErr, fs.ErrNotExist) && !errors.Is(loadErr, core.ErrEmptyAppList)) || config.PreferredProofProvider(opts.Domain, opts.AppId) != "" {
-		return err
-	}
-	if opts.ErrOut != nil {
-		fmt.Fprintf(opts.ErrOut, "[lark-cli] [WARN] Terminal configuration lookup failed (%v); continuing with ordinary authentication\n", err)
-	}
-	return nil
+	bound := stored != nil && dpop.IsEnterpriseProvider(stored.DPoPProvider)
+	return ContinueAfterTerminalLookupFailure(ctx, err, opts.Domain, opts.AppId, bound, opts.ErrOut)
 }
 
 func needsDPoPClockSync(stored *StoredUAToken) bool {

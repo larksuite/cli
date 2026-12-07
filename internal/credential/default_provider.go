@@ -346,7 +346,12 @@ func (p *DefaultTokenProvider) doResolveTAT(ctx context.Context, previous *Token
 	if reissue.helperFailure != nil {
 		providers, err = auth.RequeryAfterHelperFailure(ctx, httpClient, acct.Brand, ca, reissue.helperFailure, p.errOut)
 	} else {
-		providers, err = auth.FetchTerminalConfig(ctx, httpClient, acct.Brand, ca, p.errOut)
+		providers, err = auth.FetchTerminalConfig(ctx, httpClient, acct.Brand, ca)
+		if err != nil {
+			// An unavailable lookup leaves providers nil: ordinary issuance that neither stores nor clears the preference.
+			previousBound := previous != nil && dpop.IsEnterpriseProvider(previous.DPoP.Key().ProofProviderName())
+			err = auth.ContinueAfterTerminalLookupFailure(ctx, err, acct.Brand, acct.AppID, previousBound, p.errOut)
+		}
 	}
 	if err != nil {
 		return nil, 0, err

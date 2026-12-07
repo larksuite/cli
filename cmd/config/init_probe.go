@@ -7,10 +7,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"time"
 
@@ -31,21 +29,9 @@ var probeTimeout = 30 * time.Second
 // A new app can still verify its credentials when Terminal discovery is unavailable.
 // A failed lookup must never override an existing enterprise binding or a server rejection.
 func probeAfterTerminalLookupFailure(ctx context.Context, client *http.Client, ca auth.ClientAuth, brand core.LarkBrand, lookupErr error, warnings io.Writer) error {
-	if ctx.Err() != nil {
-		return lookupErr
+	if err := auth.ContinueAfterTerminalLookupFailure(ctx, lookupErr, brand, ca.AppID, false, warnings); err != nil {
+		return err
 	}
-	if p, ok := errs.ProblemOf(lookupErr); ok && p.Category != errs.CategoryNetwork && !(p.Category == errs.CategoryAPI && p.Code == http.StatusNotFound) {
-		return lookupErr
-	}
-	config, err := core.LoadMultiAppConfig()
-	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, core.ErrEmptyAppList) {
-		return lookupErr
-	}
-	if config.PreferredProofProvider(brand, ca.AppID) != "" {
-		return lookupErr
-	}
-
-	fmt.Fprintf(warnings, "[lark-cli] Terminal configuration lookup failed (%v); trying application authentication once\n", lookupErr)
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	token, err := credential.FetchTAT(probeCtx, client, brand, ca, core.DPoPModeDisabled, nil, "", warnings)

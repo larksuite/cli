@@ -482,8 +482,12 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	}
 	if f.QueryTerminalConfig != nil && (cfg.CredentialSource == "" || cfg.CredentialSource == core.CredentialSourceLocal) {
 		queryCtx, cancel := context.WithTimeout(ctx, verifyTimeout)
-		candidates, err = f.QueryTerminalConfig(queryCtx, httpClient, cfg.Brand, larkauth.ClientAuthFromConfig(cfg, signer), f.IOStreams.ErrOut)
+		candidates, err = f.QueryTerminalConfig(queryCtx, httpClient, cfg.Brand, larkauth.ClientAuthFromConfig(cfg, signer))
 		cancel()
+		if err != nil {
+			// Verify the same downgrade decision a real UAT refresh makes.
+			err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, cfg.Brand, cfg.AppID, dpop.IsEnterpriseProvider(stored.DPoPProvider), f.IOStreams.ErrOut)
+		}
 		if err != nil {
 			return withVerificationError(markVerifyFailed(err.Error(), "", ""), "User", err)
 		}
