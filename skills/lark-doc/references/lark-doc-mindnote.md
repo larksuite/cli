@@ -108,7 +108,7 @@ lark-cli mindnotes nodes create \
 | `nodes[].images[].width` | 否 | 图片宽度，单位 px；数字，可含小数，范围 0–132070 |
 | `nodes[].images[].height` | 否 | 图片高度，单位 px；数字，可含小数，范围 0–132070 |
 
-宽、高可按需分别传入；不指定尺寸时省略对应字段，图片会使用默认小图样式插入。`mindnotes nodes list` 返回的 `data.nodes[].images[]` 也包含宽、高。传入前可用 `lark-cli schema mindnotes.nodes.create` 核对当前版本的字段定义。
+宽、高必须同时传入或同时省略，不能只传入其中一个字段。同时省略宽、高时，图片会使用默认小图样式插入。`mindnotes nodes list` 返回的 `data.nodes[].images[]` 也包含宽、高。传入前可用 `lark-cli schema mindnotes.nodes.create` 核对当前版本的字段定义。
 
 ## 推荐工作流
 
