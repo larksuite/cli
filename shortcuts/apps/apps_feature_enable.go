@@ -5,7 +5,6 @@ package apps
 
 import (
 	"context"
-	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -51,7 +50,7 @@ var AppsFeatureEnable = common.Shortcut{
 		}
 		seen := make(map[string]bool, len(names))
 		for _, name := range names {
-			if name == "" || strings.TrimSpace(name) != name || name == "." || strings.ContainsAny(name, ",/\\") {
+			if name == "" || strings.TrimSpace(name) != name || name == "." || strings.ContainsAny(name, "/\\") {
 				return appsValidationParamError("--feature", "pass feature names from +features without empty items or surrounding whitespace")
 			}
 			if err := validate.ResourceName(name, "--feature"); err != nil {
@@ -107,11 +106,7 @@ func parseFeatureEnableNames(values []string) ([]string, error) {
 		if raw == "" || strings.ContainsAny(raw, "\r\n") {
 			return nil, appsValidationParamError("--feature", "pass a non-empty, single-line value for each --feature")
 		}
-		fields, err := csv.NewReader(strings.NewReader(raw)).Read()
-		if err != nil {
-			return nil, appsValidationParamError("--feature", "invalid feature list: %v", err).WithCause(err)
-		}
-		names = append(names, fields...)
+		names = append(names, strings.Split(raw, ",")...)
 	}
 	return names, nil
 }

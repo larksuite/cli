@@ -5,7 +5,6 @@ package apps
 
 import (
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -414,12 +413,7 @@ func featureQueryCommand(appID, key string) string {
 
 func featureEnableCommand(appID, feature, key string) string {
 	if !featureBareShellWord.MatchString(feature) {
-		var encoded strings.Builder
-		writer := csv.NewWriter(&encoded)
-		// strings.Builder writes cannot fail.
-		_ = writer.Write(strings.Split(feature, ","))
-		writer.Flush()
-		feature = recovery.ShellQuote(strings.TrimSuffix(encoded.String(), "\n"))
+		feature = recovery.ShellQuote(feature)
 	}
 	cmd := fmt.Sprintf("lark-cli apps +feature-enable --feature %s --app-id %s", feature, appID)
 	if key != "" {

@@ -76,7 +76,7 @@ func TestAppsFeatureEnableDryRun(t *testing.T) {
 		{name: "Single", feature: "database", pathSegment: "database"},
 		{name: "ForwardedFeature", feature: "future-feature", pathSegment: "future-feature"},
 		{name: "Batch", feature: "database,larkbase", pathSegment: "database%2Clarkbase"},
-		{name: "QuotedBatch", feature: `database,"report""beta"`, pathSegment: "database%2Creport%22beta"},
+		{name: "LiteralQuote", feature: `database,report"beta`, pathSegment: "database%2Creport%22beta"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -496,18 +496,18 @@ func TestAppsFeatureEnable_PGOnlyListDoesNotProveOperationFeature(t *testing.T) 
 	reg.Verify(t)
 }
 
-func TestFeatureEnableRecoveryEncodesCSV(t *testing.T) {
+func TestFeatureEnableRecoveryShellQuotesFeatureList(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		wantArg string
 	}{
-		{`report"beta`, `'"report""beta"'`},
-		{`database,report"beta`, `'database,"report""beta"'`},
+		{"database", "database"},
+		{`database,report"beta`, `'database,report"beta'`},
 		{"database,larkbase", "'database,larkbase'"},
 	} {
 		hint := featureEnableCommand("app_x", tc.name, testKey)
 		if !strings.Contains(hint, "--feature "+tc.wantArg+" --app-id app_x --idempotent-key "+testKey) {
-			t.Errorf("recovery hint for %q lost the CSV encoding: %s", tc.name, hint)
+			t.Errorf("recovery hint for %q did not preserve the feature list: %s", tc.name, hint)
 		}
 	}
 }

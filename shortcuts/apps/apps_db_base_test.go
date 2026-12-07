@@ -86,6 +86,20 @@ func TestAppsDBBaseValidation(t *testing.T) {
 	}
 }
 
+func TestAppsDBBaseUnbindRejectsExplicitEmptyTableIDsWithWholeBase(t *testing.T) {
+	f, out, _ := newAppsExecuteFactory(t)
+	args := []string{
+		"+db-base-unbind", "--app-id", "app_x", "--as", "user",
+		"--base-token", "base_x", "--whole-base", "--table-ids", "", "--dry-run",
+	}
+	err := runAppsShortcut(t, AppsDBBaseUnbind, args, f, out)
+	requireAppsValidationProblem(t, err)
+	var invalid *errs.ValidationError
+	if !errors.As(err, &invalid) || invalid.Param != "--whole-base" || out.Len() != 0 {
+		t.Fatalf("want mutually exclusive flags rejected before generating a plan, err=%v stdout=%s", err, out)
+	}
+}
+
 func TestAppsDBBaseRequiresRealAppID(t *testing.T) {
 	for _, tc := range []struct {
 		sc   common.Shortcut

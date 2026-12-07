@@ -685,11 +685,12 @@ func TestAppsFeatureEnable_DeclaresRequiredFeatureFlag(t *testing.T) {
 // `+feature-enable database`) hit the framework's positional rejection.
 func TestAppsFeatureEnable_RejectsMalformedFeatureBeforeNetwork(t *testing.T) {
 	typed := map[string][]string{
-		"untrimmed":  {"+feature-enable", "--feature", " database", "--app-id", "app_x", "--as", "user"},
-		"empty":      {"+feature-enable", "--feature", "", "--app-id", "app_x", "--as", "user"},
-		"empty item": {"+feature-enable", "--feature", "database,", "--app-id", "app_x", "--as", "user"},
-		"duplicate":  {"+feature-enable", "--feature", "database", "--feature", "database", "--app-id", "app_x", "--as", "user"},
-		"dry-run":    {"+feature-enable", "--feature", "feature/name", "--app-id", "app_x", "--dry-run", "--as", "user"},
+		"untrimmed":      {"+feature-enable", "--feature", " database", "--app-id", "app_x", "--as", "user"},
+		"empty":          {"+feature-enable", "--feature", "", "--app-id", "app_x", "--as", "user"},
+		"empty item":     {"+feature-enable", "--feature", "database,", "--app-id", "app_x", "--as", "user"},
+		"duplicate":      {"+feature-enable", "--feature", "database", "--feature", "database", "--app-id", "app_x", "--as", "user"},
+		"duplicate item": {"+feature-enable", "--feature", "database,larkbase,database", "--app-id", "app_x", "--as", "user"},
+		"dry-run":        {"+feature-enable", "--feature", "feature/name", "--app-id", "app_x", "--dry-run", "--as", "user"},
 	}
 	typed["empty repeated"] = []string{"+feature-enable", "--feature", "database", "--feature", "", "--app-id", "app_x", "--as", "user"}
 	for name, args := range typed {
