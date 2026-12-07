@@ -53,9 +53,9 @@
     {
       "name": "mindnotes",
       "file": "services/mindnotes.json",
-      "revision": 6,
-      "size": 21702,
-      "sha256": "b1db248d3516823c1eb1ab8be940aed7a13e0f370f1d4c0b7ebc5aad17fd4ab2"
+      "revision": 5,
+      "size": 20438,
+      "sha256": "7fe61d43cda18dbf094dad38e6f064448c4e089d7c4886320ee3a3473cdbd39b"
     },
     {
       "name": "minutes",
