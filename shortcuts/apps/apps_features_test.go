@@ -653,8 +653,8 @@ func TestAppsFeatureEnable_DeclaresRequiredFeatureFlag(t *testing.T) {
 			feature = &AppsFeatureEnable.Flags[i]
 		}
 	}
-	if feature == nil || !feature.Required || feature.Type != "string_slice" || len(feature.Enum) != 0 {
-		t.Fatalf("--feature = %#v, want a required string slice without an enum", feature)
+	if feature == nil || !feature.Required || feature.Type != "string_array" || len(feature.Enum) != 0 {
+		t.Fatalf("--feature = %#v, want a required repeatable flag without an enum", feature)
 	}
 
 	factory, _, _ := newAppsExecuteFactory(t)
@@ -691,6 +691,7 @@ func TestAppsFeatureEnable_RejectsMalformedFeatureBeforeNetwork(t *testing.T) {
 		"duplicate":  {"+feature-enable", "--feature", "database", "--feature", "database", "--app-id", "app_x", "--as", "user"},
 		"dry-run":    {"+feature-enable", "--feature", "feature/name", "--app-id", "app_x", "--dry-run", "--as", "user"},
 	}
+	typed["empty repeated"] = []string{"+feature-enable", "--feature", "database", "--feature", "", "--app-id", "app_x", "--as", "user"}
 	for name, args := range typed {
 		t.Run(name, func(t *testing.T) {
 			factory, stdout, reg := newAppsExecuteFactory(t)

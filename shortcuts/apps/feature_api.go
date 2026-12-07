@@ -5,6 +5,7 @@ package apps
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -413,7 +414,12 @@ func featureQueryCommand(appID, key string) string {
 
 func featureEnableCommand(appID, feature, key string) string {
 	if !featureBareShellWord.MatchString(feature) {
-		feature = recovery.ShellQuote(feature)
+		var encoded strings.Builder
+		writer := csv.NewWriter(&encoded)
+		// strings.Builder writes cannot fail.
+		_ = writer.Write(strings.Split(feature, ","))
+		writer.Flush()
+		feature = recovery.ShellQuote(strings.TrimSuffix(encoded.String(), "\n"))
 	}
 	cmd := fmt.Sprintf("lark-cli apps +feature-enable --feature %s --app-id %s", feature, appID)
 	if key != "" {
@@ -449,6 +455,9 @@ func setFeatureRecoveryHint(err error, appID, feature, key string) error {
 		// enable: no key can reach the API, so a same-key resume would only
 		// repeat the 404.
 		p, err = asFeatureServerAnswer(err)
+		if p == nil {
+			return err
+		}
 		p.Subtype = errs.SubtypeFeatureNotAvailable
 		p.Retryable = false
 		p.Hint = "do not retry: the gateway has no route for enabling app features yet. Ask for the server to be upgraded; report the log_id if app features should already be available"

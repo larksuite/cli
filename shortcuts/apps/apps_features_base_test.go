@@ -335,7 +335,8 @@ func TestAppsFeatureEnable_BaseUnknownAnswerAndReadFailureKeepFeatureAndKey(t *t
 					forbidFeaturesGET(t, reg, "an invalid POST provides no feature-verified operation")
 				case "wait timeout":
 					featureEnableMaxWait = 5 * time.Millisecond
-					get := &httpmock.Stub{Method: "GET", URL: "operation_ref=", Reusable: true}
+					featureEnablePollInterval = time.Second
+					get := &httpmock.Stub{Method: "GET", URL: "operation_ref=", Reusable: true, Optional: true}
 					get.OnMatch = func(req *http.Request) {
 						get.Body = dualFeaturesResponse(true, false, map[string]any{"ref": req.URL.Query().Get("operation_ref"), "state": "running"})
 					}
@@ -347,6 +348,9 @@ func TestAppsFeatureEnable_BaseUnknownAnswerAndReadFailureKeepFeatureAndKey(t *t
 			p, ok := errs.ProblemOf(err)
 			if !ok {
 				t.Fatalf("expected typed failure, got %T %v", err, err)
+			}
+			if failure == "wait timeout" && p.Subtype != errs.SubtypeNetworkTimeout {
+				t.Fatalf("expected a network timeout, got %+v", p)
 			}
 			if !strings.Contains(p.Hint, "--feature larkbase --app-id app_x --idempotent-key ") || strings.Contains(p.Hint, "--feature database ") {
 				t.Fatalf("recovery lost the Base feature: %+v", p)
@@ -490,4 +494,20 @@ func TestAppsFeatureEnable_PGOnlyListDoesNotProveOperationFeature(t *testing.T) 
 		t.Fatalf("a Base operation was claimed as PG success: %s", stdout.String())
 	}
 	reg.Verify(t)
+}
+
+func TestFeatureEnableRecoveryEncodesCSV(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantArg string
+	}{
+		{`report"beta`, `'"report""beta"'`},
+		{`database,report"beta`, `'database,"report""beta"'`},
+		{"database,larkbase", "'database,larkbase'"},
+	} {
+		hint := featureEnableCommand("app_x", tc.name, testKey)
+		if !strings.Contains(hint, "--feature "+tc.wantArg+" --app-id app_x --idempotent-key "+testKey) {
+			t.Errorf("recovery hint for %q lost the CSV encoding: %s", tc.name, hint)
+		}
+	}
 }

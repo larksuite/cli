@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/recovery"
 	"github.com/larksuite/cli/internal/validate"
 	"github.com/larksuite/cli/shortcuts/common"
 )
@@ -173,7 +174,7 @@ func validateAppBaseTables(r *common.RuntimeContext, unbind bool) error {
 	}
 	ids := r.StrSlice("table-ids")
 	if unbind && r.Bool("whole-base") {
-		if len(ids) > 0 {
+		if r.Changed("table-ids") {
 			return appsValidationParamError("--whole-base", "--whole-base and --table-ids are mutually exclusive")
 		}
 		return nil
@@ -385,20 +386,19 @@ func executeAppBaseChange(r *common.RuntimeContext, unbind bool) error {
 	if unbind {
 		action = "unbind"
 	}
+	appID := r.Str("app-id")
 	request := appBaseChangeBody(r, unbind)
-	data, apiErr := r.CallAPITyped("POST", appDBBasePath(r.Str("app-id"), action), nil, request)
+	data, apiErr := r.CallAPITyped("POST", appDBBasePath(appID, action), nil, request)
 	// An API error can accompany a valid binding result.
-	if apiErr != nil && data == nil {
-		return apiErr
-	}
 	result, parseErr := decodeAppBaseChangeResult(data)
 	if parseErr != nil {
 		if apiErr != nil {
-			return apiErr
+			parseErr = apiErr
 		}
-		return parseErr
+		lookup := recovery.InlineCode("lark-cli apps +db-base-list --app-id " + recovery.ShellQuote(appID))
+		return appBaseUnknownWrite(parseErr, "the binding outcome is unknown; check it with "+lookup+" before issuing another write")
 	}
-	out := appBaseChangeOutput{AppID: r.Str("app-id"), BaseToken: request.BaseToken, TableIDs: request.TableIDs, RemoveWholeBase: request.RemoveWholeBase, Result: result}
+	out := appBaseChangeOutput{AppID: appID, BaseToken: request.BaseToken, TableIDs: request.TableIDs, RemoveWholeBase: request.RemoveWholeBase, Result: result}
 	if result.Error != nil || apiErr != nil {
 		out.APIError = appBasePartialAPIError(apiErr)
 		return r.OutPartialFailure(out, nil)
@@ -424,11 +424,13 @@ func decodeAppBaseChangeResult(data map[string]any) (appBaseBindingResult, error
 	return *result, nil
 }
 
+type appBaseSQLContextKey struct{}
+
 var AppsDBBaseExecute = common.Shortcut{
 	Service: appsService, Command: "+db-base-execute", Description: "Execute SQL against an app's bound Base tables as the current user", Risk: "high-risk-write",
 	Scopes: []string{"spark:app:write"}, AuthTypes: []string{"user"}, HasFormat: true,
 	Flags: []common.Flag{{Name: "app-id", Desc: "Miaoda application ID", Required: true}, {Name: "sql", Desc: "SQL text, or - to read stdin; mutually exclusive with --file", Input: []string{common.Stdin}}, {Name: "file", Desc: "SQL input file; mutually exclusive with --sql"}},
-	Validate: func(_ context.Context, r *common.RuntimeContext) error {
+	Validate: func(ctx context.Context, r *common.RuntimeContext) error {
 		if err := validateAppBaseApp(r, 256); err != nil {
 			return err
 		}
@@ -442,18 +444,18 @@ var AppsDBBaseExecute = common.Shortcut{
 		if strings.TrimSpace(sql) == "" || len(sql) > appBaseSQLMaxSize {
 			return appsValidationParamError("--sql", "provide non-empty SQL up to 1048576 bytes using --sql or --file")
 		}
+		// Use the validated bytes for both preview and execution. Keep file
+		// contents out of command flags and avoid opening the file twice.
+		r.Cmd.SetContext(context.WithValue(ctx, appBaseSQLContextKey{}, appBaseSQLRequest{SQL: sql}))
 		return nil
 	},
 	DryRun: func(_ context.Context, r *common.RuntimeContext) *common.DryRunAPI {
-		sql, _ := resolveExecuteSQL(r)
-		return common.NewDryRunAPI().POST(appDBBasePath(r.Str("app-id"), "sql")).Body(appBaseSQLRequest{SQL: sql})
+		request := r.Cmd.Context().Value(appBaseSQLContextKey{}).(appBaseSQLRequest)
+		return common.NewDryRunAPI().POST(appDBBasePath(r.Str("app-id"), "sql")).Body(request)
 	},
 	Execute: func(_ context.Context, r *common.RuntimeContext) error {
-		sql, err := resolveExecuteSQL(r)
-		if err != nil {
-			return appsValidationParamError("--file", "cannot read SQL file: %v", err).WithCause(err)
-		}
-		data, apiErr := r.CallAPITyped("POST", appDBBasePath(r.Str("app-id"), "sql"), nil, appBaseSQLRequest{SQL: sql})
+		request := r.Cmd.Context().Value(appBaseSQLContextKey{}).(appBaseSQLRequest)
+		data, apiErr := r.CallAPITyped("POST", appDBBasePath(r.Str("app-id"), "sql"), nil, request)
 		var out appBaseSQLResult
 		parseErr := decodeAppBaseData(data, &out)
 		if parseErr == nil {
