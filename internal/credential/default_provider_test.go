@@ -119,13 +119,13 @@ func TestDefaultTokenProviderSharesRefreshAndCachesDefensiveCopies(t *testing.T)
 	credentials := NewCredentialProvider(nil, account, provider, nil)
 	for range 2 {
 		// The Helper can replace the initial token before the request reaches OpenAPI.
-		next, err := credentials.ReissueToken(context.Background(), cached, auth.AccessTokenHash(refreshed.Token))
+		next, err := credentials.ReissueToken(context.Background(), cached, Reissue{RejectedTokenHash: auth.AccessTokenHash(refreshed.Token)})
 		if err != nil || next == nil || next.Token != "token-3" || calls.Load() != 3 || lookups.Load() != 3 {
 			t.Fatalf("challenge result = (%+v, %v), grants=%d, Terminal queries=%d", next, err, calls.Load(), lookups.Load())
 		}
 	}
 	external := &TokenResult{Token: "external-token", Source: core.CredentialSourceEnv}
-	if next, err := credentials.ReissueToken(context.Background(), external, auth.AccessTokenHash(external.Token)); err != nil || next != nil || calls.Load() != 3 {
+	if next, err := credentials.ReissueToken(context.Background(), external, Reissue{RejectedTokenHash: auth.AccessTokenHash(external.Token)}); err != nil || next != nil || calls.Load() != 3 {
 		t.Fatalf("external grant reissued: (%+v, %v), grants=%d", next, err, calls.Load())
 	}
 }

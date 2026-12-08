@@ -72,12 +72,12 @@ func TestConfigInitNewDefaultsToClientSecret(t *testing.T) {
 	rt := &fakeRT{}
 	f, _ := fakeFactory(t, rt)
 	queries := 0
-	f.QueryTerminalConfig = func(_ context.Context, _ *http.Client, brand core.LarkBrand, ca larkauth.ClientAuth) (larkauth.ProofProviderConfigList, error) {
+	f.QueryTerminalConfig = func(_ context.Context, _ *http.Client, brand core.LarkBrand, ca larkauth.ClientAuth) (larkauth.TerminalPolicy, error) {
 		queries++
 		if brand != core.BrandFeishu || ca.AppID != "cli_test" || ca.AppSecret != "test-secret" || ca.AssertionProvider != nil {
 			t.Fatal("Terminal lookup did not use the registered app secret")
 		}
-		return larkauth.ProofProviderConfigList{}, nil
+		return larkauth.NewTerminalPolicy(), nil
 	}
 	cmd := NewCmdConfigInit(f, nil)
 	cmd.SetArgs([]string{"--new"})
@@ -117,8 +117,15 @@ func registrationTokenTransport(t *testing.T, appID string) *fakeRT {
 	}}
 }
 
-func unexpectedTerminalLookup(context.Context, *http.Client, core.LarkBrand, larkauth.ClientAuth) (larkauth.ProofProviderConfigList, error) {
-	return nil, errors.New("unexpected Terminal configuration lookup for private_key_jwt")
+func expectPrivateKeyJWTTerminalLookup(t *testing.T, wantAppID string, queries *int) larkauth.TerminalConfigQuery {
+	t.Helper()
+	return func(_ context.Context, _ *http.Client, brand core.LarkBrand, ca larkauth.ClientAuth) (larkauth.TerminalPolicy, error) {
+		*queries++
+		if brand != core.BrandFeishu || ca.AppID != wantAppID || ca.AppSecret != "" || ca.AssertionProvider == nil {
+			t.Fatalf("Terminal lookup for private_key_jwt got brand=%q appID=%q hasSecret=%v provider=%v", brand, ca.AppID, ca.AppSecret != "", ca.AssertionProvider)
+		}
+		return larkauth.NewTerminalPolicy(), nil
+	}
 }
 
 func TestConfigInitPrivateKeyJWTLocalKeyPairRegistration(t *testing.T) {
@@ -142,7 +149,8 @@ func TestConfigInitPrivateKeyJWTLocalKeyPairRegistration(t *testing.T) {
 			signers := []keysigner.Signer{registeredSigner}
 			rt := registrationTokenTransport(t, "cli_test")
 			f, _ := fakeFactory(t, rt)
-			f.QueryTerminalConfig = unexpectedTerminalLookup
+			queries := 0
+			f.QueryTerminalConfig = expectPrivateKeyJWTTerminalLookup(t, "cli_test", &queries)
 			if tc.provider == keysigner.SoftwareSignerName {
 				signers = []keysigner.Signer{&probeTestSigner{ensureErr: keysigner.ErrUnavailable}, registeredSigner}
 			}
@@ -219,6 +227,9 @@ func TestConfigInitPrivateKeyJWTLocalKeyPairRegistration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if queries != 1 {
+				t.Fatalf("Terminal lookup calls = %d, want 1", queries)
+			}
 			if !slices.Equal(actions, []string{"init", "begin", "poll"}) || rt.tatCalls != 1 || rt.probeCalls != 0 {
 				t.Fatalf("actions=%v, TAT calls=%d, probe calls=%d", actions, rt.tatCalls, rt.probeCalls)
 			}
@@ -280,7 +291,8 @@ func TestConfigInitPrivateKeyFileSelectsPrivateKeyJWTLocalKeyPair(t *testing.T) 
 			path, keyPEM := writeTestPrivateKey(t, key)
 			rt := registrationTokenTransport(t, "cli_file")
 			f, _ := fakeFactory(t, rt)
-			f.QueryTerminalConfig = unexpectedTerminalLookup
+			queries := 0
+			f.QueryTerminalConfig = expectPrivateKeyJWTTerminalLookup(t, "cli_file", &queries)
 			out := new(bytes.Buffer)
 			f.IOStreams.Out = out
 			cmd := NewCmdConfigInit(f, func(opts *ConfigInitOptions) error {
@@ -300,8 +312,8 @@ func TestConfigInitPrivateKeyFileSelectsPrivateKeyJWTLocalKeyPair(t *testing.T) 
 			if err := cmd.Execute(); err != nil {
 				t.Fatal(err)
 			}
-			if rt.tatCalls != 1 {
-				t.Fatalf("token calls = %d, want 1", rt.tatCalls)
+			if queries != 1 || rt.tatCalls != 1 {
+				t.Fatalf("Terminal lookup calls = %d, token calls = %d, want 1 each", queries, rt.tatCalls)
 			}
 			saved, err := core.LoadMultiAppConfig()
 			if err != nil {
@@ -321,7 +333,7 @@ func TestConfigInitPrivateKeyFileSelectsPrivateKeyJWTLocalKeyPair(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := runProbe(context.Background(), f, larkauth.ClientAuthFromConfig(cfg, signer), cfg.Brand, nil); err != nil {
+			if _, err := runProbe(context.Background(), f, larkauth.ClientAuthFromConfig(cfg, signer), cfg.Brand, larkauth.TerminalPolicy{}); err != nil {
 				t.Fatal(err)
 			}
 			if rt.tatCalls != 2 {

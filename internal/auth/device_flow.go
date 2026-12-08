@@ -28,12 +28,12 @@ import (
 
 // DeviceFlow carries the app credentials and proof policy for a device login.
 type DeviceFlow struct {
-	HTTPClient           *http.Client
-	ClientAuth           ClientAuth
-	Brand                core.LarkBrand
-	DPoPMode             core.DPoPMode
-	ProofProviderConfigs ProofProviderConfigList
-	ErrOut               io.Writer
+	HTTPClient *http.Client
+	ClientAuth ClientAuth
+	Brand      core.LarkBrand
+	DPoPMode   core.DPoPMode
+	Policy     TerminalPolicy
+	ErrOut     io.Writer
 
 	keyStore *dpop.KeyStore
 }
@@ -49,7 +49,7 @@ type DeviceAuthResponse struct {
 	ProofProvider           string `json:"-"` // Selected locally for polling this device code.
 	AuthHelperEndpoint      string `json:"-"`
 	// Only this invocation's grant carries the policy re-queried during authorization.
-	refreshedProviders ProofProviderConfigList
+	refreshedPolicy TerminalPolicy
 }
 
 // DeviceFlowTokenData contains the token data from a successful device flow.
@@ -105,7 +105,7 @@ func (f DeviceFlow) Authorize(ctx context.Context, scope string) (*DeviceAuthRes
 		return err
 	})
 	if grant != nil {
-		grant.refreshedProviders = refreshed
+		grant.refreshedPolicy = refreshed
 	}
 	return grant, err
 }
@@ -116,7 +116,7 @@ func (f DeviceFlow) PollToken(ctx context.Context, grant DeviceAuthResponse) (*D
 	_, err := f.tryProviders(ctx, grant, func(p ProofProviderConfig) error {
 		var err error
 		result, err = f.pollWithProvider(ctx, grant, p)
-		if err == nil && result != nil && errors.Is(result.Err, dpop.ErrProofUnavailable) {
+		if err == nil && result != nil && dpop.GrantStageOf(result.Err) == dpop.GrantProviderUnavailable {
 			return result.Err
 		}
 		return err
@@ -124,33 +124,34 @@ func (f DeviceFlow) PollToken(ctx context.Context, grant DeviceAuthResponse) (*D
 	return result, err
 }
 
-func (f DeviceFlow) tryProviders(ctx context.Context, grant DeviceAuthResponse, attempt func(ProofProviderConfig) error) (ProofProviderConfigList, error) {
-	providers := f.ProofProviderConfigs
-	if grant.refreshedProviders != nil {
-		providers = grant.refreshedProviders
+func (f DeviceFlow) tryProviders(ctx context.Context, grant DeviceAuthResponse, attempt func(ProofProviderConfig) error) (TerminalPolicy, error) {
+	policy := f.Policy
+	if grant.refreshedPolicy.Known() {
+		policy = grant.refreshedPolicy
 	}
 	if grant.ProofProvider == dpop.AuthHelperProviderName {
-		p, err := providers.boundAuthHelper(grant.AuthHelperEndpoint)
+		p, err := policy.boundAuthHelper(grant.AuthHelperEndpoint)
 		if err != nil {
-			return nil, err
+			return TerminalPolicy{}, err
 		}
-		return nil, attempt(p)
+		return TerminalPolicy{}, attempt(p)
 	}
 	if grant.ProofProvider == dpop.DeviceCertProviderName {
-		matched := slices.DeleteFunc(slices.Clone(providers), func(p ProofProviderConfig) bool {
+		candidates := policy.Candidates()
+		matched := slices.DeleteFunc(slices.Clone(candidates), func(p ProofProviderConfig) bool {
 			return p.Name != dpop.DeviceCertProviderName
 		})
-		return nil, matched.Try(ctx, dpop.DeviceCertProviderName, len(providers) > 0, f.ErrOut, nil, attempt)
+		return TerminalPolicy{}, NewTerminalPolicy(matched...).Grant(ctx, dpop.DeviceCertProviderName, len(candidates) > 0, f.ErrOut, nil, attempt)
 	}
 	if grant.DeviceCode != "" && grant.ProofProvider == "" {
-		return nil, attempt(ProofProviderConfig{})
+		return TerminalPolicy{}, attempt(ProofProviderConfig{})
 	}
-	preferred, err := providers.Preferred(f.Brand, f.ClientAuth.AppID)
+	preferred, err := policy.Preferred(f.Brand, f.ClientAuth.AppID)
 	if err != nil {
-		return nil, err
+		return TerminalPolicy{}, err
 	}
-	var refreshed ProofProviderConfigList
-	err = providers.Try(ctx, preferred, preferred != "", f.ErrOut, func(failure error) (ProofProviderConfigList, error) {
+	var refreshed TerminalPolicy
+	err = policy.Grant(ctx, preferred, preferred != "", f.ErrOut, func(failure error) (TerminalPolicy, error) {
 		var queryErr error
 		refreshed, queryErr = RequeryAfterHelperFailure(ctx, f.HTTPClient, f.Brand, f.ClientAuth, failure, f.ErrOut)
 		return refreshed, queryErr
@@ -162,10 +163,7 @@ func (f DeviceFlow) authorizeWithProvider(ctx context.Context, scope string, p P
 	httpClient := f.HTTPClient
 	if p.Name == dpop.DeviceCertProviderName {
 		if _, err := dpop.NewDeviceCertProvider(p.DeviceCertSelector).RestoreDPoPKey(ctx, ""); err != nil {
-			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
-				"could not obtain the enterprise device certificate: %v", err).
-				WithCause(errors.Join(dpop.ErrProofUnavailable, err)).
-				WithHint("%s", dpop.DeviceCertUnavailableHint)
+			return nil, err
 		}
 	}
 	ca := f.ClientAuth.WithProofProvider(p)
@@ -184,13 +182,15 @@ func (f DeviceFlow) authorizeWithProvider(ctx context.Context, scope string, p P
 	form.Set("scope", scope)
 	if helper, ok := ca.AssertionProvider.(*AuthHelperAssertionProvider); ok {
 		pair, err := helper.CreateASIAndDPoP(ctx, authhelper.TokenRequest{
-			DPoPRequest:    authhelper.DPoPRequest{Identity: authhelper.Identity{ClientID: ca.AppID, CredentialType: extcred.TokenTypeUAT}, HTM: http.MethodPost, HTU: endpoints.DeviceAuthorization},
+			Identity:       authhelper.Identity{ClientID: ca.AppID, CredentialType: extcred.TokenTypeUAT},
+			HTM:            http.MethodPost,
+			HTU:            endpoints.DeviceAuthorization,
 			TokenOperation: string(dpop.TokenAcquire),
 		})
 		if err != nil {
 			proofErr := authhelper.ProofError(errs.SubtypeClientAssertionFailed, err)
 			if errors.Is(err, authhelper.ErrEndpointUnavailable) {
-				return nil, errors.Join(proofErr, dpop.ErrProofUnavailable)
+				return nil, dpop.ProviderUnavailable(proofErr)
 			}
 			return nil, proofErr
 		}
@@ -280,7 +280,7 @@ func (f DeviceFlow) pollWithProvider(ctx context.Context, grant DeviceAuthRespon
 	}
 	requestSent := false
 	var key *dpop.Key
-	proofProvider, err := provider.ResolveDPoPProvider(f.keyStore, f.ClientAuth.AppID, extcred.TokenTypeUAT)
+	proofProvider, err := resolveDPoPProvider(provider, f.keyStore, f.ClientAuth.AppID, extcred.TokenTypeUAT)
 	if err != nil {
 		return nil, err
 	}
@@ -297,14 +297,9 @@ func (f DeviceFlow) pollWithProvider(ctx context.Context, grant DeviceAuthRespon
 			Err:     err,
 		}
 	} else if key, _, err = proofProvider.GenerateDPoPKey(ctx, ""); err != nil {
-		if provider.Name == dpop.AuthHelperProviderName {
+		// Enterprise providers classify their own failures.
+		if dpop.IsEnterpriseProvider(provider.Name) {
 			return nil, err
-		}
-		if provider.Name == dpop.DeviceCertProviderName {
-			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
-				"could not obtain the enterprise device certificate: %v", err).
-				WithCause(errors.Join(err, dpop.ErrProofUnavailable)).
-				WithHint("%s", dpop.DeviceCertUnavailableHint)
 		}
 		result = &DeviceFlowResult{OK: false, Error: deviceFlowErrorDPoPKeyGenerationFailed, Message: "failed to generate DPoP key", Err: errs.NewAuthenticationError(
 			errs.SubtypeDPoPProofFailed, "failed to generate DPoP key: %v", err).WithCause(err)}
@@ -436,7 +431,7 @@ func (f DeviceFlow) pollTokenEndpoint(ctx context.Context, grant DeviceAuthRespo
 			req, proofErr = PrepareFormTokenRequest(req, proofKey, form, paired)
 			if proofErr != nil {
 				if requestSent != nil && *requestSent {
-					proofErr = errors.Join(proofErr, ErrGrantAttempted)
+					proofErr = dpop.MarkGrantSent(proofErr)
 				}
 				if paired {
 					return nil, proofErr
@@ -454,7 +449,7 @@ func (f DeviceFlow) pollTokenEndpoint(ctx context.Context, grant DeviceAuthRespo
 		if err != nil {
 			invalidProofs = 0
 			if errors.Is(err, authhelper.ErrProofFailed) {
-				return nil, errors.Join(err, ErrGrantAttempted)
+				return nil, dpop.MarkGrantSent(err)
 			}
 			if problem, ok := errs.ProblemOf(err); ok && problem.Category == errs.CategoryPolicy {
 				return nil, err

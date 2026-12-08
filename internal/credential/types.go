@@ -165,16 +165,13 @@ func (r *TokenResult) replaces(rejectedTokenHash string) bool {
 	return r != nil && r.Token != "" && auth.AccessTokenHash(r.Token) != rejectedTokenHash && (r.DPoP == nil || r.DPoP.Token == r.Token)
 }
 
-type clientAssertionProviderContextKey struct{}
-
-// WithClientAssertionProvider records the TAT's assertion signer for request diagnostics.
-func WithClientAssertionProvider(ctx context.Context, provider string) context.Context {
-	return context.WithValue(ctx, clientAssertionProviderContextKey{}, provider)
-}
-
-func ClientAssertionProviderFromContext(ctx context.Context) string {
-	provider, _ := ctx.Value(clientAssertionProviderContextKey{}).(string)
-	return provider
+// Reissue says why a local grant must be renewed for a resource request.
+type Reissue struct {
+	// RejectedTokenHash identifies the token the resource request could not use.
+	RejectedTokenHash string
+	// HelperFailure is set when the token's Auth-Helper became unreachable before
+	// the request was sent. Otherwise OpenAPI challenged the token on the wire.
+	HelperFailure error
 }
 
 // IdentityHint is credential-layer guidance for resolving the effective identity.

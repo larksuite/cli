@@ -24,6 +24,7 @@ import (
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/errclass"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
 
 type tatResponse struct {
@@ -73,16 +74,16 @@ type tatDPoPAttempt struct {
 // credential rejection.
 //
 // The caller owns the context timeout.
-func FetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca auth.ClientAuth, mode core.DPoPMode, candidates auth.ProofProviderConfigList, preferred string, warnings io.Writer) (*FetchedToken, error) {
+func FetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca auth.ClientAuth, mode core.DPoPMode, policy auth.TerminalPolicy, preferred string, warnings io.Writer) (*FetchedToken, error) {
 	if preferred == "" {
 		var err error
-		preferred, err = candidates.Preferred(brand, ca.AppID)
+		preferred, err = policy.Preferred(brand, ca.AppID)
 		if err != nil {
 			return nil, err
 		}
 	}
 	var token *FetchedToken
-	err := candidates.Try(ctx, preferred, preferred != "", warnings, func(err error) (auth.ProofProviderConfigList, error) {
+	err := policy.Grant(ctx, preferred, preferred != "", warnings, func(err error) (auth.TerminalPolicy, error) {
 		return auth.RequeryAfterHelperFailure(ctx, httpClient, brand, ca, err, warnings)
 	}, func(provider auth.ProofProviderConfig) error {
 		return auth.WithTATIssuanceLock(ctx, ca.AppID, func() error {
@@ -144,24 +145,17 @@ func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand
 		if keyStore == nil {
 			keyStore = dpop.NewKeyStore(nil)
 		}
-		proofProvider, err := provider.ResolveDPoPProvider(keyStore, ca.AppID, extcred.TokenTypeTAT)
+		proofProvider, err := dpop.NewProvider(provider, keyStore, authhelper.Identity{ClientID: ca.AppID, CredentialType: extcred.TokenTypeTAT})
 		if err != nil {
 			return nil, err
 		}
 		proofKey, createdKey, err = proofProvider.GenerateDPoPKey(ctx, tatDPoPKeyID(brand, ca.AppID))
 		if err != nil {
 			attempt.localFailure = true
-			if provider.Name == dpop.AuthHelperProviderName {
+			// Enterprise providers classify their own failures.
+			if dpop.IsEnterpriseProvider(provider.Name) || ctx.Err() != nil ||
+				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
-			}
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, err
-			}
-			if provider.Name == dpop.DeviceCertProviderName {
-				return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
-					"could not obtain the enterprise device certificate: %v", err).
-					WithCause(errors.Join(err, dpop.ErrProofUnavailable)).
-					WithHint("%s", dpop.DeviceCertUnavailableHint)
 			}
 			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 				"failed to prepare replaceable DPoP key: %v", err).
@@ -194,9 +188,9 @@ func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand
 		invalidProofsLeft = 3
 	}
 	result, retErr = requestTAT(ctx, httpClient, brand, ca, proofKey, &attempt, false, invalidProofsLeft)
-	if attempt.requestSent && errors.Is(retErr, dpop.ErrProofUnavailable) {
+	if attempt.requestSent && dpop.GrantStageOf(retErr) == dpop.GrantProviderUnavailable {
 		// The Token Endpoint has already seen this grant, including during clock recovery.
-		return nil, errors.Join(retErr, auth.ErrGrantAttempted)
+		return nil, dpop.MarkGrantSent(retErr)
 	}
 	if retErr == nil && result != nil {
 		result.clockSyncErr = clockSyncErr

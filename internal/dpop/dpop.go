@@ -321,9 +321,7 @@ type Binding struct {
 	KeyID               string
 	JKT                 string
 	KeyStoreSecureLevel keysigner.SecurityLevel
-	// RecoverToken replaces an unavailable Helper grant and returns the context for its request.
-	RecoverToken func(ctx context.Context, cause error) (token string, binding *Binding, requestCtx context.Context, err error) `json:"-"`
-	key          *Key
+	key                 *Key
 }
 
 func NewBinding(token string, key *Key) (*Binding, error) {

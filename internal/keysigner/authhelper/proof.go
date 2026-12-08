@@ -21,21 +21,20 @@ type Identity struct {
 	CredentialType extcred.TokenType `json:"credential_type"`
 }
 
-type DPoPRequest struct {
-	Identity
-	HTM   string `json:"htm"`
-	HTU   string `json:"htu"`
-	KID   string `json:"kid,omitempty"`
-	Nonce string `json:"nonce,omitempty"`
-}
-
 type TokenRequest struct {
-	DPoPRequest
+	Identity
+	HTM            string `json:"htm"`
+	HTU            string `json:"htu"`
+	Nonce          string `json:"nonce,omitempty"`
 	TokenOperation string `json:"token_operation"` // acquire or refresh
 }
 
 type ResourceRequest struct {
-	DPoPRequest
+	Identity
+	HTM         string `json:"htm"`
+	HTU         string `json:"htu"`
+	KID         string `json:"kid,omitempty"`
+	Nonce       string `json:"nonce,omitempty"`
 	AccessToken string `json:"-"`
 }
 
@@ -51,9 +50,10 @@ type createDPoPProofParams struct {
 }
 
 type DPoPBinding struct {
-	ClientID string `json:"client_id"`
-	KID      string `json:"kid"`
-	JKT      string `json:"jkt"`
+	ClientID  string `json:"client_id"`
+	KID       string `json:"kid"`
+	JKT       string `json:"jkt"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
 }
 
 type DPoPProof struct {
@@ -69,9 +69,11 @@ type TokenProofs struct {
 }
 
 func (c IPCClient) CreateASIAndDPoP(ctx context.Context, req TokenRequest) (*TokenProofs, error) {
-	if err := req.normalize(); err != nil {
+	htu, err := normalizeProofRequest(req.Identity, req.HTM, req.HTU)
+	if err != nil {
 		return nil, err
 	}
+	req.HTU = htu
 	if req.TokenOperation != "acquire" && !(req.CredentialType == extcred.TokenTypeUAT && req.TokenOperation == "refresh") {
 		return nil, errors.New("auth-helper token_operation must be acquire or a UAT refresh")
 	}
@@ -83,16 +85,18 @@ func (c IPCClient) CreateASIAndDPoP(ctx context.Context, req TokenRequest) (*Tok
 	if !isCompactJWS(proofs.ASIToken) || proofs.ASIExpiresAt <= 0 {
 		return nil, fmt.Errorf("%w: invalid ASI token or expiry", ErrProtocol)
 	}
-	if err := proofs.DPoPProof.validate(req.DPoPRequest); err != nil {
+	if err := proofs.DPoPProof.validate(req.ClientID, ""); err != nil {
 		return nil, err
 	}
 	return &proofs, nil
 }
 
 func (c IPCClient) CreateDPoPProof(ctx context.Context, req ResourceRequest) (*DPoPProof, error) {
-	if err := req.normalize(); err != nil {
+	htu, err := normalizeProofRequest(req.Identity, req.HTM, req.HTU)
+	if err != nil {
 		return nil, err
 	}
+	req.HTU = htu
 	if req.AccessToken == "" {
 		return nil, errors.New("auth-helper resource request requires an access token")
 	}
@@ -106,7 +110,7 @@ func (c IPCClient) CreateDPoPProof(ctx context.Context, req ResourceRequest) (*D
 	if err := c.call(ctx, "create_dpop_proof", params, &proof); err != nil {
 		return nil, err
 	}
-	if err := proof.validate(req.DPoPRequest); err != nil {
+	if err := proof.validate(req.ClientID, req.KID); err != nil {
 		return nil, err
 	}
 	return &proof, nil
@@ -119,27 +123,26 @@ func (id Identity) validate() error {
 	return nil
 }
 
-func (req *DPoPRequest) normalize() error {
-	if err := req.Identity.validate(); err != nil {
-		return err
+func normalizeProofRequest(id Identity, htm, rawHTU string) (string, error) {
+	if err := id.validate(); err != nil {
+		return "", err
 	}
-	if req.HTM == "" {
-		return errors.New("auth-helper requires an HTTP method")
+	if htm == "" {
+		return "", errors.New("auth-helper requires an HTTP method")
 	}
-	htu, err := keysigner.NormalizeHTU(req.HTU)
+	htu, err := keysigner.NormalizeHTU(rawHTU)
 	if err != nil || !strings.HasPrefix(htu, "https://") {
-		return errors.New("auth-helper requires an absolute HTTPS request URL")
+		return "", errors.New("auth-helper requires an absolute HTTPS request URL")
 	}
-	req.HTU = htu
-	return nil
+	return htu, nil
 }
 
-func (p DPoPProof) validate(req DPoPRequest) error {
+func (p DPoPProof) validate(clientID, expectedKID string) error {
 	if !isCompactJWS(p.Proof) || p.ExpiresAt <= 0 {
 		return fmt.Errorf("%w: invalid DPoP proof or expiry", ErrProtocol)
 	}
-	if p.Binding.ClientID != req.ClientID || p.Binding.JKT == "" || p.Binding.KID == "" ||
-		(req.KID != "" && p.Binding.KID != req.KID) {
+	if p.Binding.ClientID != clientID || p.Binding.JKT == "" || p.Binding.KID == "" ||
+		p.Binding.ExpiresAt < 0 || (expectedKID != "" && p.Binding.KID != expectedKID) {
 		return fmt.Errorf("%w: invalid DPoP binding", ErrProtocol)
 	}
 	protected, _, _ := strings.Cut(p.Proof, ".")

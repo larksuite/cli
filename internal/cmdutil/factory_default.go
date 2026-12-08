@@ -156,7 +156,6 @@ func safeRedirectPolicy(req *http.Request, via []*http.Request) error {
 		req.Header.Del(dpop.ProofHeader)
 		ctx := dpop.WithBinding(req.Context(), nil)
 		ctx = dpop.WithTokenEndpointKey(ctx, nil)
-		ctx = credential.WithClientAssertionProvider(ctx, "")
 		*req = *req.WithContext(ctx)
 		req.Header.Del("X-Lark-MCP-UAT")
 		req.Header.Del("X-Lark-MCP-TAT")

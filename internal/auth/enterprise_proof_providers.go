@@ -17,7 +17,6 @@ import (
 	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
-	"github.com/larksuite/cli/internal/keysigner"
 	"github.com/larksuite/cli/internal/keysigner/authhelper"
 	"github.com/larksuite/cli/internal/recovery"
 )
@@ -26,11 +25,7 @@ import (
 type ProofProviderConfigList []ProofProviderConfig
 
 // ProofProviderConfig selects the DPoP signer and, for Auth-Helper, the client assertion signer.
-type ProofProviderConfig struct {
-	Name               string
-	DeviceCertSelector keysigner.DeviceCertSelector
-	AuthHelper         authhelper.IPCClient
-}
+type ProofProviderConfig = dpop.ProviderConfig
 
 func (c ClientAuth) WithProofProvider(p ProofProviderConfig) ClientAuth {
 	if p.Name == dpop.AuthHelperProviderName {
@@ -39,65 +34,56 @@ func (c ClientAuth) WithProofProvider(p ProofProviderConfig) ClientAuth {
 	return c
 }
 
-// ResolveDPoPProvider binds the selected signer to the grant. The zero value uses the local key store.
-func (p ProofProviderConfig) ResolveDPoPProvider(store *dpop.KeyStore, clientID string, credentialType extcred.TokenType) (dpop.DPoPProofProvider, error) {
-	switch p.Name {
-	case "", dpop.LocalKeyProviderName:
-		return dpop.NewLocalKeyProvider(store), nil
-	case dpop.AuthHelperProviderName:
-		return dpop.NewAuthHelperProvider(p.AuthHelper, authhelper.Identity{ClientID: clientID, CredentialType: credentialType}), nil
-	case dpop.DeviceCertProviderName:
-		return dpop.NewDeviceCertProvider(p.DeviceCertSelector), nil
-	default:
-		return nil, errs.NewConfigError(errs.SubtypeInvalidConfig, "%s: %q", dpop.ErrUnknownProofProvider, p.Name).WithCause(dpop.ErrUnknownProofProvider)
-	}
+// resolveDPoPProvider binds the selected signer to a grant for clientID.
+func resolveDPoPProvider(p ProofProviderConfig, store *dpop.KeyStore, clientID string, credentialType extcred.TokenType) (dpop.DPoPProofProvider, error) {
+	return dpop.NewProvider(p, store, authhelper.Identity{ClientID: clientID, CredentialType: credentialType})
 }
 
-// ErrGrantAttempted prevents retrying a grant with another provider after an OAuth request.
-var ErrGrantAttempted = errors.New("token grant was already attempted")
-
-// RequeryAfterHelperFailure selects a replacement grant from the latest Terminal policy.
-// An empty list allows ordinary authentication. A skipped lookup does not.
-func RequeryAfterHelperFailure(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca ClientAuth, failure error, warnings io.Writer) (ProofProviderConfigList, error) {
+// RequeryAfterHelperFailure selects a replacement grant from the latest Terminal policy
+// after the bound Helper became unreachable before any grant was sent. A disabled
+// policy allows ordinary authentication; a policy without a device certificate
+// returns the Helper failure.
+func RequeryAfterHelperFailure(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca ClientAuth, failure error, warnings io.Writer) (TerminalPolicy, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return TerminalPolicy{}, err
 	}
-	if !errors.Is(failure, authhelper.ErrEndpointUnavailable) || errors.Is(failure, ErrGrantAttempted) {
-		return nil, failure
+	if !errors.Is(failure, authhelper.ErrEndpointUnavailable) || dpop.GrantStageOf(failure) == dpop.GrantSent {
+		return TerminalPolicy{}, failure
 	}
-	providers, err := FetchTerminalConfig(ctx, httpClient, brand, ca)
+	policy, err := FetchTerminalConfig(ctx, httpClient, brand, ca)
 	if p, ok := errs.ProblemOf(err); ok && p.Category == errs.CategoryInternal && p.Subtype == errs.SubtypeInvalidResponse {
 		// A malformed policy cannot replace the bound Helper; report the Helper failure.
 		if warnings != nil {
 			fmt.Fprintf(warnings, "[lark-cli] [WARN] %s\n", p.Message)
 		}
-		return nil, failure
+		return TerminalPolicy{}, failure
 	}
-	if err != nil {
-		return nil, err
+	if err != nil || policy.Disabled() {
+		return policy, err
 	}
-	if providers != nil && len(providers) == 0 {
-		return providers, nil
-	}
-	alternatives := slices.DeleteFunc(providers, func(p ProofProviderConfig) bool { return p.Name != dpop.DeviceCertProviderName })
+	alternatives := slices.DeleteFunc(policy.Candidates(), func(p ProofProviderConfig) bool { return p.Name != dpop.DeviceCertProviderName })
 	if len(alternatives) == 0 {
-		return nil, failure
+		return TerminalPolicy{}, failure
 	}
-	return alternatives, nil
+	return NewTerminalPolicy(alternatives...), nil
 }
 
-func (c ProofProviderConfigList) boundAuthHelper(endpoint string) (ProofProviderConfig, error) {
-	for _, p := range c {
-		if p.Name == dpop.AuthHelperProviderName && authhelper.SameEndpoint(p.AuthHelper.Endpoint, endpoint) {
-			return p, nil
+// helperEndpointMissing reports a Terminal Auth-Helper candidate without an IPC
+// endpoint for this platform.
+func helperEndpointMissing() *errs.AuthenticationError {
+	return errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed, "Auth-Helper has no IPC endpoint for this platform").
+		WithCause(errors.Join(authhelper.ErrProofFailed, errors.New("missing Auth-Helper endpoint"))).
+		WithHint("Auth-Helper has no IPC endpoint configured for this platform in Terminal; use a supported platform or contact your administrator")
+}
+
+func (p TerminalPolicy) boundAuthHelper(endpoint string) (ProofProviderConfig, error) {
+	for _, c := range p.candidates {
+		if c.Name == dpop.AuthHelperProviderName && authhelper.SameEndpoint(c.AuthHelper.Endpoint, endpoint) {
+			return c, nil
 		}
 	}
 	if endpoint == "" {
-		err := authhelper.ProofError(errs.SubtypeDPoPProofFailed, errors.New("Auth-Helper has no IPC endpoint for this platform"))
-		if problem, ok := errs.ProblemOf(err); ok {
-			problem.Hint = "Auth-Helper has no IPC endpoint configured for this platform in Terminal; use a supported platform or contact your administrator"
-		}
-		return ProofProviderConfig{}, err
+		return ProofProviderConfig{}, helperEndpointMissing()
 	}
 	return ProofProviderConfig{}, recovery.Attach(
 		authhelper.ProofError(errs.SubtypeDPoPProofFailed, errors.New("the bound Auth-Helper endpoint is missing from the current Terminal configuration")),
@@ -105,58 +91,76 @@ func (c ProofProviderConfigList) boundAuthHelper(endpoint string) (ProofProvider
 	)
 }
 
-// RestoreBinding tries only candidates for the provider recorded on this UAT.
-// When c is nil (no Terminal lookup was performed for this call), it restores
-// directly from the provider parameters persisted on stored.
-func (c ProofProviderConfigList) RestoreBinding(ctx context.Context, stored *StoredUAToken, store *dpop.KeyStore) (*dpop.Binding, error) {
-	if c == nil && stored != nil && stored.TokenType == StoredTokenTypeDPoP {
-		if p, ok := stored.storedProofProviderConfig(); ok {
-			return stored.restoreDPoPBinding(ctx, store, p)
+// bindingConfigs resolves the configurations that may restore a stored binding,
+// in the single order every caller uses. The stored record owns the binding
+// identity (provider and Auth-Helper endpoint). A Terminal policy consulted for
+// this operation must permit that identity and supplies the current operational
+// parameters (Helper timeouts, certificate selectors); without one, the stored
+// parameters are used. Callers persist the parameters they use, so the record
+// follows the latest policy.
+func (p TerminalPolicy) bindingConfigs(stored *StoredUAToken) ([]ProofProviderConfig, error) {
+	if !p.Known() {
+		if c, ok := stored.storedProofProviderConfig(); ok {
+			return []ProofProviderConfig{c}, nil
 		}
 	}
-	if stored != nil && stored.TokenType == StoredTokenTypeDPoP && stored.DPoPProvider == dpop.AuthHelperProviderName {
-		p, err := c.boundAuthHelper(stored.AuthHelperEndpoint)
+	switch stored.DPoPProvider {
+	case dpop.AuthHelperProviderName:
+		c, err := p.boundAuthHelper(stored.AuthHelperEndpoint)
 		if err != nil {
 			return nil, err
 		}
-		return stored.restoreDPoPBinding(ctx, store, p)
-	}
-	var last error
-	for _, p := range c {
-		if p.Name != stored.DPoPProvider {
-			continue
+		return []ProofProviderConfig{c}, nil
+	case dpop.DeviceCertProviderName:
+		var matching []ProofProviderConfig
+		for _, c := range p.candidates {
+			if c.Name == dpop.DeviceCertProviderName {
+				matching = append(matching, c)
+			}
 		}
-		binding, err := stored.restoreDPoPBinding(ctx, store, p)
+		if len(matching) > 0 {
+			return matching, nil
+		}
+	}
+	return []ProofProviderConfig{{Name: stored.DPoPProvider}}, nil
+}
+
+// RestoreBinding restores a stored DPoP binding with the first configuration
+// from bindingConfigs that can sign for it.
+func (p TerminalPolicy) RestoreBinding(ctx context.Context, stored *StoredUAToken, store *dpop.KeyStore) (*dpop.Binding, error) {
+	configs, err := p.bindingConfigs(stored)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range configs {
+		var binding *dpop.Binding
+		binding, err = stored.restoreDPoPBinding(ctx, store, c)
 		if err == nil || ctx.Err() != nil || errors.Is(err, dpop.ErrBindingMismatch) {
 			return binding, err
 		}
-		last = err
 	}
-	if last != nil {
-		return nil, last
-	}
-	return stored.restoreDPoPBinding(ctx, store, ProofProviderConfig{})
+	return nil, err
 }
 
-// Try uses the first candidate in Terminal policy order that can produce the requested proof.
-// Only failures before the OAuth request was sent may move the grant to another provider.
-func (c ProofProviderConfigList) Try(ctx context.Context, preferred string, required bool, warnings io.Writer, requery func(error) (ProofProviderConfigList, error), attempt func(ProofProviderConfig) error) error {
+// Grant uses the first candidate in Terminal policy order that can produce the
+// requested proof. Only a dpop.GrantProviderUnavailable failure moves the grant
+// to another provider. Without a usable candidate, required stops; otherwise the
+// grant falls back once to ordinary application authentication.
+func (p TerminalPolicy) Grant(ctx context.Context, preferred string, required bool, warnings io.Writer, requery func(error) (TerminalPolicy, error), attempt func(ProofProviderConfig) error) error {
 	var last, helperUnavailable error
-	for _, p := range c {
+	for _, c := range p.candidates {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !dpop.IsEnterpriseProvider(p.Name) {
-			return errs.NewConfigError(errs.SubtypeInvalidConfig, "unknown enterprise proof provider %q", p.Name)
+		if !dpop.IsEnterpriseProvider(c.Name) {
+			return errs.NewConfigError(errs.SubtypeInvalidConfig, "unknown enterprise proof provider %q", c.Name)
 		}
-		if p.Name == dpop.AuthHelperProviderName && p.AuthHelper.Endpoint == "" {
-			last = errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed, "Auth-Helper has no IPC endpoint for this platform").
-				WithCause(dpop.ErrProofUnavailable).
-				WithHint("Auth-Helper has no IPC endpoint configured for this platform in Terminal; use a supported platform or contact your administrator")
+		if c.Name == dpop.AuthHelperProviderName && c.AuthHelper.Endpoint == "" {
+			last = dpop.ProviderUnavailable(helperEndpointMissing())
 			continue
 		}
-		err := attempt(p)
-		if !errors.Is(err, dpop.ErrProofUnavailable) || errors.Is(err, ErrGrantAttempted) || errors.Is(err, dpop.ErrBindingMismatch) || ctx.Err() != nil {
+		err := attempt(c)
+		if dpop.GrantStageOf(err) != dpop.GrantProviderUnavailable || ctx.Err() != nil {
 			return err
 		}
 		if errors.Is(err, authhelper.ErrEndpointUnavailable) {
@@ -165,12 +169,12 @@ func (c ProofProviderConfigList) Try(ctx context.Context, preferred string, requ
 		last = err
 	}
 	if helperUnavailable != nil && preferred == dpop.AuthHelperProviderName && requery != nil &&
-		!slices.ContainsFunc(c, func(p ProofProviderConfig) bool { return p.Name == dpop.DeviceCertProviderName }) {
+		!slices.ContainsFunc(p.candidates, func(c ProofProviderConfig) bool { return c.Name == dpop.DeviceCertProviderName }) {
 		alternatives, queryErr := requery(helperUnavailable)
 		if queryErr != nil {
 			return queryErr
 		}
-		return alternatives.Try(ctx, "", len(alternatives) > 0, warnings, nil, attempt)
+		return alternatives.Grant(ctx, "", !alternatives.Disabled(), warnings, nil, attempt)
 	}
 	if helperUnavailable != nil {
 		last = helperUnavailable
@@ -212,10 +216,10 @@ func enterpriseUnavailableSummary(err error) string {
 	return err.Error()
 }
 
-// Only the successfully used method is cached. Endpoints and selectors come from the current policy.
-func (c ProofProviderConfigList) Preferred(brand core.LarkBrand, appID string) (string, error) {
-	// An empty server policy explicitly allows ordinary application authentication.
-	if len(c) == 0 {
+// Preferred returns the app's last successful enterprise proof method when the
+// policy still has enterprise candidates. Endpoints and selectors come from the policy.
+func (p TerminalPolicy) Preferred(brand core.LarkBrand, appID string) (string, error) {
+	if len(p.candidates) == 0 {
 		return "", nil
 	}
 	config, err := core.LoadMultiAppConfig()
@@ -228,10 +232,20 @@ func (c ProofProviderConfigList) Preferred(brand core.LarkBrand, appID string) (
 	return config.PreferredProofProvider(brand, appID), nil
 }
 
-func RememberProofMethod(brand core.LarkBrand, appID, name string) error {
-	if !dpop.IsEnterpriseProvider(name) {
-		return nil
+// CommitProofMethod records the outcome of a successful grant: an enterprise
+// provider becomes the app's preference, and ordinary authentication under an
+// explicitly disabled policy clears it. Every other outcome leaves it untouched.
+func CommitProofMethod(brand core.LarkBrand, appID string, policy TerminalPolicy, provider string) error {
+	if dpop.IsEnterpriseProvider(provider) {
+		return rememberProofMethod(brand, appID, provider)
 	}
+	if policy.Disabled() {
+		return ClearProofMethod(brand, appID)
+	}
+	return nil
+}
+
+func rememberProofMethod(brand core.LarkBrand, appID, name string) error {
 	config, err := core.LoadMultiAppConfig()
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

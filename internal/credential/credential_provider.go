@@ -16,6 +16,7 @@ import (
 	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
 
 // DefaultAccountResolver is implemented by the default account provider.
@@ -33,7 +34,7 @@ type DefaultTokenResolver interface {
 }
 
 type tokenReissuer interface {
-	ReissueToken(ctx context.Context, original *TokenResult, rejectedTokenHash string) (*TokenResult, error)
+	ReissueToken(ctx context.Context, original *TokenResult, reason Reissue) (*TokenResult, error)
 }
 
 var (
@@ -361,19 +362,41 @@ func (p *CredentialProvider) ResolveToken(ctx context.Context, req TokenSpec) (*
 
 // ReissueToken obtains a replacement from the original local source. A nil result
 // with no error means the caller should return the resource's original challenge.
-func (p *CredentialProvider) ReissueToken(ctx context.Context, original *TokenResult, rejectedTokenHash string) (*TokenResult, error) {
+func (p *CredentialProvider) ReissueToken(ctx context.Context, original *TokenResult, reason Reissue) (*TokenResult, error) {
 	reissuer, ok := p.defaultToken.(tokenReissuer)
 	if !ok || original == nil || original.Source != core.CredentialSourceLocal {
 		return nil, nil
 	}
-	next, err := reissuer.ReissueToken(ctx, original, rejectedTokenHash)
+	next, err := reissuer.ReissueToken(ctx, original, reason)
 	if err != nil {
 		return nil, err
 	}
-	if !next.replaces(rejectedTokenHash) || next.Source != original.Source {
+	if !next.replaces(reason.RejectedTokenHash) || next.Source != original.Source {
 		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "replacement grant must return a new access token with its matching binding").WithCause(dpop.ErrBindingMismatch)
 	}
 	return next, nil
+}
+
+// RecoverResourceToken is the single recovery rule for a resource request that
+// could not use token. It reissues a local grant when the token's Auth-Helper
+// became unreachable before the request was sent, or when OpenAPI challenged the
+// token on the wire with code 21002. A nil result with no error means requestErr
+// is not recoverable and the caller should return it. The caller retries once.
+func (p *CredentialProvider) RecoverResourceToken(ctx context.Context, token *TokenResult, requestErr error) (*TokenResult, error) {
+	if token == nil || token.Source != core.CredentialSourceLocal {
+		return nil, nil
+	}
+	var reason Reissue
+	var policy *errs.SecurityPolicyError
+	switch {
+	case token.DPoP.Key().ProofProviderName() == dpop.AuthHelperProviderName && errors.Is(requestErr, authhelper.ErrEndpointUnavailable):
+		reason = Reissue{RejectedTokenHash: auth.AccessTokenHash(token.Token), HelperFailure: requestErr}
+	case errors.As(requestErr, &policy) && policy.Code == 21002 && policy.RejectedTokenHash != "":
+		reason = Reissue{RejectedTokenHash: policy.RejectedTokenHash}
+	default:
+		return nil, nil
+	}
+	return p.ReissueToken(ctx, token, reason)
 }
 
 // ActiveExtensionProviderName reports whether an extension provider is managing

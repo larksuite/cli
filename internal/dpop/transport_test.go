@@ -123,9 +123,6 @@ func TestTransportSignsBoundRequestsRegardlessOfDestination(t *testing.T) {
 				t.Fatal(err)
 			}
 			resp.Body.Close()
-			if tc.bound && (resp.Request == nil || resp.Request.Header.Get("Authorization") != tc.wantAuth) {
-				t.Fatal("response lost the authorization used for the resource request")
-			}
 			if calls != 1 || !reflect.DeepEqual(req.Header, original) {
 				t.Fatal("transport changed original headers or forwarded more than once")
 			}

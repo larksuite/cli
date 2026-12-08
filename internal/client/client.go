@@ -128,26 +128,15 @@ func (c *APIClient) buildApiReq(request RawApiRequest) (*larkcore.ApiReq, []lark
 	return apiReq, opts
 }
 
-// reissueResourceToken returns the original error unless this local resource grant can be renewed.
+// reissueResourceToken returns the original error unless the credential layer can
+// renew this grant for the failed resource request (see RecoverResourceToken).
+// A challenge is honored only for this profile's OpenAPI host.
 func (c *APIClient) reissueResourceToken(ctx context.Context, token *credential.TokenResult, resource string, requestErr error) (*credential.TokenResult, error) {
 	var policy *errs.SecurityPolicyError
-	if token.Source != core.CredentialSourceLocal || !errors.As(requestErr, &policy) || policy.Code != 21002 || policy.RejectedTokenHash == "" {
+	if errors.As(requestErr, &policy) && !c.challengedOwnOpenAPI(resource, requestErr) {
 		return nil, requestErr
 	}
-	if strings.HasPrefix(resource, "/open-apis/") {
-		// The SDK selected the host for this relative path.
-		var failed *url.Error
-		if !errors.As(requestErr, &failed) {
-			return nil, requestErr
-		}
-		resource = failed.URL
-	}
-	u, err := url.Parse(resource)
-	if err != nil || !core.IsPlatformEndpointURL(u) || !strings.HasPrefix(u.Path, "/open-apis/") ||
-		!strings.EqualFold(u.Scheme+"://"+u.Hostname(), core.ResolveOpenBaseURL(c.Config.Brand)) {
-		return nil, requestErr
-	}
-	next, err := c.Credential.ReissueToken(dpop.WithBinding(ctx, nil), token, policy.RejectedTokenHash)
+	next, err := c.Credential.RecoverResourceToken(dpop.WithBinding(ctx, nil), token, requestErr)
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +144,20 @@ func (c *APIClient) reissueResourceToken(ctx context.Context, token *credential.
 		return nil, requestErr
 	}
 	return next, checkDPoPMode(c.Config, next)
+}
+
+func (c *APIClient) challengedOwnOpenAPI(resource string, requestErr error) bool {
+	if strings.HasPrefix(resource, "/open-apis/") {
+		// The SDK selected the host for this relative path.
+		var failed *url.Error
+		if !errors.As(requestErr, &failed) {
+			return false
+		}
+		resource = failed.URL
+	}
+	u, err := url.Parse(resource)
+	return err == nil && core.IsPlatformEndpointURL(u) && strings.HasPrefix(u.Path, "/open-apis/") &&
+		strings.EqualFold(u.Scheme+"://"+u.Hostname(), core.ResolveOpenBaseURL(c.Config.Brand))
 }
 
 // DoSDKRequest resolves auth for the given identity and executes a pre-built SDK request.

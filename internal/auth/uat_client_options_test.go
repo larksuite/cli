@@ -26,7 +26,7 @@ func TestNewUATCallOptions(t *testing.T) {
 
 	signer := newFakeAuthSigner(t)
 	selector := keysigner.DeviceCertSelector{CertSAN: "device.example"}
-	opts := NewUATCallOptions(cfg, errOut, signer, ProofProviderConfigList{{Name: dpop.DeviceCertProviderName, DeviceCertSelector: selector}})
+	opts := NewUATCallOptions(cfg, errOut, signer, NewTerminalPolicy(ProofProviderConfig{Name: dpop.DeviceCertProviderName, DeviceCertSelector: selector}))
 
 	if opts.AppId != "app123" {
 		t.Errorf("AppId = %q, want app123", opts.AppId)
@@ -49,7 +49,7 @@ func TestNewUATCallOptions(t *testing.T) {
 	if opts.DPoPMode != cfg.DPoPMode || opts.DPoPKeyStore == nil {
 		t.Fatal("lost local DPoP policy")
 	}
-	if len(opts.ProofProviderConfigs) != 1 || opts.ProofProviderConfigs[0].Name != dpop.DeviceCertProviderName || opts.ProofProviderConfigs[0].DeviceCertSelector.CertSAN != selector.CertSAN {
+	if candidates := opts.Policy.Candidates(); len(candidates) != 1 || candidates[0].Name != dpop.DeviceCertProviderName || candidates[0].DeviceCertSelector.CertSAN != selector.CertSAN {
 		t.Fatal("lost device certificate selector for UAT refresh")
 	}
 }

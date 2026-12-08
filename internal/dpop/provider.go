@@ -37,6 +37,45 @@ func IsEnterpriseProvider(name string) bool {
 	return name == AuthHelperProviderName || name == DeviceCertProviderName
 }
 
+// ProviderConfig selects a proof provider and its operational parameters: the
+// Auth-Helper IPC client or the device certificate selector. The zero value
+// selects the local key store.
+type ProviderConfig struct {
+	Name               string
+	DeviceCertSelector keysigner.DeviceCertSelector
+	AuthHelper         authhelper.IPCClient
+}
+
+func (c ProviderConfig) providerName() string {
+	if c.Name == "" {
+		return LocalKeyProviderName
+	}
+	return c.Name
+}
+
+// SameBinding reports whether c and o identify the same signer binding: the
+// provider and, for Auth-Helper, its IPC endpoint. Operational parameters such
+// as Helper timeouts or the certificate selector may differ.
+func (c ProviderConfig) SameBinding(o ProviderConfig) bool {
+	return c.providerName() == o.providerName() &&
+		(c.providerName() != AuthHelperProviderName || authhelper.SameEndpoint(c.AuthHelper.Endpoint, o.AuthHelper.Endpoint))
+}
+
+// NewProvider returns the proof provider selected by c. Auth-Helper proofs are
+// issued for identity; the local key store uses store.
+func NewProvider(c ProviderConfig, store *KeyStore, identity authhelper.Identity) (DPoPProofProvider, error) {
+	switch c.Name {
+	case "", LocalKeyProviderName:
+		return NewLocalKeyProvider(store), nil
+	case AuthHelperProviderName:
+		return NewAuthHelperProvider(c.AuthHelper, identity), nil
+	case DeviceCertProviderName:
+		return NewDeviceCertProvider(c.DeviceCertSelector), nil
+	default:
+		return nil, errs.NewConfigError(errs.SubtypeInvalidConfig, "%s: %q", ErrUnknownProofProvider, c.Name).WithCause(ErrUnknownProofProvider)
+	}
+}
+
 // DPoPProofProvider manages signing keys for one proof scheme. GenerateDPoPKey
 // reports whether the caller must delete a new key if issuance fails.
 type DPoPProofProvider interface {
@@ -210,7 +249,7 @@ func (p deviceCertProvider) GenerateDPoPKey(ctx context.Context, _ string) (*Key
 // Signing repeats the policy lookup so certificates can change between requests.
 func (p deviceCertProvider) RestoreDPoPKey(ctx context.Context, _ string) (*Key, error) {
 	if err := p.probeWritable(ctx); err != nil {
-		return nil, err
+		return nil, deviceCertUnavailable(err)
 	}
 	return &Key{
 		handle:            p,
@@ -227,6 +266,22 @@ func (p deviceCertProvider) signProof(ctx context.Context, key *Key, request pro
 		return "", err
 	}
 	return p.sign(ctx, p.selector, payload)
+}
+
+// deviceCertUnavailable is the single classification of a device certificate
+// that cannot be read or used: another enterprise provider may be tried.
+func deviceCertUnavailable(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errors.Is(err, keysigner.ErrDeviceCertSelector) {
+		return ProviderUnavailable(errs.NewAuthenticationError(errs.SubtypeDeviceCertUnavailable,
+			"device certificate signing requires a Terminal certificate selection policy").
+			WithCause(err).WithHint("supply the current Terminal issuer CN or SAN policy for this profile"))
+	}
+	return ProviderUnavailable(errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
+		"could not obtain the enterprise device certificate: %v", err).
+		WithCause(err).WithHint("%s", DeviceCertUnavailableHint))
 }
 
 func (p deviceCertProvider) probeWritable(ctx context.Context) error {
@@ -302,35 +357,21 @@ func (k *Key) UsesAuthHelper(endpoint string, identity authhelper.Identity) bool
 	return h != nil && authhelper.SameEndpoint(h.provider.client.Endpoint, endpoint) && h.provider.identity == identity
 }
 
-// AuthHelperEndpoint returns the endpoint selected for this key.
-func (k *Key) AuthHelperEndpoint() string {
-	if h := k.authHelper(); h != nil {
-		return h.provider.client.Endpoint
-	}
-	return ""
-}
-
-// AuthHelperClient returns the IPC client configuration bound to this key.
-func (k *Key) AuthHelperClient() (authhelper.IPCClient, bool) {
-	if h := k.authHelper(); h != nil {
-		return h.provider.client, true
-	}
-	return authhelper.IPCClient{}, false
-}
-
-// DeviceCertSelector returns the certificate selector bound to this key.
-func (k *Key) DeviceCertSelector() (keysigner.DeviceCertSelector, bool) {
+// ProviderConfig returns the provider configuration this key signs with.
+func (k *Key) ProviderConfig() ProviderConfig {
 	if k == nil {
-		return keysigner.DeviceCertSelector{}, false
+		return ProviderConfig{}
 	}
-	p, ok := k.handle.(deviceCertProvider)
-	if !ok {
-		return keysigner.DeviceCertSelector{}, false
+	switch h := k.handle.(type) {
+	case *authHelperKeyHandle:
+		return ProviderConfig{Name: AuthHelperProviderName, AuthHelper: h.provider.client}
+	case deviceCertProvider:
+		return ProviderConfig{Name: DeviceCertProviderName, DeviceCertSelector: keysigner.DeviceCertSelector{
+			CommonNames: slices.Clone(h.selector.CommonNames), CertSAN: h.selector.CertSAN,
+		}}
+	default:
+		return ProviderConfig{Name: k.ProofProviderName()}
 	}
-	return keysigner.DeviceCertSelector{
-		CommonNames: slices.Clone(p.selector.CommonNames),
-		CertSAN:     p.selector.CertSAN,
-	}, true
 }
 
 func (k *Key) authHelper() *authHelperKeyHandle {
@@ -342,19 +383,23 @@ func (k *Key) authHelper() *authHelperKeyHandle {
 }
 
 func (h *authHelperKeyHandle) tokenProofs(ctx context.Context, method, url string, operation TokenOperation) (*authhelper.TokenProofs, error) {
-	pair, err := h.provider.client.CreateASIAndDPoP(ctx, authhelper.TokenRequest{DPoPRequest: h.params(method, url), TokenOperation: string(operation)})
+	pair, err := h.provider.client.CreateASIAndDPoP(ctx, authhelper.TokenRequest{
+		Identity:       h.provider.identity,
+		HTM:            strings.ToUpper(method),
+		HTU:            url,
+		TokenOperation: string(operation),
+	})
 	if err != nil {
 		return nil, err
 	}
-	if err := h.bind(pair.Binding.KID, pair.Binding.JKT); err != nil {
+	if operation == TokenAcquire {
+		if err := h.setBinding(pair.Binding.KID, pair.Binding.JKT); err != nil {
+			return nil, err
+		}
+	} else if err := h.bind(pair.Binding.KID, pair.Binding.JKT); err != nil {
 		return nil, err
 	}
 	return pair, nil
-}
-
-func (h *authHelperKeyHandle) params(method, url string) authhelper.DPoPRequest {
-	kid, _ := h.binding()
-	return authhelper.DPoPRequest{Identity: h.provider.identity, HTM: strings.ToUpper(method), HTU: url, KID: kid}
 }
 
 func (h *authHelperKeyHandle) signProof(ctx context.Context, _ *Key, request proofRequest) (string, error) {
@@ -365,7 +410,14 @@ func (h *authHelperKeyHandle) signProof(ctx context.Context, _ *Key, request pro
 		}
 		return pair.Proof, nil
 	}
-	proof, err := h.provider.client.CreateDPoPProof(ctx, authhelper.ResourceRequest{DPoPRequest: h.params(request.method, request.url), AccessToken: request.accessToken})
+	kid, _ := h.binding()
+	proof, err := h.provider.client.CreateDPoPProof(ctx, authhelper.ResourceRequest{
+		Identity:    h.provider.identity,
+		HTM:         strings.ToUpper(request.method),
+		HTU:         request.url,
+		KID:         kid,
+		AccessToken: request.accessToken,
+	})
 	if err != nil {
 		return "", err
 	}
@@ -381,7 +433,20 @@ func (h *authHelperKeyHandle) binding() (kid, jkt string) {
 	return h.kid, h.jkt
 }
 
-// Pin the first reply (or stored binding) so retries, refresh and resource proofs use the same key.
+// setBinding records the latest uncommitted binding returned by a TokenAcquire
+// call (for example across device-flow polling attempts where Auth-Helper
+// allocates a fresh key per acquire request and rejects kid on acquire).
+func (h *authHelperKeyHandle) setBinding(kid, jkt string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if kid == "" || jkt == "" {
+		return ErrBindingMismatch
+	}
+	h.kid, h.jkt = kid, jkt
+	return nil
+}
+
+// Pin the first reply (or stored binding) so refresh and resource proofs use the same key.
 func (h *authHelperKeyHandle) bind(kid, jkt string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

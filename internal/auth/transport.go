@@ -106,12 +106,8 @@ func (t *SecurityPolicyTransport) RoundTrip(req *http.Request) (*http.Response, 
 		var policy *errs.SecurityPolicyError
 		if source == core.CredentialSourceLocal && errors.As(policyErr, &policy) &&
 			core.IsPlatformEndpointURL(req.URL) && strings.HasPrefix(req.URL.Path, "/open-apis/") && req.Header.Get("Authorization") != "" {
-			// DPoP recovery can replace the token before sending.
-			sent := resp.Request
-			if sent == nil {
-				sent = req
-			}
-			scheme, token, _ := strings.Cut(sent.Header.Get("Authorization"), " ")
+			// Lower transports only change the scheme, so this is the token on the wire.
+			scheme, token, _ := strings.Cut(req.Header.Get("Authorization"), " ")
 			if token != "" && (scheme == "Bearer" || scheme == "DPoP") {
 				policy.RejectedTokenHash = AccessTokenHash(token)
 			}

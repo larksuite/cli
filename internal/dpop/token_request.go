@@ -15,8 +15,52 @@ import (
 	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
 
-// ErrProofUnavailable marks a failure before the token request was sent.
-var ErrProofUnavailable = errors.New("could not obtain the requested proof")
+// GrantStage records how far a failed token grant progressed. It is the only
+// signal that decides whether another proof provider may attempt the grant.
+type GrantStage uint8
+
+const (
+	// GrantProviderUnavailable means the selected proof provider could not
+	// produce a proof before any grant request: the next provider may be tried.
+	GrantProviderUnavailable GrantStage = iota + 1
+	// GrantSent means the grant may have reached the Token Endpoint: no other
+	// provider may replay it.
+	GrantSent
+)
+
+// GrantError classifies a failed grant attempt. The outermost stage wins.
+type GrantError struct {
+	Stage GrantStage
+	Err   error
+}
+
+func (e *GrantError) Error() string { return e.Err.Error() }
+func (e *GrantError) Unwrap() error { return e.Err }
+
+// ProviderUnavailable marks err as a provider failure before any grant request.
+func ProviderUnavailable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &GrantError{Stage: GrantProviderUnavailable, Err: err}
+}
+
+// MarkGrantSent records that err happened after the grant request was attempted.
+func MarkGrantSent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &GrantError{Stage: GrantSent, Err: err}
+}
+
+// GrantStageOf returns the stage of the outermost GrantError in err, or zero.
+func GrantStageOf(err error) GrantStage {
+	var grant *GrantError
+	if errors.As(err, &grant) {
+		return grant.Stage
+	}
+	return 0
+}
 
 type TokenOperation string
 
@@ -54,7 +98,7 @@ func PrepareTokenRequest(req *http.Request, key *Key, operation TokenOperation, 
 	req = req.WithContext(context.WithValue(req.Context(), tokenEndpointKeyContextKey{}, endpoint))
 	if err := endpoint.sign(req); err != nil {
 		if key.ProofProviderName() == DeviceCertProviderName || (key.ID() == "" && errors.Is(err, authhelper.ErrEndpointUnavailable)) {
-			return nil, errors.Join(err, ErrProofUnavailable)
+			return nil, ProviderUnavailable(err)
 		}
 		return nil, err
 	}

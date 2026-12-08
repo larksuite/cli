@@ -164,10 +164,12 @@ if unavailable, falls back to the next allowed enterprise candidate (preserving
 a still-valid `device-cert` UAT without rotating it when `auth-helper` is
 unreachable); unbound tokens follow the candidate ordering and fallback rules
 above, and a mandatory binding change without a refresh token requires user
-authorization. If Terminal discovery fails with a network error or HTTP 404
-during an ordinary unbound UAT refresh, the CLI warns and continues with
-ordinary authentication; enterprise-bound refreshes and challenge recoveries
-fail closed and preserve the stored token. An explicitly empty Terminal policy
+authorization. If Terminal discovery fails with a network error, a server
+error, HTTP 404, or a malformed 2xx response, an app with no cached
+`preferredProofProvider` and no enterprise-bound credential warns and continues
+with ordinary authentication once (`config init`, `auth login`, tenant tokens,
+and UAT refresh alike); enterprise-bound requests and challenge recoveries fail
+closed and preserve the stored token. An explicitly empty Terminal policy
 (`[]`) clears any cached `preferredProofProvider` when ordinary authentication
 succeeds; transient lookup failures and malformed 2xx Terminal responses do not
 clear it.
@@ -176,11 +178,19 @@ If a previously selected Helper is unreachable, the CLI queries Terminal again. 
 device certificate requires a new grant, and an explicitly empty policy permits ordinary
 authentication. A Helper-only policy returns the original IPC error and sandbox recovery hint.
 A resource request uses the replacement token and its associated proof only after the grant
-succeeds. A Token Endpoint `21001` stops the flow and preserves the server's code and guidance.
+succeeds, and is retried once. As with `21002`, an externally supplied token or a streaming
+request body that cannot be read again returns the original Helper error. A Token Endpoint
+`21001` stops the flow and preserves the server's code and guidance.
+
+A device certificate that cannot be found or used returns
+`authentication/dpop_key_missing` with certificate guidance and lets the next enterprise
+candidate be tried.
 
 A pending device login and a Helper-bound UAT record the selected Helper IPC
 endpoint (plus Helper timeouts on the UAT), and a device-certificate UAT
-records its issuer CN / SAN selector. When Terminal configuration is consulted,
+records its issuer CN / SAN selector. Without a Terminal lookup, a stored binding is restored from these recorded
+parameters. When Terminal configuration is consulted, it supplies the current
+Helper timeouts and certificate selectors, and
 a Helper-bound login or UAT requires a candidate matching that exact endpoint
 (Unix socket paths match byte-for-byte; Windows named pipes match
 case-insensitively); an empty or missing endpoint fails closed with

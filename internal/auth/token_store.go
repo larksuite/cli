@@ -133,25 +133,14 @@ func (token *StoredUAToken) restoreDPoPBinding(ctx context.Context, store *dpop.
 		store = dpop.NewKeyStore(nil)
 	}
 	config.Name = token.DPoPProvider
-	provider, err := config.ResolveDPoPProvider(store, token.AppId, extcred.TokenTypeUAT)
+	provider, err := resolveDPoPProvider(config, store, token.AppId, extcred.TokenTypeUAT)
 	var key *dpop.Key
 	if err == nil {
 		key, err = provider.RestoreDPoPKey(ctx, token.DPoPKeyID)
 	}
 	if err != nil {
-		if token.DPoPProvider == dpop.AuthHelperProviderName {
-			return nil, err
-		}
-		if errors.Is(err, keysigner.ErrDeviceCertSelector) {
-			return nil, errs.NewAuthenticationError(errs.SubtypeDeviceCertUnavailable, "device certificate signing requires a Terminal certificate selection policy").WithCause(err).WithHint("supply the current Terminal issuer CN or SAN policy for this profile")
-		}
-		if token.DPoPProvider == dpop.DeviceCertProviderName {
-			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
-				"stored enterprise device certificate is unavailable: %v", err).
-				WithCause(err).
-				WithHint("%s", dpop.DeviceCertUnavailableHint)
-		}
-		if problem, ok := errs.ProblemOf(err); ok && problem.Hint != "" {
+		// Enterprise providers and typed local failures carry their own guidance.
+		if problem, ok := errs.ProblemOf(err); dpop.IsEnterpriseProvider(token.DPoPProvider) || (ok && problem.Hint != "") {
 			return nil, err
 		}
 		return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
@@ -284,9 +273,33 @@ func (token *StoredUAToken) proofProviderName() string {
 	return token.DPoPProvider
 }
 
-func (token *StoredUAToken) matchesProofProvider(name, endpoint string) bool {
-	return token.proofProviderName() == name && (name != dpop.AuthHelperProviderName ||
-		authhelper.SameEndpoint(token.AuthHelperEndpoint, endpoint))
+// bindingIdentity is the signer binding recorded on the token: its provider and,
+// for Auth-Helper, the IPC endpoint.
+func (token *StoredUAToken) bindingIdentity() ProofProviderConfig {
+	return ProofProviderConfig{Name: token.proofProviderName(), AuthHelper: authhelper.IPCClient{Endpoint: token.AuthHelperEndpoint}}
+}
+
+func (token *StoredUAToken) matchesProofProvider(p ProofProviderConfig) bool {
+	return token.bindingIdentity().SameBinding(p)
+}
+
+// setProofProviderConfig records a signer binding and its operational
+// parameters. With storedProofProviderConfig it is the only codec for the
+// provider-specific token fields.
+func (token *StoredUAToken) setProofProviderConfig(p ProofProviderConfig) {
+	token.DPoPProvider = p.Name
+	token.AuthHelperEndpoint, token.AuthHelperConnectMs, token.AuthHelperRequestMs = "", 0, 0
+	token.DeviceCertSelector = nil
+	switch p.Name {
+	case dpop.AuthHelperProviderName:
+		token.AuthHelperEndpoint = p.AuthHelper.Endpoint
+		token.AuthHelperConnectMs = int32(p.AuthHelper.ConnectTimeout / time.Millisecond)
+		token.AuthHelperRequestMs = int32(p.AuthHelper.RequestTimeout / time.Millisecond)
+	case dpop.DeviceCertProviderName:
+		selector := p.DeviceCertSelector
+		selector.CommonNames = slices.Clone(selector.CommonNames)
+		token.DeviceCertSelector = &selector
+	}
 }
 
 func (token *StoredUAToken) storedProofProviderConfig() (ProofProviderConfig, bool) {
@@ -332,7 +345,7 @@ func (token *StoredUAToken) requiresTerminalConfigForRestore() bool {
 
 func (token *StoredUAToken) isSameDPoPKey(other *StoredUAToken) bool {
 	return other != nil && token.DPoPKeyID == other.DPoPKeyID &&
-		token.matchesProofProvider(other.proofProviderName(), other.AuthHelperEndpoint)
+		token.matchesProofProvider(other.bindingIdentity())
 }
 
 func cleanupStoredTokenKey(token *StoredUAToken) {
@@ -351,7 +364,7 @@ func cleanupStoredTokenKey(token *StoredUAToken) {
 		}
 	}
 	config := ProofProviderConfig{Name: token.DPoPProvider}
-	provider, err := config.ResolveDPoPProvider(dpop.NewKeyStore(nil), token.AppId, extcred.TokenTypeUAT)
+	provider, err := resolveDPoPProvider(config, dpop.NewKeyStore(nil), token.AppId, extcred.TokenTypeUAT)
 	if err == nil {
 		err = provider.DeleteDPoPKey(context.Background(), token.DPoPKeyID)
 	}
@@ -466,19 +479,7 @@ func applyClockState(token *StoredUAToken, clock *dpop.AdjustableClock) {
 // SetDPoPBinding records the signer and its clock in the token transaction.
 func (token *StoredUAToken) SetDPoPBinding(binding *dpop.Binding) {
 	token.TokenType = StoredTokenTypeDPoP
-	token.DPoPProvider = binding.Key().ProofProviderName()
-	token.AuthHelperEndpoint = ""
-	token.AuthHelperConnectMs = 0
-	token.AuthHelperRequestMs = 0
-	token.DeviceCertSelector = nil
-	if hc, ok := binding.Key().AuthHelperClient(); ok {
-		token.AuthHelperEndpoint = hc.Endpoint
-		token.AuthHelperConnectMs = int32(hc.ConnectTimeout / time.Millisecond)
-		token.AuthHelperRequestMs = int32(hc.RequestTimeout / time.Millisecond)
-	}
-	if sel, ok := binding.Key().DeviceCertSelector(); ok {
-		token.DeviceCertSelector = &sel
-	}
+	token.setProofProviderConfig(binding.Key().ProviderConfig())
 	token.DPoPKeyID = binding.KeyID
 	token.DPoPJKT = binding.JKT
 	token.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)

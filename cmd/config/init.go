@@ -786,28 +786,28 @@ func finishInitWithProbe(opts *ConfigInitOptions, result *configInitResult, save
 		ca.AppSecret = cfg.AppSecret
 	}
 
-	var providers auth.ProofProviderConfigList
+	var policy auth.TerminalPolicy
 	clearProofProvider := false
-	if f.QueryTerminalConfig != nil && ca.AssertionProvider == nil {
+	if f.QueryTerminalConfig != nil {
 		httpClient, err := f.HttpClient()
 		if err != nil {
 			return retainRegisteredSecret(f, result, errs.NewNetworkError(errs.SubtypeNetworkTransport, "could not create the Terminal configuration HTTP client").WithCause(err))
 		}
 		ctx, cancel := context.WithTimeout(opts.Ctx, probeTimeout)
 		defer cancel()
-		providers, err = f.QueryTerminalConfig(ctx, httpClient, result.Brand, ca)
+		policy, err = f.QueryTerminalConfig(ctx, httpClient, result.Brand, ca)
 		if err != nil {
 			if err := probeAfterTerminalLookupFailure(opts.Ctx, httpClient, ca, result.Brand, err, f.IOStreams.ErrOut); err != nil {
 				return retainRegisteredSecret(f, result, err)
 			}
 			return save()
 		}
-		clearProofProvider = providers != nil && len(providers) == 0
+		clearProofProvider = policy.Disabled()
 	}
 
-	if len(providers) != 0 || opts.PrivateKeyFile != "" {
+	if len(policy.Candidates()) != 0 || opts.PrivateKeyFile != "" {
 		var err error
-		result.ProofProvider, err = runProbe(opts.Ctx, f, ca, result.Brand, providers)
+		result.ProofProvider, err = runProbe(opts.Ctx, f, ca, result.Brand, policy)
 		if err != nil {
 			return retainRegisteredSecret(f, result, err)
 		}
@@ -817,7 +817,7 @@ func finishInitWithProbe(opts *ConfigInitOptions, result *configInitResult, save
 		return err
 	}
 	if result.AppSecret != "" || ca.AssertionProvider != nil {
-		if _, err := runProbe(opts.Ctx, f, ca, result.Brand, providers); err != nil {
+		if _, err := runProbe(opts.Ctx, f, ca, result.Brand, policy); err != nil {
 			return err
 		}
 	}

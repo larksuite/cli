@@ -398,7 +398,7 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 
 	fillTokenFields(&id, stored)
 	id.TokenType = stored.TokenType
-	var candidates larkauth.ProofProviderConfigList
+	var policy larkauth.TerminalPolicy
 	if stored.TokenType == larkauth.StoredTokenTypeDPoP {
 		id.DPoPKeyStatus = "unverified"
 		id.DPoPKeyProvider = stored.DPoPProvider
@@ -407,7 +407,7 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 		}
 		id.DPoPKeySecurityLevel = stored.DPoPKeySecurityLevel
 		if !verify && !dpop.IsEnterpriseProvider(stored.DPoPProvider) {
-			binding, bindingErr := candidates.RestoreBinding(ctx, stored, nil)
+			binding, bindingErr := policy.RestoreBinding(ctx, stored, nil)
 			if bindingErr != nil {
 				id.Status = StatusMissing
 				id.DPoPKeyStatus = "missing"
@@ -482,17 +482,17 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	}
 	if f.QueryTerminalConfig != nil && (cfg.CredentialSource == "" || cfg.CredentialSource == core.CredentialSourceLocal) {
 		queryCtx, cancel := context.WithTimeout(ctx, verifyTimeout)
-		candidates, err = f.QueryTerminalConfig(queryCtx, httpClient, cfg.Brand, larkauth.ClientAuthFromConfig(cfg, signer))
+		policy, err = f.QueryTerminalConfig(queryCtx, httpClient, cfg.Brand, larkauth.ClientAuthFromConfig(cfg, signer))
 		cancel()
 		if err != nil {
 			// Verify the same downgrade decision a real UAT refresh makes.
-			err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, cfg.Brand, cfg.AppID, dpop.IsEnterpriseProvider(stored.DPoPProvider), f.IOStreams.ErrOut)
+			policy, err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, cfg.Brand, cfg.AppID, dpop.IsEnterpriseProvider(stored.DPoPProvider), f.IOStreams.ErrOut)
 		}
 		if err != nil {
 			return withVerificationError(markVerifyFailed(err.Error(), "", ""), "User", err)
 		}
 	}
-	opts := larkauth.NewUATCallOptions(cfg, f.IOStreams.ErrOut, signer, candidates)
+	opts := larkauth.NewUATCallOptions(cfg, f.IOStreams.ErrOut, signer, policy)
 	token, err := larkauth.GetValidAccessToken(ctx, httpClient, opts)
 	if err != nil {
 		if problem, ok := errs.ProblemOf(err); ok && (problem.Subtype == errs.SubtypeDPoPKeyMissing || problem.Subtype == errs.SubtypeDPoPBindingMismatch || problem.Subtype == errs.SubtypeDeviceCertUnavailable) {
@@ -513,19 +513,22 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 			"User", err,
 		)
 	}
-	if token.DPoP != nil {
-		id.TokenType = larkauth.StoredTokenTypeDPoP
-		id.DPoPKeyProvider = token.DPoP.Key().Provider()
-		id.DPoPKeySecurityLevel = string(token.DPoP.KeyStoreSecureLevel)
-		if dpop.IsEnterpriseProvider(token.DPoP.Key().ProofProviderName()) {
-			id.DPoPKeyStatus = "unverified"
+	describe := func(token *larkauth.AccessTokenResult) {
+		if token.DPoP != nil {
+			id.TokenType = larkauth.StoredTokenTypeDPoP
+			id.DPoPKeyProvider = token.DPoP.Key().Provider()
+			id.DPoPKeySecurityLevel = string(token.DPoP.KeyStoreSecureLevel)
+			if dpop.IsEnterpriseProvider(token.DPoP.Key().ProofProviderName()) {
+				id.DPoPKeyStatus = "unverified"
+			} else {
+				id.DPoPKeyStatus = "available"
+			}
 		} else {
-			id.DPoPKeyStatus = "available"
+			id.TokenType = larkauth.StoredTokenTypeBearer
+			id.DPoPKeyStatus, id.DPoPKeyProvider, id.DPoPKeySecurityLevel = "", "", ""
 		}
-	} else {
-		id.TokenType = larkauth.StoredTokenTypeBearer
-		id.DPoPKeyStatus, id.DPoPKeyProvider, id.DPoPKeySecurityLevel = "", "", ""
 	}
+	describe(token)
 	sdk, err := f.LarkClient()
 	if err != nil {
 		return markVerifyFailed("SDK init failed: "+err.Error(), "", "")
@@ -533,7 +536,18 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	verifyCtx, cancel := context.WithTimeout(ctx, verifyTimeout)
 	defer cancel()
 	verifyCtx = core.WithCredentialSource(verifyCtx, core.CredentialSourceLocal)
-	if err := larkauth.VerifyUserToken(verifyCtx, sdk, token.AccessToken, token.DPoP); err != nil {
+	err = larkauth.VerifyUserToken(verifyCtx, sdk, token.AccessToken, token.DPoP)
+	if token.DPoP.Key().ProofProviderName() == dpop.AuthHelperProviderName && errors.Is(err, authhelper.ErrEndpointUnavailable) {
+		// Verify the same single recovery a real user request makes.
+		var replacement *larkauth.AccessTokenResult
+		replacement, err = larkauth.RecoverAuthHelperAccessToken(ctx, httpClient, opts, larkauth.AccessTokenHash(token.AccessToken), err)
+		if err == nil {
+			token = replacement
+			describe(token)
+			err = larkauth.VerifyUserToken(verifyCtx, sdk, token.AccessToken, token.DPoP)
+		}
+	}
+	if err != nil {
 		if problem, ok := errs.ProblemOf(err); ok {
 			switch problem.Subtype {
 			case errs.SubtypeDPoPKeyMissing, errs.SubtypeDPoPBindingMismatch, errs.SubtypeDeviceCertUnavailable:
@@ -591,19 +605,21 @@ func fetchBotInfo(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
-	ctx = core.WithCredentialSource(ctx, token.Source)
-	ctx = dpop.WithBinding(ctx, token.DPoP)
-	ctx = credential.WithClientAssertionProvider(ctx, token.ClientAssertionProvider)
-	ctx, cancel := context.WithTimeout(ctx, verifyTimeout)
+	ctx, cancel := context.WithTimeout(core.WithCredentialSource(ctx, token.Source), verifyTimeout)
 	defer cancel()
 	url := strings.TrimRight(core.ResolveEndpoints(cfg.Brand).Open, "/") + "/open-apis/bot/v3/info"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
+	resp, err := sendBotInfoRequest(ctx, httpClient, url, token)
+	if err != nil && f.Credential != nil {
+		// Verify the same single recovery a real bot request makes.
+		next, recoverErr := f.Credential.RecoverResourceToken(dpop.WithBinding(ctx, nil), token, err)
+		if recoverErr != nil {
+			return nil, recoverErr
+		}
+		if next != nil {
+			token = next
+			resp, err = sendBotInfoRequest(ctx, httpClient, url, token)
+		}
 	}
-	req.Header.Set("Authorization", "Bearer "+token.Token)
-
-	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -640,16 +656,20 @@ func fetchBotInfo(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 	if envelope.Data.OpenID == "" {
 		return nil, errors.New("open_id is empty")
 	}
-	info := &botInfo{OpenID: envelope.Data.OpenID, AppName: envelope.Data.AppName}
-	sent := resp.Request
-	if sent == nil {
-		sent = req
+	return &botInfo{
+		OpenID: envelope.Data.OpenID, AppName: envelope.Data.AppName,
+		DPoPProofProvider:       token.DPoP.Key().ProofProviderName(),
+		ClientAssertionProvider: token.ClientAssertionProvider,
+	}, nil
+}
+
+func sendBotInfoRequest(ctx context.Context, httpClient *http.Client, url string, token *credential.TokenResult) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(dpop.WithBinding(ctx, token.DPoP), http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
 	}
-	if binding := dpop.BindingFromContext(sent.Context()); binding != nil {
-		info.DPoPProofProvider = binding.Key().ProofProviderName()
-	}
-	info.ClientAssertionProvider = credential.ClientAssertionProviderFromContext(sent.Context())
-	return info, nil
+	req.Header.Set("Authorization", "Bearer "+token.Token)
+	return httpClient.Do(req)
 }
 
 func fillTokenFields(id *Identity, token *larkauth.StoredUAToken) {

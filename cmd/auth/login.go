@@ -433,10 +433,7 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 	if err := completeDeviceLogin(opts, config, msg, result.Token, finalScope, log); err != nil {
 		return err
 	}
-	if flow.ProofProviderConfigs != nil && len(flow.ProofProviderConfigs) == 0 && (result.Token.DPoP == nil || !dpop.IsEnterpriseProvider(result.Token.DPoP.Key().ProofProviderName())) {
-		return larkauth.ClearProofMethod(config.Brand, config.AppID)
-	}
-	return nil
+	return larkauth.CommitProofMethod(config.Brand, config.AppID, flow.Policy, result.Token.DPoP.Key().ProofProviderName())
 }
 
 // authLoginPollDeviceCode resumes the device flow by polling with a device code
@@ -507,10 +504,7 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 	if err := completeDeviceLogin(opts, config, msg, result.Token, pending.RequestedScope, log); err != nil {
 		return err
 	}
-	if flow.ProofProviderConfigs != nil && len(flow.ProofProviderConfigs) == 0 && (result.Token.DPoP == nil || !dpop.IsEnterpriseProvider(result.Token.DPoP.Key().ProofProviderName())) {
-		return larkauth.ClearProofMethod(config.Brand, config.AppID)
-	}
-	return nil
+	return larkauth.CommitProofMethod(config.Brand, config.AppID, flow.Policy, result.Token.DPoP.Key().ProofProviderName())
 }
 
 func completeDeviceLogin(opts *LoginOptions, config *core.CliConfig, msg *loginMsg, token *larkauth.DeviceFlowTokenData, requestedScope string, log func(string, ...interface{})) error {
@@ -624,10 +618,9 @@ func newLoginDeviceFlow(ctx context.Context, f *cmdutil.Factory, config *core.Cl
 		flow.DPoPMode = config.DPoPMode
 	}
 	if f.QueryTerminalConfig != nil && (config.CredentialSource == "" || config.CredentialSource == core.CredentialSourceLocal) {
-		flow.ProofProviderConfigs, err = f.QueryTerminalConfig(ctx, httpClient, config.Brand, ca)
+		flow.Policy, err = f.QueryTerminalConfig(ctx, httpClient, config.Brand, ca)
 		if err != nil {
-			// Unavailable lookups leave ProofProviderConfigs nil: ordinary login that neither stores nor clears the preference.
-			err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, config.Brand, config.AppID, enterpriseBound, f.IOStreams.ErrOut)
+			flow.Policy, err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, config.Brand, config.AppID, enterpriseBound, f.IOStreams.ErrOut)
 		}
 	}
 	return flow, err

@@ -48,40 +48,88 @@ type terminalConfigResponseBody struct {
 	Candidates       []terminalCandidate `json:"client_assertion_config_list"`
 }
 
+type terminalPolicyState uint8
+
+const (
+	// policyNotQueried: no lookup was made for this operation. The zero value.
+	policyNotQueried terminalPolicyState = iota
+	// policyUnavailable: the lookup gave no server decision and ordinary
+	// authentication was allowed once (see ContinueAfterTerminalLookupFailure).
+	policyUnavailable
+	// policyDisabled: Terminal explicitly returned no candidates.
+	policyDisabled
+	// policyEnforced: Terminal returned candidates in priority order.
+	policyEnforced
+)
+
+// TerminalPolicy is the app's Terminal proof policy for one operation. The
+// state is explicit so an empty candidate list never means "not queried": only
+// a policy built from a Terminal answer can be Disabled.
+type TerminalPolicy struct {
+	state      terminalPolicyState
+	candidates ProofProviderConfigList
+}
+
+// NewTerminalPolicy records a Terminal answer. No candidates means disabled.
+func NewTerminalPolicy(candidates ...ProofProviderConfig) TerminalPolicy {
+	if len(candidates) == 0 {
+		return TerminalPolicy{state: policyDisabled}
+	}
+	return TerminalPolicy{state: policyEnforced, candidates: slices.Clone(candidates)}
+}
+
+// Known reports whether Terminal decided this policy.
+func (p TerminalPolicy) Known() bool { return p.state >= policyDisabled }
+
+// Disabled reports whether Terminal explicitly turned enterprise proof off.
+func (p TerminalPolicy) Disabled() bool { return p.state == policyDisabled }
+
+// Candidates returns the enterprise providers in Terminal priority order.
+func (p TerminalPolicy) Candidates() ProofProviderConfigList { return slices.Clone(p.candidates) }
+
 // TerminalConfigQuery looks up the app's Terminal proof policy.
-type TerminalConfigQuery func(context.Context, *http.Client, core.LarkBrand, ClientAuth) (ProofProviderConfigList, error)
+type TerminalConfigQuery func(context.Context, *http.Client, core.LarkBrand, ClientAuth) (TerminalPolicy, error)
 
 // FetchTerminalConfig discovers the ordered proof providers for the current application.
 // Every failure, including a malformed success response, is returned; callers apply
-// ContinueAfterTerminalLookupFailure. Local private_key_jwt skips the lookup and returns nil.
-func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca ClientAuth) (ProofProviderConfigList, error) {
+// ContinueAfterTerminalLookupFailure. Both client_secret and local private_key_jwt
+// authentication are supported.
+func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca ClientAuth) (TerminalPolicy, error) {
+	if ca.AppID == "" {
+		return TerminalPolicy{}, errs.NewConfigError(errs.SubtypeInvalidConfig, "Terminal configuration lookup requires an app ID")
+	}
 	if ca.AssertionProvider != nil {
-		if ca.AssertionProvider.Name() == dpop.LocalKeyProviderName {
-			return nil, nil
+		if ca.AssertionProvider.Name() != dpop.LocalKeyProviderName {
+			return TerminalPolicy{}, errs.NewConfigError(errs.SubtypeInvalidConfig, "Terminal configuration lookup requires client_secret or private_key_jwt_local_keypair authentication")
 		}
-		return nil, errs.NewConfigError(errs.SubtypeInvalidConfig, "Terminal configuration lookup requires client_secret authentication")
+	} else if ca.AppSecret == "" {
+		return TerminalPolicy{}, errs.NewConfigError(errs.SubtypeInvalidConfig, "Terminal configuration lookup requires an app ID and app secret")
 	}
-	if ca.AppID == "" || ca.AppSecret == "" {
-		return nil, errs.NewConfigError(errs.SubtypeInvalidConfig, "Terminal configuration lookup requires an app ID and app secret")
+	form := url.Values{"client_id": {ca.AppID}}
+	if _, err := ca.ApplyTokenAuth(ctx, form, core.ClientAssertionAudience(brand), "", nil); err != nil {
+		return TerminalPolicy{}, err
 	}
-	form := url.Values{"client_id": {ca.AppID}, "client_secret": {ca.AppSecret}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, core.ResolveEndpoints(brand).Accounts+PathDeviceFlowConfiguration, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, errs.NewInternalError(errs.SubtypeSDKError, "could not create Terminal configuration request").WithCause(err)
+		return TerminalPolicy{}, errs.NewInternalError(errs.SubtypeSDKError, "could not create Terminal configuration request").WithCause(err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	// The secret and the returned signing policy are bound to this Accounts endpoint.
+	// Client credentials and the returned signing policy are bound to this Accounts endpoint.
 	client := &http.Client{Transport: httpClient.Transport, Timeout: httpClient.Timeout, Jar: httpClient.Jar,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		if errs.IsTyped(err) {
-			return nil, err
+			return TerminalPolicy{}, err
 		}
-		return nil, errs.NewNetworkError(errs.SubtypeNetworkTransport, "Terminal configuration request failed").WithCause(err)
+		return TerminalPolicy{}, errs.NewNetworkError(errs.SubtypeNetworkTransport, "Terminal configuration request failed").WithCause(err)
 	}
 	defer resp.Body.Close()
-	return readTerminalConfig(resp, brand, ca)
+	candidates, err := readTerminalConfig(resp, brand, ca)
+	if err != nil {
+		return TerminalPolicy{}, err
+	}
+	return NewTerminalPolicy(candidates...), nil
 }
 
 // ContinueAfterTerminalLookupFailure applies the Terminal lookup failure rules.
@@ -89,22 +137,23 @@ func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand cor
 // enterpriseBound credential) may continue once with ordinary authentication
 // after a network failure, HTTP 404, or malformed success response; the caller
 // must neither store nor clear the proof preference. Any other failure, and any
-// failure for an enterprise-bound app, returns lookupErr unchanged.
-func ContinueAfterTerminalLookupFailure(ctx context.Context, lookupErr error, brand core.LarkBrand, appID string, enterpriseBound bool, warnings io.Writer) error {
+// failure for an enterprise-bound app, returns lookupErr unchanged. On success
+// the returned policy is neither Known nor Disabled.
+func ContinueAfterTerminalLookupFailure(ctx context.Context, lookupErr error, brand core.LarkBrand, appID string, enterpriseBound bool, warnings io.Writer) (TerminalPolicy, error) {
 	if ctx.Err() != nil || enterpriseBound || !terminalLookupUnavailable(lookupErr) {
-		return lookupErr
+		return TerminalPolicy{}, lookupErr
 	}
 	config, err := core.LoadMultiAppConfig()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, core.ErrEmptyAppList) {
-		return lookupErr
+		return TerminalPolicy{}, lookupErr
 	}
 	if config.PreferredProofProvider(brand, appID) != "" {
-		return lookupErr
+		return TerminalPolicy{}, lookupErr
 	}
 	if warnings != nil {
 		fmt.Fprintf(warnings, "[lark-cli] [WARN] Terminal configuration lookup failed (%v); continuing with ordinary application authentication\n", lookupErr)
 	}
-	return nil
+	return TerminalPolicy{state: policyUnavailable}, nil
 }
 
 // terminalLookupUnavailable reports failures that do not express a server
@@ -179,7 +228,9 @@ func (r terminalConfigResponseBody) responseError(resp *http.Response, brand cor
 	if msg == "" {
 		msg = "Terminal configuration lookup failed"
 	}
-	msg = strings.ReplaceAll(msg, ca.AppSecret, "[redacted]")
+	if ca.AppSecret != "" {
+		msg = strings.ReplaceAll(msg, ca.AppSecret, "[redacted]")
+	}
 	if r.Code != 0 {
 		return errclass.BuildAPIError(map[string]any{"code": r.Code, "msg": msg, "log_id": r.LogID, "data": r.Data}, errclass.ClassifyContext{Brand: string(brand), AppID: ca.AppID})
 	}

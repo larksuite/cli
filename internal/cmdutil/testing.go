@@ -66,8 +66,8 @@ func TestFactory(t *testing.T, config *core.CliConfig) (*Factory, *bytes.Buffer,
 	)
 
 	f := &Factory{
-		QueryTerminalConfig: func(context.Context, *http.Client, core.LarkBrand, auth.ClientAuth) (auth.ProofProviderConfigList, error) {
-			return auth.ProofProviderConfigList{}, nil
+		QueryTerminalConfig: func(context.Context, *http.Client, core.LarkBrand, auth.ClientAuth) (auth.TerminalPolicy, error) {
+			return auth.NewTerminalPolicy(), nil
 		},
 		Config:         func() (*core.CliConfig, error) { return config, nil },
 		HttpClient:     func() (*http.Client, error) { return mockClient, nil },

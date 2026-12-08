@@ -167,10 +167,10 @@ func TestDeviceFlowOptionalAndRequiredProof(t *testing.T) {
 			}
 			return jsonResponse(`{"device_code":"device","interval":1,"expires_in":5}`), nil
 		})},
-		ClientAuth:           ClientAuth{AppID: "cli_a", AppSecret: "secret"},
-		Brand:                core.BrandFeishu,
-		DPoPMode:             core.DPoPModeDisabled,
-		ProofProviderConfigs: ProofProviderConfigList{{Name: dpop.AuthHelperProviderName}}, // No helper endpoint.
+		ClientAuth: ClientAuth{AppID: "cli_a", AppSecret: "secret"},
+		Brand:      core.BrandFeishu,
+		DPoPMode:   core.DPoPModeDisabled,
+		Policy:     NewTerminalPolicy(ProofProviderConfig{Name: dpop.AuthHelperProviderName}), // No helper endpoint.
 	}
 
 	grant, err := flow.Authorize(context.Background(), "")
@@ -180,7 +180,7 @@ func TestDeviceFlowOptionalAndRequiredProof(t *testing.T) {
 
 	// Resume a code previously issued with the helper after its policy was removed.
 	grant.ProofProvider = dpop.AuthHelperProviderName
-	flow.ProofProviderConfigs = nil
+	flow.Policy = TerminalPolicy{}
 	_, err = flow.PollToken(context.Background(), *grant)
 	if problem, ok := errs.ProblemOf(err); !ok || problem.Subtype != errs.SubtypeDPoPProofFailed || requests != 1 {
 		t.Fatalf("required helper: err = %v, requests = %d", err, requests)

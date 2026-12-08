@@ -29,12 +29,12 @@ var probeTimeout = 30 * time.Second
 // A new app can still verify its credentials when Terminal discovery is unavailable.
 // A failed lookup must never override an existing enterprise binding or a server rejection.
 func probeAfterTerminalLookupFailure(ctx context.Context, client *http.Client, ca auth.ClientAuth, brand core.LarkBrand, lookupErr error, warnings io.Writer) error {
-	if err := auth.ContinueAfterTerminalLookupFailure(ctx, lookupErr, brand, ca.AppID, false, warnings); err != nil {
+	if _, err := auth.ContinueAfterTerminalLookupFailure(ctx, lookupErr, brand, ca.AppID, false, warnings); err != nil {
 		return err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	token, err := credential.FetchTAT(probeCtx, client, brand, ca, core.DPoPModeDisabled, nil, "", warnings)
+	token, err := credential.FetchTAT(probeCtx, client, brand, ca, core.DPoPModeDisabled, auth.TerminalPolicy{}, "", warnings)
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err
@@ -49,13 +49,14 @@ func probeAfterTerminalLookupFailure(ctx context.Context, client *http.Client, c
 
 // Ordinary app setup treats ambiguous network failures as best effort. Enterprise
 // setup must verify the grant and resource proof before saving its configuration.
-func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAuth, brand core.LarkBrand, candidates auth.ProofProviderConfigList) (string, error) {
+func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAuth, brand core.LarkBrand, policy auth.TerminalPolicy) (string, error) {
+	enterprise := len(policy.Candidates()) > 0
 	if factory == nil {
 		return "", nil
 	}
 	httpClient, err := factory.HttpClient()
 	if err != nil {
-		if len(candidates) > 0 {
+		if enterprise {
 			return "", errs.NewNetworkError(errs.SubtypeNetworkTransport, "could not create the enterprise probe client: %v", err).WithCause(err)
 		}
 		return "", nil
@@ -68,13 +69,13 @@ func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAu
 	if factory.IOStreams != nil {
 		warnings = factory.IOStreams.ErrOut
 	}
-	result, err := credential.FetchTAT(ctx, httpClient, brand, ca, core.DPoPModeDisabled, candidates, "", warnings)
+	result, err := credential.FetchTAT(ctx, httpClient, brand, ca, core.DPoPModeDisabled, policy, "", warnings)
 	if err != nil {
 		// Preserve token resolution's typed failures; ambiguous failures stay silent.
 		if errs.IsTyped(err) {
 			return "", err
 		}
-		if len(candidates) > 0 {
+		if enterprise {
 			return "", errs.NewNetworkError(errs.SubtypeNetworkTransport, "could not verify the enterprise tenant grant: %v", err).WithCause(err)
 		}
 		return "", nil
@@ -84,7 +85,7 @@ func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAu
 	}
 
 	// A successful grant already verifies a local signing key.
-	if ca.AssertionProvider != nil && len(candidates) == 0 {
+	if ca.AssertionProvider != nil && !enterprise {
 		return "", nil
 	}
 	// The OpenAPI transport signs the probe for the token actually issued.
@@ -93,7 +94,7 @@ func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAu
 	body := []byte(fmt.Sprintf(`{"from":"lark-cli/%s"}`, build.Version))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		if len(candidates) > 0 {
+		if enterprise {
 			return "", errs.NewInternalError(errs.SubtypeSDKError, "could not create the enterprise probe request: %v", err).WithCause(err)
 		}
 		return "", nil
@@ -106,13 +107,13 @@ func runProbe(parent context.Context, factory *cmdutil.Factory, ca auth.ClientAu
 		if problem, ok := errs.ProblemOf(err); ok && (problem.Category == errs.CategoryPolicy || result.DPoP != nil) {
 			return "", err
 		}
-		if len(candidates) > 0 {
+		if enterprise {
 			return "", errs.NewNetworkError(errs.SubtypeNetworkTransport, "enterprise TAT resource probe failed: %v", err).WithCause(err)
 		}
 		return "", nil
 	}
 	defer resp.Body.Close()
-	if len(candidates) > 0 {
+	if enterprise {
 		var response struct {
 			Code *int `json:"code"`
 		}
