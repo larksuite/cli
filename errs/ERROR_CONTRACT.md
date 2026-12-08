@@ -137,7 +137,7 @@ before the OAuth request. Failure to prepare the pair returns
 `authentication/client_assertion_failed` and preserves the underlying cause.
 
 Each Helper proof request is preceded by a valid `running` heartbeat over its local IPC HTTP `/rpc` endpoint.
-The CLI reports Helper business errors (preserving optional `code`, `stage`, `reason`, `message`, and `retryable` fields without rejecting partial error objects), malformed replies, and failures during proof issuance immediately; `retryable: true` from a Helper business error is surfaced on the CLI's typed error.
+Once `heartbeat` confirms local IPC reachability, any Helper operation failure where IPC dialing succeeded is retried once within the single request timeout budget. If the retry also fails, the CLI reports Helper business errors (preserving optional `code`, `stage`, `reason`, `message`, and `retryable` fields without rejecting partial error objects), malformed replies, and transport failures immediately; `retryable: true` from a Helper business error is surfaced on the CLI's typed error.
 On first acquisition a local IPC outage allows the next configured enterprise provider.
 When every candidate is unavailable, the CLI warns and tries ordinary application authentication once; if that
 fallback fails with a `policy` error (such as `21001` or `21002`), the returned error preserves the upstream

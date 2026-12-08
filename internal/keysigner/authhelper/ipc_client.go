@@ -26,10 +26,16 @@ const (
 	maxReplyBytes   = 1 << 20
 	//nolint:urlrewrite // local Auth-Helper IPC synthetic URL routed exclusively over a Unix socket or named pipe
 	rpcEndpointURL = "http://localhost/rpc"
+
+	defaultConnectTimeout = 5 * time.Second
+	defaultRequestTimeout = 30 * time.Second
+	operationMaxRetries   = 1
 )
 
+var operationRetryDelay = 500 * time.Millisecond
+
 // IPCClient connects to the configured local endpoint for each operation.
-// Zero timeouts use 2s for dialing and 30s per request.
+// Zero timeouts use 5s for dialing and 30s per request.
 type IPCClient struct {
 	Endpoint       string
 	ConnectTimeout time.Duration
@@ -152,10 +158,56 @@ func (c IPCClient) call(ctx context.Context, operation string, params, result an
 	if operation == "heartbeat" {
 		return nil
 	}
-	if _, err := c.exchange(ctx, operation, params, result); err != nil {
-		return fmt.Errorf("auth-helper %s: %w", operation, err)
+	// Once IPC is confirmed reachable by heartbeat, retry any operation failure
+	// once within the single request-timeout budget.
+	opCtx, cancel := context.WithTimeout(ctx, c.requestTimeout())
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		dialFailed, err = c.exchange(opCtx, operation, params, result)
+		if err == nil {
+			return nil
+		}
+		if attempt >= operationMaxRetries || dialFailed || opCtx.Err() != nil {
+			return fmt.Errorf("auth-helper %s: %w", operation, err)
+		}
+		if deadline, ok := opCtx.Deadline(); ok && time.Until(deadline) <= operationRetryDelay {
+			return fmt.Errorf("auth-helper %s: %w", operation, err)
+		}
+		if waitErr := sleepContext(opCtx, operationRetryDelay); waitErr != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("auth-helper %s: %w", operation, ctx.Err())
+			}
+			return fmt.Errorf("auth-helper %s: %w", operation, err)
+		}
 	}
-	return nil
+}
+
+func (c IPCClient) connectTimeout() time.Duration {
+	if c.ConnectTimeout <= 0 {
+		return defaultConnectTimeout
+	}
+	return c.ConnectTimeout
+}
+
+func (c IPCClient) requestTimeout() time.Duration {
+	if c.RequestTimeout <= 0 {
+		return defaultRequestTimeout
+	}
+	return c.RequestTimeout
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func probeError(ctx context.Context, err error) error {
@@ -174,14 +226,8 @@ func isTransportError(err error) bool {
 }
 
 func (c IPCClient) exchange(ctx context.Context, operation string, params, result any) (bool, error) {
-	connectTimeout := c.ConnectTimeout
-	if connectTimeout == 0 {
-		connectTimeout = 2 * time.Second
-	}
-	requestTimeout := c.RequestTimeout
-	if requestTimeout == 0 {
-		requestTimeout = 30 * time.Second
-	}
+	connectTimeout := c.connectTimeout()
+	requestTimeout := c.requestTimeout()
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
