@@ -14,12 +14,15 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
 
 	"github.com/larksuite/cli/errs"
 )
@@ -221,5 +224,104 @@ func TestWindowsNamedPipeHeartbeatAndBusinessError(t *testing.T) {
 	problem, ok := errs.ProblemOf(bizErr)
 	if !ok || problem.Hint != "" || !strings.Contains(problem.Message, "identity_untrusted (stage=agent_identification, reason=identity_evidence_invalid)") {
 		t.Fatalf("business error problem = %+v", problem)
+	}
+}
+
+func TestWindowsDialSupportsHardenedPipeDACLAndCallerIdentification(t *testing.T) {
+	// Mirror hardened Auth-Helper pipe ACL: grant only SYNCHRONIZE |
+	// FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_WRITE_DATA (0x00100083)
+	// to callers (including AppContainer tokens), deliberately omitting
+	// FILE_WRITE_ATTRIBUTES and READ_CONTROL so GENERIC_READ|GENERIC_WRITE
+	// fails with ERROR_ACCESS_DENIED.
+	const sddl = "D:P(A;;FA;;;SY)(A;;0x00100083;;;WD)(A;;0x00100083;;;AC)"
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString: %v", err)
+	}
+	endpoint := testPipeName(t, "lark-cli-hardened-")
+	p16, err := windows.UTF16PtrFromString(endpoint)
+	if err != nil {
+		t.Fatalf("UTF16PtrFromString: %v", err)
+	}
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+	hPipe, err := windows.CreateNamedPipe(
+		p16,
+		windows.PIPE_ACCESS_DUPLEX,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT|windows.PIPE_REJECT_REMOTE_CLIENTS,
+		1,
+		4096,
+		4096,
+		0,
+		sa,
+	)
+	if err != nil {
+		t.Fatalf("CreateNamedPipe: %v", err)
+	}
+	defer windows.CloseHandle(hPipe)
+
+	// Confirm the pipe DACL actually rejects GENERIC_READ|GENERIC_WRITE
+	// (what winio.DialPipeContext requests).
+	denyCtx, denyCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer denyCancel()
+	if badConn, denyErr := winio.DialPipeContext(denyCtx, endpoint); denyErr == nil {
+		_ = badConn.Close()
+		t.Fatal("winio.DialPipeContext unexpectedly succeeded against hardened pipe DACL")
+	} else if !errors.Is(denyErr, os.ErrPermission) {
+		t.Fatalf("winio.DialPipeContext error = %v, want os.ErrPermission", denyErr)
+	}
+
+	advapi32 := windows.NewLazySystemDLL("advapi32.dll")
+	impersonateNamedPipeClient := advapi32.NewProc("ImpersonateNamedPipeClient")
+	revertToSelf := advapi32.NewProc("RevertToSelf")
+
+	serverErr := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		if err := windows.ConnectNamedPipe(hPipe, nil); err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+			serverErr <- err
+			return
+		}
+		defer windows.DisconnectNamedPipe(hPipe)
+
+		// Read one byte so the kernel binds the client's SQOS token before impersonation.
+		var b [1]byte
+		var n uint32
+		if err := windows.ReadFile(hPipe, b[:], &n, nil); err != nil {
+			serverErr <- err
+			return
+		}
+		r1, _, callErr := impersonateNamedPipeClient.Call(uintptr(hPipe))
+		if r1 == 0 {
+			serverErr <- callErr
+			return
+		}
+		defer revertToSelf.Call()
+
+		var tok windows.Token
+		if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &tok); err != nil {
+			serverErr <- err
+			return
+		}
+		defer tok.Close()
+		serverErr <- nil
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := dial(ctx, endpoint)
+	if err != nil {
+		t.Fatalf("dial(hardened pipe) failed: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatalf("conn.Write: %v", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server caller identification failed (PipeImpLevelAnonymous?): %v", err)
 	}
 }
