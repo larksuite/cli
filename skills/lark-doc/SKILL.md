@@ -21,14 +21,21 @@ metadata:
 ### 文档内容
 
 - **读取 / 摘要 — [`+fetch`](references/lark-doc-fetch.md)**：先读参考再获取文档。
-- **从零创作 — [`创建工作流`](references/lark-doc-create-workflow.md)**：先完整执行创建工作流，**简单任务不是跳过的理由**；
-- **导入 / 空文档 — [`+create`](references/lark-doc-create.md)**：仅创建空文档或原样导入用户提供的完整内容时，跳过创建工作流。
+- **从零创作**：按下方「从零创作」执行。
+- **导入 / 空文档 — [`+create`](references/lark-doc-create.md)**：原样导入用户提供的完整内容或创建空文档时直接使用。
 - **编辑 / block 直达链接 — [`+update`](references/lark-doc-update.md)**：语义改写、润色、重组、补写或排版均按 update 参考完成。
 
 ### 辅助能力
 
 - **草稿初始化、解析与统计 — [`+script`](references/lark-doc-script.md)**：支持解析文档 URL / token 与本地 XML，统计字数并返回字符诊断；不支持 Markdown 输入。
 - **历史版本 — [`+history-list` / `+history-revert` / `+history-revert-status`](references/lark-doc-history.md)**：查询、回滚文档历史版本或检查回滚任务状态。
+
+### 从零创作
+
+1. 确认读者任务、格式和硬约束，补齐所需资料和素材。写正文前按 [`+script`](references/lark-doc-script.md) 执行 `init-draft`。仅在有字数要求时填写 `word_count`（“约 N 字”按 ±10%），仅对确需最低数量的画板、图片和 HTML 块填写 `visual_plan.blocks`。无量化约束时传 `{}`。
+2. 按 [XML 参考](references/lark-doc-xml.md) 写入 `init-draft` 返回的 `draft_path`，后续命令在返回的 `cwd` 下执行。使用扩展标签时按需读取 [扩展标签参考](references/lark-doc-xml-extended-blocks.md)。
+3. 执行 `+script --command parse --content "@./<draft_path>"`，根据 `data.diagnostics[]` 局部修复，直到 `data.assessment.status` 为 `passed`。提交前按 XML 参考和用户要求复查正文及未纳入脚本校验的约束。
+4. 按 [`+create`](references/lark-doc-create.md) 提交已校验的内容。如果文档已创建但有警告或局部失败，按 [`+update`](references/lark-doc-update.md) 修复已有文档并用 `+fetch` 回查。交付文档链接，保留 `workspace` 及其中的创作草稿。
 
 ### 资源、画板与思维笔记
 

@@ -42,7 +42,6 @@ func TestEmbeddedDocsAffordanceComplementsShortcutMetadata(t *testing.T) {
 			},
 			skills: []string{
 				"lark-doc",
-				"lark-doc/references/lark-doc-create-workflow.md",
 				"lark-doc/references/lark-doc-create.md",
 				"lark-doc/references/lark-doc-xml.md",
 				"lark-doc/references/lark-doc-md.md",
