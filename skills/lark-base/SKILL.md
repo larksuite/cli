@@ -200,7 +200,7 @@ lark-cli base +record-batch-update \
 - `+record-history-list` 查询单条记录的变更事件，读取 [历史记录协议](references/lark-base-record-history-list.md)
 - 附件必须使用 `+record-upload-attachment` / `+record-download-attachment` / `+record-remove-attachment` 操作。
 
-`+record-upsert` 按 `--record-id` 是否存在决定语义，不按业务键判断新增还是更新：不带 `--record-id` 时发 `POST .../records`，带 `--record-id` 时发 `PATCH .../records/<record_id>`（1.0.96 `--dry-run` 实测）。即使写入的字段值在表中已存在（例如既有的 `orderId`），不带 `--record-id` 仍然只发一条 POST，不会查找或合并已有记录。需要按业务键去重时，先用 `+record-search` 查找，再带 `--record-id` 更新；这两步是独立请求，不是原子操作，并发写入可能为同一业务键各新增一行，因此同一 Table 的写入要串行执行。，结果是多出一条重复行。要按业务键去重，先用 `+record-search` 查到 `record_id` 再决定；批量场景用 `+record-batch-create` / `+record-batch-update`，不要循环调用单条命令。
+`+record-upsert` 按 `--record-id` 是否存在决定语义，不按业务键判断新增还是更新：不带 `--record-id` 时发 `POST .../records`，带 `--record-id` 时发 `PATCH .../records/<record_id>`（1.0.96 `--dry-run` 实测）。即使写入的字段值在表中已存在（例如既有的 `orderId`），不带 `--record-id` 仍然只发一条 POST，不会查找或合并已有记录。需要按业务键去重时，先用 `+record-search` 查找，再带 `--record-id` 更新；这两步是独立请求，不是原子操作，并发写入可能为同一业务键各新增一行，因此要把同一业务键的“查找 + 写入”整个过程串行执行（例如同一 Table 只用一个写入者），只串行写入请求本身不够。，结果是多出一条重复行。要按业务键去重，先用 `+record-search` 查到 `record_id` 再决定；批量场景用 `+record-batch-create` / `+record-batch-update`，不要循环调用单条命令。
 
 批量写入的 `--json` 必须是 JSON 对象，不是数组：传 `[{...}]` 会被拒绝，报 `--json must be a JSON object`。`+record-batch-update` 的形状是 `{"update_records":{"<record_id>":{...}}}`。CLI 不在本地校验这个形状，不匹配的对象也会被原样发往服务端，错误要到服务端才暴露。
 
