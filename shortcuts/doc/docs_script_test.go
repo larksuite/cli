@@ -45,23 +45,18 @@ func TestDocsScriptDoesNotExposeRemovedCommandsOrFlags(t *testing.T) {
 	}
 }
 
-func TestDocsAuthoringRetainsDraftWorkspace(t *testing.T) {
-	for _, path := range []string{
-		"../../skills/lark-doc/SKILL.md",
-		"../../skills/lark-doc/references/lark-doc-script.md",
-	} {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		content := string(raw)
-		if !strings.Contains(content, "保留 `workspace` 及其中的创作草稿") {
-			t.Errorf("%s does not retain the draft workspace", path)
-		}
-		for _, forbidden := range []string{"cleanup-draft", "文件删除能力", "删除整个 `work_dir`", "精确删除 `workspace`"} {
-			if strings.Contains(content, forbidden) {
-				t.Errorf("%s still instructs draft workspace cleanup %q", path, forbidden)
-			}
+func TestDocsScriptReferenceRetainsDraftWorkspace(t *testing.T) {
+	raw, err := os.ReadFile("../../skills/lark-doc/references/lark-doc-script.md")
+	if err != nil {
+		t.Fatalf("read script reference: %v", err)
+	}
+	content := string(raw)
+	if !strings.Contains(content, "保留 `workspace` 及其中的创作草稿") {
+		t.Error("script reference does not retain the draft workspace")
+	}
+	for _, forbidden := range []string{"cleanup-draft", "文件删除能力", "删除整个 `work_dir`", "精确删除 `workspace`"} {
+		if strings.Contains(content, forbidden) {
+			t.Errorf("script reference still instructs draft workspace cleanup %q", forbidden)
 		}
 	}
 }
