@@ -392,11 +392,7 @@ func (h *authHelperKeyHandle) tokenProofs(ctx context.Context, method, url strin
 	if err != nil {
 		return nil, err
 	}
-	if operation == TokenAcquire {
-		if err := h.setBinding(pair.Binding.KID, pair.Binding.JKT); err != nil {
-			return nil, err
-		}
-	} else if err := h.bind(pair.Binding.KID, pair.Binding.JKT); err != nil {
+	if err := h.setBinding(pair.Binding.KID, pair.Binding.JKT); err != nil {
 		return nil, err
 	}
 	return pair, nil
@@ -433,9 +429,9 @@ func (h *authHelperKeyHandle) binding() (kid, jkt string) {
 	return h.kid, h.jkt
 }
 
-// setBinding records the latest uncommitted binding returned by a TokenAcquire
-// call (for example across device-flow polling attempts where Auth-Helper
-// allocates a fresh key per acquire request and rejects kid on acquire).
+// setBinding records the latest binding returned by a token-endpoint proof
+// request (acquire or refresh), since Auth-Helper allocates a fresh key per
+// access-token issuance.
 func (h *authHelperKeyHandle) setBinding(kid, jkt string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -446,7 +442,7 @@ func (h *authHelperKeyHandle) setBinding(kid, jkt string) error {
 	return nil
 }
 
-// Pin the first reply (or stored binding) so refresh and resource proofs use the same key.
+// Pin the stored binding so resource proofs for an issued access token use the same key.
 func (h *authHelperKeyHandle) bind(kid, jkt string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

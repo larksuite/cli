@@ -51,8 +51,8 @@ type terminalPolicyState uint8
 const (
 	// policyNotQueried: no lookup was made for this operation. The zero value.
 	policyNotQueried terminalPolicyState = iota
-	// policyUnavailable: the lookup gave no server decision and ordinary
-	// authentication was allowed once (see ContinueAfterTerminalLookupFailure).
+	// policyUnavailable: the lookup failed and ordinary authentication was
+	// allowed once (see ContinueAfterTerminalLookupFailure).
 	policyUnavailable
 	// policyDisabled: Terminal explicitly returned no candidates.
 	policyDisabled
@@ -67,6 +67,7 @@ type TerminalPolicy struct {
 	state         terminalPolicyState
 	candidates    ProofProviderConfigList
 	fallbackCause error
+	lookupErr     error
 }
 
 // NewTerminalPolicy records a Terminal answer. No candidates means disabled.
@@ -131,33 +132,21 @@ func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand cor
 	return NewTerminalPolicy(candidates...), nil
 }
 
-// ContinueAfterTerminalLookupFailure applies the Terminal lookup failure rules.
-// After a network/5xx failure, HTTP 404, or malformed success response, the
-// caller may continue once with ordinary authentication. Explicit server
-// rejections (credential, policy, rate-limit, and business errors) and caller
-// cancellation return lookupErr unchanged. On success the returned policy is
-// neither Known nor Disabled.
+// ContinueAfterTerminalLookupFailure falls back once to ordinary application
+// authentication for any Terminal lookup failure unless ctx is already done.
+// On success the returned policy is neither Known nor Disabled, and preserves
+// lookupErr for any subsequent upstream policy hint.
 func ContinueAfterTerminalLookupFailure(ctx context.Context, lookupErr error, warnings io.Writer) (TerminalPolicy, error) {
-	if ctx.Err() != nil || !terminalLookupUnavailable(lookupErr) {
+	if lookupErr == nil {
+		return TerminalPolicy{}, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return TerminalPolicy{}, lookupErr
 	}
 	if warnings != nil {
 		fmt.Fprintf(warnings, "[lark-cli] [WARN] Terminal configuration lookup failed (%v); continuing with ordinary application authentication\n", lookupErr)
 	}
-	return TerminalPolicy{state: policyUnavailable}, nil
-}
-
-// terminalLookupUnavailable reports failures that do not express a server
-// decision: transport failures and timeouts, server errors, HTTP 404, and a
-// malformed success response. Credential, policy, and rate-limit rejections do.
-func terminalLookupUnavailable(err error) bool {
-	p, ok := errs.ProblemOf(err)
-	if !ok {
-		return false
-	}
-	return p.Category == errs.CategoryNetwork ||
-		(p.Category == errs.CategoryAPI && p.Code == http.StatusNotFound) ||
-		(p.Category == errs.CategoryInternal && p.Subtype == errs.SubtypeInvalidResponse)
+	return TerminalPolicy{state: policyUnavailable, lookupErr: lookupErr}, nil
 }
 
 // readTerminalConfig reports SubtypeInvalidResponse only for a 2xx response, so

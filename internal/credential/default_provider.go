@@ -350,7 +350,7 @@ func (p *DefaultTokenProvider) doResolveTAT(ctx context.Context, previous *Token
 		policy, err = auth.RequeryAfterHelperFailure(ctx, httpClient, acct.Brand, ca, reissue.helperFailure, p.errOut)
 	} else {
 		policy, err = auth.FetchTerminalConfig(ctx, httpClient, acct.Brand, ca)
-		if err != nil && reissue.original == nil {
+		if err != nil {
 			policy, err = auth.ContinueAfterTerminalLookupFailure(ctx, err, p.errOut)
 		}
 	}

@@ -41,9 +41,9 @@ func resolveDPoPProvider(p ProofProviderConfig, store *dpop.KeyStore, clientID s
 // RequeryAfterHelperFailure selects a replacement grant from the latest Terminal policy
 // after the bound Helper became unreachable before any grant was sent. An allowed
 // device certificate is tried first; when no alternative enterprise provider is
-// configured or Terminal itself is unavailable, the returned policy allows falling
-// back once to ordinary authentication while preserving the Helper failure for
-// warnings and upstream policy hints. Explicit Terminal rejections still fail closed.
+// configured or the Terminal lookup fails for any reason, the returned policy allows
+// falling back once to ordinary authentication while preserving the Helper failure for
+// warnings and upstream policy hints.
 func RequeryAfterHelperFailure(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca ClientAuth, failure error, warnings io.Writer) (TerminalPolicy, error) {
 	if err := ctx.Err(); err != nil {
 		return TerminalPolicy{}, err
@@ -53,13 +53,12 @@ func RequeryAfterHelperFailure(ctx context.Context, httpClient *http.Client, bra
 	}
 	policy, err := FetchTerminalConfig(ctx, httpClient, brand, ca)
 	if err != nil {
-		if terminalLookupUnavailable(err) {
-			if warnings != nil {
-				fmt.Fprintf(warnings, "[lark-cli] [WARN] Terminal configuration lookup failed (%v); continuing with ordinary application authentication\n", err)
-			}
-			return TerminalPolicy{state: policyUnavailable, fallbackCause: failure}, nil
+		policy, err = ContinueAfterTerminalLookupFailure(ctx, err, warnings)
+		if err != nil {
+			return TerminalPolicy{}, err
 		}
-		return TerminalPolicy{}, err
+		policy.fallbackCause = failure
+		return policy, nil
 	}
 	if policy.Disabled() {
 		return policy, nil
@@ -188,13 +187,12 @@ func (p TerminalPolicy) Grant(ctx context.Context, required bool, warnings io.Wr
 		fmt.Fprintf(warnings, "[lark-cli] enterprise proof unavailable (%s); trying application authentication\n", enterpriseUnavailableSummary(last))
 	}
 	err := attempt(ProofProviderConfig{})
-	if last != nil {
+	if note := fallbackPolicyNote(last, p.lookupErr); note != "" {
 		if problem, ok := errs.ProblemOf(err); ok && problem.Category == errs.CategoryPolicy {
 			if cloned, ok := recovery.CloneTyped(err); ok {
 				err = cloned
 				problem, _ = errs.ProblemOf(err)
 			}
-			note := "configured enterprise proof was unavailable locally (" + enterpriseUnavailableSummary(last) + ")"
 			if problem.Hint == "" {
 				problem.Hint = note
 			} else if !strings.Contains(problem.Hint, note) {
@@ -203,6 +201,17 @@ func (p TerminalPolicy) Grant(ctx context.Context, required bool, warnings io.Wr
 		}
 	}
 	return err
+}
+
+func fallbackPolicyNote(localUnavailable, lookupErr error) string {
+	switch {
+	case localUnavailable != nil:
+		return "configured enterprise proof provider was unavailable locally (" + enterpriseUnavailableSummary(localUnavailable) + ")"
+	case lookupErr != nil:
+		return "Terminal configuration lookup failed (" + enterpriseUnavailableSummary(lookupErr) + ")"
+	default:
+		return ""
+	}
 }
 
 func enterpriseUnavailableSummary(err error) string {

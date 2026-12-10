@@ -214,9 +214,12 @@ func (k *Key) ID() string {
 	return k.id
 }
 
-// Device certificate signing uses Terminal policy instead of a stored key handle.
+// Only CLI-managed local keys retain a fixed key ID across UAT refreshes.
 func (k *Key) MatchesKeyID(id string) bool {
-	return k.ProofProviderName() == DeviceCertProviderName || (id != "" && k.ID() == id)
+	if k == nil {
+		return false
+	}
+	return k.ProofProviderName() != LocalKeyProviderName || (id != "" && k.ID() == id)
 }
 
 func (k *Key) Clock() *AdjustableClock {

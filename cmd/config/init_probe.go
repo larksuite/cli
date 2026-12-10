@@ -27,14 +27,15 @@ import (
 var probeTimeout = 30 * time.Second
 
 // An app can still verify its credentials with ordinary authentication when
-// Terminal discovery is unavailable. Explicit server rejections fail closed.
+// Terminal discovery fails for any reason (except caller cancellation).
 func probeAfterTerminalLookupFailure(ctx context.Context, client *http.Client, ca auth.ClientAuth, brand core.LarkBrand, lookupErr error, warnings io.Writer) error {
-	if _, err := auth.ContinueAfterTerminalLookupFailure(ctx, lookupErr, warnings); err != nil {
+	policy, err := auth.ContinueAfterTerminalLookupFailure(ctx, lookupErr, warnings)
+	if err != nil {
 		return err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	token, err := credential.FetchTAT(probeCtx, client, brand, ca, core.DPoPModeDisabled, auth.TerminalPolicy{}, warnings)
+	token, err := credential.FetchTAT(probeCtx, client, brand, ca, core.DPoPModeDisabled, policy, warnings)
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err

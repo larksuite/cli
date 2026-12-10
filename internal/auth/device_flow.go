@@ -121,6 +121,9 @@ func (f DeviceFlow) PollToken(ctx context.Context, grant DeviceAuthResponse) (*D
 
 func (f DeviceFlow) tryProviders(ctx context.Context, grant DeviceAuthResponse, attempt func(ProofProviderConfig) error) error {
 	policy := f.Policy
+	if policy.state == policyUnavailable {
+		return policy.Grant(ctx, false, f.ErrOut, attempt)
+	}
 	if grant.ProofProvider == dpop.AuthHelperProviderName {
 		p, err := policy.boundAuthHelper(grant.AuthHelperEndpoint)
 		if err != nil {

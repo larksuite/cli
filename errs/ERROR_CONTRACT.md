@@ -140,7 +140,7 @@ Each Helper proof request is preceded by a valid `running` heartbeat over its lo
 Once `heartbeat` confirms local IPC reachability, any Helper operation failure where IPC dialing succeeded is retried once within the single request timeout budget. If the retry also fails, the CLI reports Helper business errors (preserving optional `code`, `stage`, `reason`, `message`, and `retryable` fields without rejecting partial error objects), malformed replies, and transport failures immediately; `retryable: true` from a Helper business error is surfaced on the CLI's typed error.
 When a local enterprise proof provider is unavailable before the grant is sent (such as an unreachable Helper IPC endpoint, a missing platform endpoint, or an unavailable device certificate), the CLI moves to the next configured enterprise candidate in Terminal priority order.
 When every configured enterprise candidate is unavailable locally, the CLI warns and tries ordinary application authentication once (both on first setup and on subsequent calls); if that fallback fails with a `policy` error (such as `21001` or `21002`), the returned error preserves the upstream policy fields and appends the local enterprise proof unavailability reason to `hint`.
-When Terminal discovery fails with a network/5xx error, HTTP 404, or malformed 2xx response, the CLI warns and continues once with ordinary authentication (`config init`, `auth login`, tenant tokens, and UAT refresh alike, except explicit `21002` challenge recoveries and resuming an already enterprise-bound `--device-code`); explicit Terminal rejections (`invalid_client`, `401`/`403`, `429`, or business `code != 0`) still fail closed. `config init` saves the profile only after that fallback verification succeeds.
+When Terminal discovery fails for any reason (except caller cancellation), the CLI warns and continues once with ordinary application authentication across all flows (`config init`, `auth login` including `--device-code` resumption, tenant tokens, UAT refresh, `auth status --verify`, and `21002` challenge recoveries); if that ordinary fallback fails with a `policy` error (such as `21001` or `21002`), the returned error preserves the upstream policy fields and appends the Terminal lookup failure reason to `hint`. `config init` saves the profile only after that fallback verification succeeds.
 
 Daily user API calls with a valid stored UAT restore its persisted binding
 directly without querying Terminal. The CLI queries Terminal for user tokens
@@ -160,10 +160,9 @@ without a refresh token requires user authorization.
 If a previously selected Helper is unreachable before a request is sent, the CLI
 queries Terminal again. An allowed device certificate is tried first; if no
 alternative enterprise provider is available (including when Terminal returns
-`[]`, still lists only `auth-helper`, or is unavailable with a transient/404/malformed
-response), the CLI warns and falls back once to ordinary authentication while
+`[]`, still lists only `auth-helper`, or fails for any reason except caller
+cancellation), the CLI warns and falls back once to ordinary authentication while
 preserving the local Helper unavailability reason for any upstream `policy` hint.
-Explicit Terminal rejections still fail closed.
 A resource request uses the replacement token and its associated proof only after the grant
 succeeds, and is retried once. As with `21002`, an externally supplied token or a streaming
 request body that cannot be read again returns the original Helper error. A Token Endpoint

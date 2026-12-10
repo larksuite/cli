@@ -333,7 +333,7 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 	if err != nil {
 		return err
 	}
-	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient, false)
+	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient)
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err
@@ -451,7 +451,7 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 	if err != nil {
 		return err
 	}
-	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient, localCredentials && dpop.IsEnterpriseProvider(pending.ProofProvider))
+	flow, err := newLoginDeviceFlow(opts.Ctx, f, config, httpClient)
 	if err != nil {
 		if errs.IsTyped(err) {
 			return err
@@ -594,9 +594,8 @@ func rollbackCommittedLoginToken(appID, openID string, cause error) error {
 	return cause
 }
 
-// newLoginDeviceFlow applies the Terminal lookup failure rules. enterpriseBound
-// marks a pending device grant that an enterprise provider already obtained.
-func newLoginDeviceFlow(ctx context.Context, f *cmdutil.Factory, config *core.CliConfig, httpClient *http.Client, enterpriseBound bool) (larkauth.DeviceFlow, error) {
+// newLoginDeviceFlow applies the Terminal lookup failure rules.
+func newLoginDeviceFlow(ctx context.Context, f *cmdutil.Factory, config *core.CliConfig, httpClient *http.Client) (larkauth.DeviceFlow, error) {
 	ca, err := resolveClientAuth(f, config)
 	if err != nil {
 		return larkauth.DeviceFlow{}, err
@@ -613,7 +612,7 @@ func newLoginDeviceFlow(ctx context.Context, f *cmdutil.Factory, config *core.Cl
 	}
 	if f.QueryTerminalConfig != nil && (config.CredentialSource == "" || config.CredentialSource == core.CredentialSourceLocal) {
 		flow.Policy, err = f.QueryTerminalConfig(ctx, httpClient, config.Brand, ca)
-		if err != nil && !enterpriseBound {
+		if err != nil {
 			flow.Policy, err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, f.IOStreams.ErrOut)
 		}
 	}
