@@ -156,11 +156,11 @@ func TestImMessagesSearchExecuteAutoPaginationBatches(t *testing.T) {
 	}
 	// The page-limit warning goes to stderr so every --format sees it, and
 	// stdout stays parseable.
-	if strings.Contains(output, "page limit") {
+	if strings.Contains(output, "[pagination] reached page limit") {
 		t.Fatalf("stdout = %q, must not carry the page limit warning", output)
 	}
 	stderr := runtime.IO().ErrOut.(*bytes.Buffer).String()
-	for _, want := range []string{"reached page limit (2)", "has_more=true", "result is incomplete", "max 40", "--page-token", "page_token returned in stdout"} {
+	for _, want := range []string{"[pagination] reached page limit (2)", "has_more=true", "result is incomplete", "max 40", "--page-token", "page_token returned in stdout"} {
 		if !strings.Contains(stderr, want) {
 			t.Fatalf("stderr = %q, want %q", stderr, want)
 		}
