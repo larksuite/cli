@@ -19,7 +19,7 @@ import (
 // not for missing user input.
 
 func TestUpdateExistingProfileWithoutSecret_NilConfig_EmitsValidationError(t *testing.T) {
-	err := updateExistingProfileWithoutSecret(nil, "", "cli_test", core.BrandFeishu, "en", "")
+	err := updateExistingProfileWithoutSecret(nil, "", "cli_test", core.BrandFeishu, "en")
 	assertValidationParam(t, err, "--app-secret")
 }
 
@@ -32,7 +32,7 @@ func TestUpdateExistingProfileWithoutSecret_UnknownProfile_EmitsValidationError(
 			Brand:     core.BrandFeishu,
 		}},
 	}
-	err := updateExistingProfileWithoutSecret(existing, "missing-profile", "cli_test", core.BrandFeishu, "en", "")
+	err := updateExistingProfileWithoutSecret(existing, "missing-profile", "cli_test", core.BrandFeishu, "en")
 	assertValidationParam(t, err, "--app-secret")
 }
 
@@ -46,7 +46,7 @@ func TestUpdateExistingProfileWithoutSecret_NoCurrentApp_EmitsValidationError(t 
 			Brand:     core.BrandFeishu,
 		}},
 	}
-	err := updateExistingProfileWithoutSecret(existing, "", "cli_test", core.BrandFeishu, "en", "")
+	err := updateExistingProfileWithoutSecret(existing, "", "cli_test", core.BrandFeishu, "en")
 	assertValidationParam(t, err, "--app-secret")
 }
 
@@ -59,7 +59,7 @@ func TestUpdateExistingProfileWithoutSecret_AppIdMismatch_EmitsValidationError(t
 			Brand:     core.BrandFeishu,
 		}},
 	}
-	err := updateExistingProfileWithoutSecret(existing, "", "cli_different", core.BrandFeishu, "en", "")
+	err := updateExistingProfileWithoutSecret(existing, "", "cli_different", core.BrandFeishu, "en")
 	assertValidationParam(t, err, "--app-secret")
 }
 

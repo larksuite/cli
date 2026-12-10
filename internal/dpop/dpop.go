@@ -18,8 +18,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/keysigner"
 	"github.com/larksuite/cli/internal/keysigner/authhelper"
+	"github.com/larksuite/cli/internal/recovery"
 )
 
 const (
@@ -300,9 +302,22 @@ func (k *Key) signProof(ctx context.Context, request proofRequest) (string, erro
 	}
 	proof, err := k.handle.signProof(ctx, k, request)
 	if err != nil && k.ProofProviderName() == AuthHelperProviderName {
-		return "", authhelper.ProofError(errs.SubtypeDPoPProofFailed, err)
+		return "", authHelperProofError(k, errs.SubtypeDPoPProofFailed, err)
 	}
 	return proof, err
+}
+
+func authHelperProofError(key *Key, subtype errs.Subtype, err error) error {
+	proofErr := authhelper.ProofError(subtype, err)
+	if authhelper.IsBindingInvalid(err) {
+		if h := key.authHelper(); h != nil && h.provider.identity.CredentialType == extcred.TokenTypeUAT {
+			return recovery.Attach(proofErr, recovery.JoinHints("; ",
+				recovery.Join("", recovery.Text("the Auth-Helper DPoP binding for this user token is no longer valid")),
+				recovery.UserAuthorization(),
+			))
+		}
+	}
+	return proofErr
 }
 
 // ProofProviderName identifies the binding scheme independently of its native backend.

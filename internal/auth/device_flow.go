@@ -48,8 +48,6 @@ type DeviceAuthResponse struct {
 	Interval                int    `json:"interval"`
 	ProofProvider           string `json:"-"` // Selected locally for polling this device code.
 	AuthHelperEndpoint      string `json:"-"`
-	// Only this invocation's grant carries the policy re-queried during authorization.
-	refreshedPolicy TerminalPolicy
 }
 
 // DeviceFlowTokenData contains the token data from a successful device flow.
@@ -99,21 +97,18 @@ func ResolveOAuthEndpoints(brand core.LarkBrand) OAuthEndpoints {
 // Authorize requests a device code and records the proof provider that obtained it.
 func (f DeviceFlow) Authorize(ctx context.Context, scope string) (*DeviceAuthResponse, error) {
 	var grant *DeviceAuthResponse
-	refreshed, err := f.tryProviders(ctx, DeviceAuthResponse{}, func(p ProofProviderConfig) error {
+	err := f.tryProviders(ctx, DeviceAuthResponse{}, func(p ProofProviderConfig) error {
 		var err error
 		grant, err = f.authorizeWithProvider(ctx, scope, p)
 		return err
 	})
-	if grant != nil {
-		grant.refreshedPolicy = refreshed
-	}
 	return grant, err
 }
 
 // PollToken exchanges the device code using the proof policy for this login.
 func (f DeviceFlow) PollToken(ctx context.Context, grant DeviceAuthResponse) (*DeviceFlowResult, error) {
 	var result *DeviceFlowResult
-	_, err := f.tryProviders(ctx, grant, func(p ProofProviderConfig) error {
+	err := f.tryProviders(ctx, grant, func(p ProofProviderConfig) error {
 		var err error
 		result, err = f.pollWithProvider(ctx, grant, p)
 		if err == nil && result != nil && dpop.GrantStageOf(result.Err) == dpop.GrantProviderUnavailable {
@@ -124,39 +119,26 @@ func (f DeviceFlow) PollToken(ctx context.Context, grant DeviceAuthResponse) (*D
 	return result, err
 }
 
-func (f DeviceFlow) tryProviders(ctx context.Context, grant DeviceAuthResponse, attempt func(ProofProviderConfig) error) (TerminalPolicy, error) {
+func (f DeviceFlow) tryProviders(ctx context.Context, grant DeviceAuthResponse, attempt func(ProofProviderConfig) error) error {
 	policy := f.Policy
-	if grant.refreshedPolicy.Known() {
-		policy = grant.refreshedPolicy
-	}
 	if grant.ProofProvider == dpop.AuthHelperProviderName {
 		p, err := policy.boundAuthHelper(grant.AuthHelperEndpoint)
 		if err != nil {
-			return TerminalPolicy{}, err
+			return err
 		}
-		return TerminalPolicy{}, attempt(p)
+		return attempt(p)
 	}
 	if grant.ProofProvider == dpop.DeviceCertProviderName {
 		candidates := policy.Candidates()
 		matched := slices.DeleteFunc(slices.Clone(candidates), func(p ProofProviderConfig) bool {
 			return p.Name != dpop.DeviceCertProviderName
 		})
-		return TerminalPolicy{}, NewTerminalPolicy(matched...).Grant(ctx, dpop.DeviceCertProviderName, len(candidates) > 0, f.ErrOut, nil, attempt)
+		return NewTerminalPolicy(matched...).Grant(ctx, len(candidates) > 0, f.ErrOut, attempt)
 	}
 	if grant.DeviceCode != "" && grant.ProofProvider == "" {
-		return TerminalPolicy{}, attempt(ProofProviderConfig{})
+		return attempt(ProofProviderConfig{})
 	}
-	preferred, err := policy.Preferred(f.Brand, f.ClientAuth.AppID)
-	if err != nil {
-		return TerminalPolicy{}, err
-	}
-	var refreshed TerminalPolicy
-	err = policy.Grant(ctx, preferred, preferred != "", f.ErrOut, func(failure error) (TerminalPolicy, error) {
-		var queryErr error
-		refreshed, queryErr = RequeryAfterHelperFailure(ctx, f.HTTPClient, f.Brand, f.ClientAuth, failure, f.ErrOut)
-		return refreshed, queryErr
-	}, attempt)
-	return refreshed, err
+	return policy.Grant(ctx, false, f.ErrOut, attempt)
 }
 
 func (f DeviceFlow) authorizeWithProvider(ctx context.Context, scope string, p ProofProviderConfig) (*DeviceAuthResponse, error) {
@@ -181,7 +163,7 @@ func (f DeviceFlow) authorizeWithProvider(ctx context.Context, scope string, p P
 	form.Set("client_id", ca.AppID)
 	form.Set("scope", scope)
 	if helper, ok := ca.AssertionProvider.(*AuthHelperAssertionProvider); ok {
-		pair, err := helper.CreateASIAndDPoP(ctx, authhelper.TokenRequest{
+		pair, err := helper.CreateClientAssertionAndDPoP(ctx, authhelper.TokenRequest{
 			Identity:       authhelper.Identity{ClientID: ca.AppID, CredentialType: extcred.TokenTypeUAT},
 			HTM:            http.MethodPost,
 			HTU:            endpoints.DeviceAuthorization,
@@ -195,7 +177,7 @@ func (f DeviceFlow) authorizeWithProvider(ctx context.Context, scope string, p P
 			return nil, proofErr
 		}
 		form.Set("client_assertion_type", jwt.ClientAssertionType)
-		form.Set("client_assertion", pair.ASIToken)
+		form.Set("client_assertion", pair.ClientAssertionToken)
 	} else if ca.AssertionProvider != nil {
 		if _, err := ca.ApplyTokenAuth(ctx, form, core.ClientAssertionAudience(f.Brand), extcred.TokenTypeUAT, nil); err != nil {
 			return nil, err

@@ -6,10 +6,8 @@ package auth
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"path"
@@ -66,8 +64,9 @@ const (
 // state is explicit so an empty candidate list never means "not queried": only
 // a policy built from a Terminal answer can be Disabled.
 type TerminalPolicy struct {
-	state      terminalPolicyState
-	candidates ProofProviderConfigList
+	state         terminalPolicyState
+	candidates    ProofProviderConfigList
+	fallbackCause error
 }
 
 // NewTerminalPolicy records a Terminal answer. No candidates means disabled.
@@ -133,21 +132,13 @@ func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand cor
 }
 
 // ContinueAfterTerminalLookupFailure applies the Terminal lookup failure rules.
-// An app without an enterprise record (no saved proof preference and no
-// enterpriseBound credential) may continue once with ordinary authentication
-// after a network failure, HTTP 404, or malformed success response; the caller
-// must neither store nor clear the proof preference. Any other failure, and any
-// failure for an enterprise-bound app, returns lookupErr unchanged. On success
-// the returned policy is neither Known nor Disabled.
-func ContinueAfterTerminalLookupFailure(ctx context.Context, lookupErr error, brand core.LarkBrand, appID string, enterpriseBound bool, warnings io.Writer) (TerminalPolicy, error) {
-	if ctx.Err() != nil || enterpriseBound || !terminalLookupUnavailable(lookupErr) {
-		return TerminalPolicy{}, lookupErr
-	}
-	config, err := core.LoadMultiAppConfig()
-	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, core.ErrEmptyAppList) {
-		return TerminalPolicy{}, lookupErr
-	}
-	if config.PreferredProofProvider(brand, appID) != "" {
+// After a network/5xx failure, HTTP 404, or malformed success response, the
+// caller may continue once with ordinary authentication. Explicit server
+// rejections (credential, policy, rate-limit, and business errors) and caller
+// cancellation return lookupErr unchanged. On success the returned policy is
+// neither Known nor Disabled.
+func ContinueAfterTerminalLookupFailure(ctx context.Context, lookupErr error, warnings io.Writer) (TerminalPolicy, error) {
+	if ctx.Err() != nil || !terminalLookupUnavailable(lookupErr) {
 		return TerminalPolicy{}, lookupErr
 	}
 	if warnings != nil {

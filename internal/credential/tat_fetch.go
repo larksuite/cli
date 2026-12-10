@@ -74,18 +74,9 @@ type tatDPoPAttempt struct {
 // credential rejection.
 //
 // The caller owns the context timeout.
-func FetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca auth.ClientAuth, mode core.DPoPMode, policy auth.TerminalPolicy, preferred string, warnings io.Writer) (*FetchedToken, error) {
-	if preferred == "" {
-		var err error
-		preferred, err = policy.Preferred(brand, ca.AppID)
-		if err != nil {
-			return nil, err
-		}
-	}
+func FetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca auth.ClientAuth, mode core.DPoPMode, policy auth.TerminalPolicy, warnings io.Writer) (*FetchedToken, error) {
 	var token *FetchedToken
-	err := policy.Grant(ctx, preferred, preferred != "", warnings, func(err error) (auth.TerminalPolicy, error) {
-		return auth.RequeryAfterHelperFailure(ctx, httpClient, brand, ca, err, warnings)
-	}, func(provider auth.ProofProviderConfig) error {
+	err := policy.Grant(ctx, false, warnings, func(provider auth.ProofProviderConfig) error {
 		return auth.WithTATIssuanceLock(ctx, ca.AppID, func() error {
 			var issueErr error
 			token, issueErr = fetchTAT(ctx, httpClient, brand, ca, mode, provider, nil)

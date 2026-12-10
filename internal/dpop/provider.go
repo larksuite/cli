@@ -383,7 +383,7 @@ func (k *Key) authHelper() *authHelperKeyHandle {
 }
 
 func (h *authHelperKeyHandle) tokenProofs(ctx context.Context, method, url string, operation TokenOperation) (*authhelper.TokenProofs, error) {
-	pair, err := h.provider.client.CreateASIAndDPoP(ctx, authhelper.TokenRequest{
+	pair, err := h.provider.client.CreateClientAssertionAndDPoP(ctx, authhelper.TokenRequest{
 		Identity:       h.provider.identity,
 		HTM:            strings.ToUpper(method),
 		HTU:            url,

@@ -430,10 +430,7 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 		}
 		return errs.NewAuthenticationError(errs.SubtypeUnknown, "authorization failed: %s", result.Message)
 	}
-	if err := completeDeviceLogin(opts, config, msg, result.Token, finalScope, log); err != nil {
-		return err
-	}
-	return larkauth.CommitProofMethod(config.Brand, config.AppID, flow.Policy, result.Token.DPoP.Key().ProofProviderName())
+	return completeDeviceLogin(opts, config, msg, result.Token, finalScope, log)
 }
 
 // authLoginPollDeviceCode resumes the device flow by polling with a device code
@@ -501,10 +498,7 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 		return errs.NewAuthenticationError(errs.SubtypeUnknown, "authorization failed: %s", result.Message)
 	}
 	defer cleanupRequestedScope()
-	if err := completeDeviceLogin(opts, config, msg, result.Token, pending.RequestedScope, log); err != nil {
-		return err
-	}
-	return larkauth.CommitProofMethod(config.Brand, config.AppID, flow.Policy, result.Token.DPoP.Key().ProofProviderName())
+	return completeDeviceLogin(opts, config, msg, result.Token, pending.RequestedScope, log)
 }
 
 func completeDeviceLogin(opts *LoginOptions, config *core.CliConfig, msg *loginMsg, token *larkauth.DeviceFlowTokenData, requestedScope string, log func(string, ...interface{})) error {
@@ -578,7 +572,7 @@ func completeDeviceLogin(opts *LoginOptions, config *core.CliConfig, msg *loginM
 	}
 
 	// Update config — overwrite Users to single user, clean old tokens
-	if err := syncLoginUserToProfile(config, openId, userName, storedToken.DPoPProvider, f.IOStreams.ErrOut); err != nil {
+	if err := syncLoginUserToProfile(config, openId, userName, f.IOStreams.ErrOut); err != nil {
 		return rollbackCommittedLoginToken(config.AppID, openId, err)
 	}
 
@@ -619,15 +613,15 @@ func newLoginDeviceFlow(ctx context.Context, f *cmdutil.Factory, config *core.Cl
 	}
 	if f.QueryTerminalConfig != nil && (config.CredentialSource == "" || config.CredentialSource == core.CredentialSourceLocal) {
 		flow.Policy, err = f.QueryTerminalConfig(ctx, httpClient, config.Brand, ca)
-		if err != nil {
-			flow.Policy, err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, config.Brand, config.AppID, enterpriseBound, f.IOStreams.ErrOut)
+		if err != nil && !enterpriseBound {
+			flow.Policy, err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, f.IOStreams.ErrOut)
 		}
 	}
 	return flow, err
 }
 
 // syncLoginUserToProfile persists the logged-in user info into the named profile.
-func syncLoginUserToProfile(config *core.CliConfig, openID, userName, provider string, errOut io.Writer) error {
+func syncLoginUserToProfile(config *core.CliConfig, openID, userName string, errOut io.Writer) error {
 	multi, err := core.LoadMultiAppConfig()
 	if err != nil {
 		return errs.NewInternalError(errs.SubtypeStorage, "load config: %v", err).WithCause(err)
@@ -640,9 +634,6 @@ func syncLoginUserToProfile(config *core.CliConfig, openID, userName, provider s
 
 	oldUsers := append([]core.AppUser(nil), app.Users...)
 	app.Users = []core.AppUser{{UserOpenId: openID, UserName: userName}}
-	if dpop.IsEnterpriseProvider(provider) {
-		multi.SetPreferredProofProvider(config.Brand, config.AppID, provider)
-	}
 	if err := core.SaveMultiAppConfig(multi); err != nil {
 		return errs.NewInternalError(errs.SubtypeStorage, "save config: %v", err).WithCause(err)
 	}

@@ -186,7 +186,7 @@ func TestRunProbe_TATInvalidClient_ReturnsConfigError(t *testing.T) {
 	}
 	f, errBuf := fakeFactory(t, rt)
 
-	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
 
 	if rt.probeCalls != 0 {
 		t.Error("probe endpoint must not be called when TAT fails")
@@ -202,7 +202,7 @@ func TestRunProbe_TATOtherClientError_Propagates(t *testing.T) {
 		},
 	}
 	f, errBuf := fakeFactory(t, rt)
-	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
 	problem, ok := errs.ProblemOf(err)
 	if !ok || problem.Category != errs.CategoryAPI || problem.Subtype != errs.SubtypeInvalidScope || problem.Code != 20068 {
 		t.Fatalf("error = %+v, want api/invalid_scope code=20068", problem)
@@ -222,7 +222,7 @@ func TestRunProbe_TATHTTPNon200_Silent(t *testing.T) {
 			},
 		}
 		f, errBuf := fakeFactory(t, rt)
-		_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
+		err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
 		assertSilent(t, err, errBuf)
 	}
 }
@@ -234,7 +234,7 @@ func TestRunProbe_TATTransportError_Silent(t *testing.T) {
 		},
 	}
 	f, errBuf := fakeFactory(t, rt)
-	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
 	assertSilent(t, err, errBuf)
 }
 
@@ -245,7 +245,7 @@ func TestRunProbe_TATSuccess_ProbeFails_Silent(t *testing.T) {
 		},
 	}
 	f, errBuf := fakeFactory(t, rt)
-	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
 	if rt.probeCalls != 1 {
 		t.Errorf("probe should be called once, got %d", rt.probeCalls)
 	}
@@ -261,7 +261,7 @@ func TestRunProbe_TATSuccess_ProbePolicyError_Propagates(t *testing.T) {
 	}
 	f, errBuf := fakeFactory(t, rt)
 
-	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
 	var policyErr *errs.SecurityPolicyError
 	if !errors.As(err, &policyErr) {
 		t.Fatalf("runProbe() error = %T (%v), want *errs.SecurityPolicyError", err, err)
@@ -280,7 +280,7 @@ func TestRunProbe_ProbeRequestShape(t *testing.T) {
 		return jsonResp(http.StatusOK, `{"code":0,"access_token":"t-ok","token_type":"Bearer","expires_in":7200,"status_message":"Some scopes were silently trimmed"}`), nil
 	}}
 	f, errBuf := fakeFactory(t, rt)
-	if _, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{}); err != nil {
+	if err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := errBuf.String(); got != "[lark-cli] tat-client: "+statusMessage+"\n" {
@@ -307,7 +307,7 @@ func TestRunProbe_ProbeRequestShape(t *testing.T) {
 func TestRunProbe_LarkBrand_HostRoutedCorrectly(t *testing.T) {
 	rt := &fakeRT{}
 	f, _ := fakeFactory(t, rt)
-	if _, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandLark, auth.TerminalPolicy{}); err != nil {
+	if err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandLark, auth.TerminalPolicy{}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if rt.probeReq == nil {
@@ -324,7 +324,7 @@ func TestRunProbe_HTTPClientError_Silent(t *testing.T) {
 	f.HttpClient = func() (*http.Client, error) {
 		return nil, errors.New("client init failed")
 	}
-	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
 	assertSilent(t, err, errBuf)
 }
 
@@ -345,7 +345,7 @@ func TestRunProbe_TimeoutHonored(t *testing.T) {
 	f, errBuf := fakeFactory(t, rt)
 
 	start := time.Now()
-	_, err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, auth.TerminalPolicy{})
 	elapsed := time.Since(start)
 
 	if elapsed > time.Second {
@@ -372,7 +372,7 @@ func TestPrivateKeyJWTProbeTokenErrors(t *testing.T) {
 			}}
 			f, stderr := fakeFactory(t, rt)
 			ca := auth.ClientAuth{AppID: "cli_x", AssertionProvider: &auth.LocalAssertionProvider{Signer: newProbeTestSigner(t), KeyLabel: "agent-key"}}
-			_, err := runProbe(context.Background(), f, ca, core.BrandFeishu, auth.TerminalPolicy{})
+			err := runProbe(context.Background(), f, ca, core.BrandFeishu, auth.TerminalPolicy{})
 			if tc.rejected {
 				assertConfigRejection(t, err, stderr)
 			} else {
@@ -407,7 +407,7 @@ func TestRunProbe_EnterpriseCausePropagation(t *testing.T) {
 	f, _ := fakeFactory(t, &fakeRT{})
 	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	if _, err := runProbe(expiredCtx, f, probeTestClientAuth, core.BrandFeishu, enterprise); err == nil ||
+	if err := runProbe(expiredCtx, f, probeTestClientAuth, core.BrandFeishu, enterprise); err == nil ||
 		!strings.Contains(err.Error(), "could not verify the enterprise tenant grant: context deadline exceeded") {
 		t.Fatalf("runProbe() error = %v, want cause propagated", err)
 	}

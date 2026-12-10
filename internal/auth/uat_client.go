@@ -220,8 +220,7 @@ func (opts *UATCallOptions) ensureTerminalConfig(ctx context.Context, httpClient
 	ca := ClientAuth{AppID: opts.AppId, AppSecret: opts.AppSecret, AssertionProvider: opts.AssertionProvider}
 	policy, err := opts.QueryTerminalConfig(ctx, httpClient, opts.Domain, ca)
 	if err != nil && !requireSuccess {
-		bound := stored != nil && dpop.IsEnterpriseProvider(stored.DPoPProvider)
-		policy, err = ContinueAfterTerminalLookupFailure(ctx, err, opts.Domain, opts.AppId, bound, opts.ErrOut)
+		policy, err = ContinueAfterTerminalLookupFailure(ctx, err, opts.ErrOut)
 	}
 	if err != nil {
 		return err
@@ -256,11 +255,6 @@ func accessTokenResult(ctx context.Context, stored *StoredUAToken, binding *dpop
 		var err error
 		binding, err = opts.Policy.RestoreBinding(ctx, stored, opts.DPoPKeyStore)
 		if err != nil {
-			return nil, err
-		}
-	}
-	if !dpop.IsEnterpriseProvider(stored.DPoPProvider) && opts.Policy.Disabled() {
-		if err := ClearProofMethod(opts.Domain, opts.AppId); err != nil {
 			return nil, err
 		}
 	}
@@ -427,7 +421,8 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts *UATCallO
 	}
 	// A permitted stored binding is refreshed in place with the configuration
 	// bindingConfigs resolves; a binding change goes through the policy grant below.
-	keepBinding := stored.TokenType == StoredTokenTypeDPoP && !opts.needsNewGrant(stored) &&
+	keepBinding := opts.Policy.state != policyDisabled && opts.Policy.fallbackCause == nil &&
+		stored.TokenType == StoredTokenTypeDPoP && !opts.needsNewGrant(stored) &&
 		((stored.DPoPProvider == dpop.AuthHelperProviderName && !opts.hasHigherPriorityCandidate(stored)) ||
 			(stored.RefreshToken == "" && len(opts.Policy.candidates) > 0))
 	if keepBinding {
@@ -438,31 +433,38 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts *UATCallO
 		return refreshWithProvider(ctx, httpClient, *opts, stored, errOut, configs[0], forceRefresh)
 	}
 	if len(opts.Policy.candidates) == 0 {
+		if opts.Policy.fallbackCause != nil {
+			var saved *StoredUAToken
+			var binding *dpop.Binding
+			err := opts.Policy.Grant(ctx, false, errOut, func(p ProofProviderConfig) error {
+				var err error
+				saved, binding, err = refreshWithProvider(ctx, httpClient, *opts, stored, errOut, p, forceRefresh)
+				return err
+			})
+			return saved, binding, err
+		}
+		if opts.Policy.state == policyUnavailable {
+			if storedCfg, ok := stored.storedProofProviderConfig(); ok && dpop.IsEnterpriseProvider(storedCfg.Name) {
+				var saved *StoredUAToken
+				var binding *dpop.Binding
+				err := NewTerminalPolicy(storedCfg).Grant(ctx, false, errOut, func(p ProofProviderConfig) error {
+					var err error
+					saved, binding, err = refreshWithProvider(ctx, httpClient, *opts, stored, errOut, p, forceRefresh)
+					return err
+				})
+				return saved, binding, err
+			}
+			return refreshWithProvider(ctx, httpClient, *opts, stored, errOut, ProofProviderConfig{}, forceRefresh)
+		}
 		var p ProofProviderConfig
 		if !opts.Policy.Known() {
 			p, _ = stored.storedProofProviderConfig()
 		}
 		return refreshWithProvider(ctx, httpClient, *opts, stored, errOut, p, forceRefresh)
 	}
-	preferred := stored.DPoPProvider
-	if preferred == "" || preferred == dpop.LocalKeyProviderName {
-		var err error
-		preferred, err = opts.Policy.Preferred(opts.Domain, opts.AppId)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
 	var saved *StoredUAToken
 	var binding *dpop.Binding
-	requireEnterprise := preferred != "" || stored.TokenType == StoredTokenTypeDPoP || opts.DPoPMode.Required()
-	err := opts.Policy.Grant(ctx, preferred, requireEnterprise, errOut, func(failure error) (TerminalPolicy, error) {
-		ca := ClientAuth{AppID: opts.AppId, AppSecret: opts.AppSecret, AssertionProvider: opts.AssertionProvider}
-		policy, err := RequeryAfterHelperFailure(ctx, httpClient, opts.Domain, ca, failure, errOut)
-		if err == nil {
-			opts.Policy = policy
-		}
-		return policy, err
-	}, func(p ProofProviderConfig) error {
+	err := opts.Policy.Grant(ctx, false, errOut, func(p ProofProviderConfig) error {
 		var err error
 		saved, binding, err = refreshWithProvider(ctx, httpClient, *opts, stored, errOut, p, forceRefresh)
 		return err
@@ -479,9 +481,8 @@ func refreshWithProvider(ctx context.Context, httpClient *http.Client, opts UATC
 		return nil, nil, err
 	}
 	enterprise := dpop.IsEnterpriseProvider(provider.Name)
-	// An ordinary fallback can keep a valid Bearer without rotating its refresh token.
-	changeBinding := (wasBound && opts.needsNewGrant(stored)) ||
-		(enterprise && (!wasBound || !stored.matchesProofProvider(provider)))
+	// An ordinary fallback can keep a valid Bearer or local-key DPoP token without rotating it.
+	changeBinding := (wasBound && !stored.matchesProofProvider(provider)) || (enterprise && !wasBound)
 	replacement := changeBinding || forceRefresh
 	if replacement && stored.RefreshToken == "" {
 		return nil, nil, newNeedUserAuthorizationError(opts.UserOpenId, nil, recovery.JoinHints("; ",
@@ -582,7 +583,7 @@ func refreshWithProvider(ctx context.Context, httpClient *http.Client, opts UATC
 	clockRecoveryUsed := false
 	ordinaryAttempts := 0
 	for {
-		result := refreshOnce(ctx, httpClient, endpoint, clientAuth, opts, stored, proofKey, !clockRecoveryUsed)
+		result := refreshOnce(ctx, httpClient, endpoint, clientAuth, opts, stored, proofKey, changeBinding, !clockRecoveryUsed)
 		if (ordinaryAttempts > 0 || clockRecoveryUsed) && (dpop.GrantStageOf(result.err) == dpop.GrantProviderUnavailable || errors.Is(result.err, authhelper.ErrEndpointUnavailable)) {
 			// Never restart a rotating grant with another provider after a network attempt.
 			return nil, nil, dpop.MarkGrantSent(result.err)
@@ -597,9 +598,6 @@ func refreshWithProvider(ctx context.Context, httpClient *http.Client, opts UATC
 			}
 			if result.response.StatusMessage != "" {
 				fmt.Fprintf(errOut, "[lark-cli] uat-client: %s\n", result.response.StatusMessage)
-			}
-			if err := CommitProofMethod(opts.Domain, opts.AppId, opts.Policy, saved.DPoPProvider); err != nil {
-				return nil, nil, err
 			}
 			return saved, savedBinding, nil
 		}
@@ -711,7 +709,7 @@ func persistBoundTokenClock(opts UATCallOptions, stored *StoredUAToken, key *dpo
 	return nil
 }
 
-func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, clientAuth ClientAuth, opts UATCallOptions, stored *StoredUAToken, proofKey *dpop.Key, allowClockRecovery bool) refreshResult {
+func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, clientAuth ClientAuth, opts UATCallOptions, stored *StoredUAToken, proofKey *dpop.Key, changeBinding, allowClockRecovery bool) refreshResult {
 	request := refreshRequest{
 		GrantType:    "refresh_token",
 		RefreshToken: stored.RefreshToken,
@@ -911,7 +909,7 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 	}
 	// An ordinary grant may have a new Bearer binding under preferred mode.
 	// A refresh that retains its existing key must receive another DPoP token.
-	ordinarySwitch := len(opts.Policy.candidates) == 0 && opts.needsNewGrant(stored)
+	ordinarySwitch := (proofKey == nil || !dpop.IsEnterpriseProvider(proofKey.ProofProviderName())) && changeBinding
 	allowNewBearer := ordinarySwitch && !opts.DPoPMode.Required() && strings.EqualFold(parsed.TokenType, StoredTokenTypeBearer)
 	if ordinarySwitch && parsed.TokenType != "" && !strings.EqualFold(parsed.TokenType, StoredTokenTypeBearer) &&
 		!strings.EqualFold(parsed.TokenType, dpop.TokenType) {

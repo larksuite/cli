@@ -38,7 +38,7 @@ type ResourceRequest struct {
 	AccessToken string `json:"-"`
 }
 
-type createASIAndDPoPParams struct {
+type createClientAssertionAndDPoPParams struct {
 	TokenRequest
 	Scene string `json:"scene"`
 }
@@ -64,11 +64,11 @@ type DPoPProof struct {
 
 type TokenProofs struct {
 	DPoPProof
-	ASIToken     string `json:"asi_token"`
-	ASIExpiresAt int64  `json:"asi_token_expires_at"`
+	ClientAssertionToken     string `json:"asi_token"`
+	ClientAssertionExpiresAt int64  `json:"asi_token_expires_at"`
 }
 
-func (c IPCClient) CreateASIAndDPoP(ctx context.Context, req TokenRequest) (*TokenProofs, error) {
+func (c IPCClient) CreateClientAssertionAndDPoP(ctx context.Context, req TokenRequest) (*TokenProofs, error) {
 	htu, err := normalizeProofRequest(req.Identity, req.HTM, req.HTU)
 	if err != nil {
 		return nil, err
@@ -77,13 +77,13 @@ func (c IPCClient) CreateASIAndDPoP(ctx context.Context, req TokenRequest) (*Tok
 	if req.TokenOperation != "acquire" && !(req.CredentialType == extcred.TokenTypeUAT && req.TokenOperation == "refresh") {
 		return nil, errors.New("auth-helper token_operation must be acquire or a UAT refresh")
 	}
-	params := createASIAndDPoPParams{TokenRequest: req, Scene: "token_request"}
+	params := createClientAssertionAndDPoPParams{TokenRequest: req, Scene: "token_request"}
 	var proofs TokenProofs
 	if err := c.call(ctx, "create_asi_and_dpop", params, &proofs); err != nil {
 		return nil, err
 	}
-	if !isCompactJWS(proofs.ASIToken) || proofs.ASIExpiresAt <= 0 {
-		return nil, fmt.Errorf("%w: invalid ASI token or expiry", ErrProtocol)
+	if !isCompactJWS(proofs.ClientAssertionToken) || proofs.ClientAssertionExpiresAt <= 0 {
+		return nil, fmt.Errorf("%w: invalid ClientAssertion token or expiry", ErrProtocol)
 	}
 	if err := proofs.DPoPProof.validate(req.ClientID, ""); err != nil {
 		return nil, err

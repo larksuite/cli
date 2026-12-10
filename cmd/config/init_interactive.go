@@ -37,8 +37,6 @@ type configInitResult struct {
 	KeyRef     *core.KeyRef
 	KeyID      string // RFC 7638 thumbprint returned for the registered public key
 	Signer     keysigner.Signer
-
-	ProofProvider string // Verified by the resource probe before saving the profile.
 }
 
 // runInteractiveConfigInit shows an interactive TUI for config init.

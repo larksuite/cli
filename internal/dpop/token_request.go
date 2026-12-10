@@ -123,7 +123,7 @@ func (p *tokenEndpointProof) sign(req *http.Request) error {
 	}
 	if p.pair != nil {
 		if err := p.signPair(req); err != nil {
-			return authhelper.ProofError(errs.SubtypeClientAssertionFailed, err)
+			return authHelperProofError(p.key, errs.SubtypeClientAssertionFailed, err)
 		}
 		return nil
 	}
@@ -144,7 +144,7 @@ func (p *tokenEndpointProof) signPair(req *http.Request) error {
 	if err != nil {
 		return err
 	}
-	payload, err := p.pair.body(proofs.ASIToken)
+	payload, err := p.pair.body(proofs.ClientAssertionToken)
 	if err != nil {
 		return err
 	}

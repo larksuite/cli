@@ -333,7 +333,7 @@ func TestConfigInitPrivateKeyFileSelectsPrivateKeyJWTLocalKeyPair(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := runProbe(context.Background(), f, larkauth.ClientAuthFromConfig(cfg, signer), cfg.Brand, larkauth.TerminalPolicy{}); err != nil {
+			if err := runProbe(context.Background(), f, larkauth.ClientAuthFromConfig(cfg, signer), cfg.Brand, larkauth.TerminalPolicy{}); err != nil {
 				t.Fatal(err)
 			}
 			if rt.tatCalls != 2 {

@@ -486,7 +486,7 @@ func diagnoseUser(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, 
 		cancel()
 		if err != nil {
 			// Verify the same downgrade decision a real UAT refresh makes.
-			policy, err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, cfg.Brand, cfg.AppID, dpop.IsEnterpriseProvider(stored.DPoPProvider), f.IOStreams.ErrOut)
+			policy, err = larkauth.ContinueAfterTerminalLookupFailure(ctx, err, f.IOStreams.ErrOut)
 		}
 		if err != nil {
 			return withVerificationError(markVerifyFailed(err.Error(), "", ""), "User", err)

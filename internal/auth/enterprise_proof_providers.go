@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"slices"
 	"strings"
@@ -40,9 +39,11 @@ func resolveDPoPProvider(p ProofProviderConfig, store *dpop.KeyStore, clientID s
 }
 
 // RequeryAfterHelperFailure selects a replacement grant from the latest Terminal policy
-// after the bound Helper became unreachable before any grant was sent. A disabled
-// policy allows ordinary authentication; a policy without a device certificate
-// returns the Helper failure.
+// after the bound Helper became unreachable before any grant was sent. An allowed
+// device certificate is tried first; when no alternative enterprise provider is
+// configured or Terminal itself is unavailable, the returned policy allows falling
+// back once to ordinary authentication while preserving the Helper failure for
+// warnings and upstream policy hints. Explicit Terminal rejections still fail closed.
 func RequeryAfterHelperFailure(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca ClientAuth, failure error, warnings io.Writer) (TerminalPolicy, error) {
 	if err := ctx.Err(); err != nil {
 		return TerminalPolicy{}, err
@@ -51,21 +52,23 @@ func RequeryAfterHelperFailure(ctx context.Context, httpClient *http.Client, bra
 		return TerminalPolicy{}, failure
 	}
 	policy, err := FetchTerminalConfig(ctx, httpClient, brand, ca)
-	if p, ok := errs.ProblemOf(err); ok && p.Category == errs.CategoryInternal && p.Subtype == errs.SubtypeInvalidResponse {
-		// A malformed policy cannot replace the bound Helper; report the Helper failure.
-		if warnings != nil {
-			fmt.Fprintf(warnings, "[lark-cli] [WARN] %s\n", p.Message)
+	if err != nil {
+		if terminalLookupUnavailable(err) {
+			if warnings != nil {
+				fmt.Fprintf(warnings, "[lark-cli] [WARN] Terminal configuration lookup failed (%v); continuing with ordinary application authentication\n", err)
+			}
+			return TerminalPolicy{state: policyUnavailable, fallbackCause: failure}, nil
 		}
-		return TerminalPolicy{}, failure
+		return TerminalPolicy{}, err
 	}
-	if err != nil || policy.Disabled() {
-		return policy, err
+	if policy.Disabled() {
+		return policy, nil
 	}
 	alternatives := slices.DeleteFunc(policy.Candidates(), func(p ProofProviderConfig) bool { return p.Name != dpop.DeviceCertProviderName })
 	if len(alternatives) == 0 {
-		return TerminalPolicy{}, failure
+		return TerminalPolicy{state: policyUnavailable, fallbackCause: failure}, nil
 	}
-	return NewTerminalPolicy(alternatives...), nil
+	return TerminalPolicy{state: policyEnforced, candidates: alternatives, fallbackCause: failure}, nil
 }
 
 // helperEndpointMissing reports a Terminal Auth-Helper candidate without an IPC
@@ -146,8 +149,12 @@ func (p TerminalPolicy) RestoreBinding(ctx context.Context, stored *StoredUAToke
 // requested proof. Only a dpop.GrantProviderUnavailable failure moves the grant
 // to another provider. Without a usable candidate, required stops; otherwise the
 // grant falls back once to ordinary application authentication.
-func (p TerminalPolicy) Grant(ctx context.Context, preferred string, required bool, warnings io.Writer, requery func(error) (TerminalPolicy, error), attempt func(ProofProviderConfig) error) error {
-	var last, helperUnavailable error
+func (p TerminalPolicy) Grant(ctx context.Context, required bool, warnings io.Writer, attempt func(ProofProviderConfig) error) error {
+	last := p.fallbackCause
+	var helperUnavailable error
+	if errors.Is(last, authhelper.ErrEndpointUnavailable) {
+		helperUnavailable = last
+	}
 	for _, c := range p.candidates {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -167,14 +174,6 @@ func (p TerminalPolicy) Grant(ctx context.Context, preferred string, required bo
 			helperUnavailable = err
 		}
 		last = err
-	}
-	if helperUnavailable != nil && preferred == dpop.AuthHelperProviderName && requery != nil &&
-		!slices.ContainsFunc(p.candidates, func(c ProofProviderConfig) bool { return c.Name == dpop.DeviceCertProviderName }) {
-		alternatives, queryErr := requery(helperUnavailable)
-		if queryErr != nil {
-			return queryErr
-		}
-		return alternatives.Grant(ctx, "", !alternatives.Disabled(), warnings, nil, attempt)
 	}
 	if helperUnavailable != nil {
 		last = helperUnavailable
@@ -214,63 +213,4 @@ func enterpriseUnavailableSummary(err error) string {
 		return p.Message
 	}
 	return err.Error()
-}
-
-// Preferred returns the app's last successful enterprise proof method when the
-// policy still has enterprise candidates. Endpoints and selectors come from the policy.
-func (p TerminalPolicy) Preferred(brand core.LarkBrand, appID string) (string, error) {
-	if len(p.candidates) == 0 {
-		return "", nil
-	}
-	config, err := core.LoadMultiAppConfig()
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, core.ErrEmptyAppList) {
-		return "", nil
-	}
-	if err != nil {
-		return "", errs.NewInternalError(errs.SubtypeStorage, "could not read the app's proof method").WithCause(err)
-	}
-	return config.PreferredProofProvider(brand, appID), nil
-}
-
-// CommitProofMethod records the outcome of a successful grant: an enterprise
-// provider becomes the app's preference, and ordinary authentication under an
-// explicitly disabled policy clears it. Every other outcome leaves it untouched.
-func CommitProofMethod(brand core.LarkBrand, appID string, policy TerminalPolicy, provider string) error {
-	if dpop.IsEnterpriseProvider(provider) {
-		return rememberProofMethod(brand, appID, provider)
-	}
-	if policy.Disabled() {
-		return ClearProofMethod(brand, appID)
-	}
-	return nil
-}
-
-func rememberProofMethod(brand core.LarkBrand, appID, name string) error {
-	config, err := core.LoadMultiAppConfig()
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err == nil && config.SetPreferredProofProvider(brand, appID, name) {
-		err = core.SaveMultiAppConfig(config)
-	}
-	if err != nil {
-		return errs.NewInternalError(errs.SubtypeStorage, "could not store the app's proof method").WithCause(err)
-	}
-	return nil
-}
-
-// ClearProofMethod removes a cached enterprise proof preference after Terminal
-// explicitly returns an empty candidate list.
-func ClearProofMethod(brand core.LarkBrand, appID string) error {
-	config, err := core.LoadMultiAppConfig()
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, core.ErrEmptyAppList) {
-		return nil
-	}
-	if err == nil && config.ClearPreferredProofProvider(brand, appID) {
-		err = core.SaveMultiAppConfig(config)
-	}
-	if err != nil {
-		return errs.NewInternalError(errs.SubtypeStorage, "could not clear the app's proof method").WithCause(err)
-	}
-	return nil
 }

@@ -350,23 +350,14 @@ func (p *DefaultTokenProvider) doResolveTAT(ctx context.Context, previous *Token
 		policy, err = auth.RequeryAfterHelperFailure(ctx, httpClient, acct.Brand, ca, reissue.helperFailure, p.errOut)
 	} else {
 		policy, err = auth.FetchTerminalConfig(ctx, httpClient, acct.Brand, ca)
-		if err != nil {
-			previousBound := previous != nil && dpop.IsEnterpriseProvider(previous.DPoP.Key().ProofProviderName())
-			policy, err = auth.ContinueAfterTerminalLookupFailure(ctx, err, acct.Brand, acct.AppID, previousBound, p.errOut)
+		if err != nil && reissue.original == nil {
+			policy, err = auth.ContinueAfterTerminalLookupFailure(ctx, err, p.errOut)
 		}
 	}
 	if err != nil {
 		return nil, 0, err
 	}
-	var preferred string
-	if len(policy.Candidates()) > 0 {
-		if reissue.helperFailure != nil {
-			preferred = dpop.DeviceCertProviderName
-		} else if previous != nil && previous.spec.AppID == acct.AppID && previous.brand == acct.Brand && dpop.IsEnterpriseProvider(previous.DPoP.Key().ProofProviderName()) {
-			preferred = previous.DPoP.Key().ProofProviderName()
-		}
-	}
-	token, err := FetchTAT(ctx, httpClient, acct.Brand, ca, acct.DPoPMode, policy, preferred, p.errOut)
+	token, err := FetchTAT(ctx, httpClient, acct.Brand, ca, acct.DPoPMode, policy, p.errOut)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -381,9 +372,6 @@ func (p *DefaultTokenProvider) doResolveTAT(ctx context.Context, previous *Token
 	}
 	if reissue.original != nil && !grant.replaces(reissue.rejectedTokenHash) {
 		return nil, 0, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "tenant token reissue requires a new access token with its matching binding").WithCause(dpop.ErrBindingMismatch)
-	}
-	if err := auth.CommitProofMethod(acct.Brand, acct.AppID, policy, token.DPoP.Key().ProofProviderName()); err != nil {
-		return nil, 0, err
 	}
 	if token.StatusMessage != "" && p.errOut != nil {
 		fmt.Fprintf(p.errOut, "[lark-cli] tat-client: %s\n", token.StatusMessage)
