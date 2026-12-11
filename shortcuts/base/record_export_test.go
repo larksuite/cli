@@ -721,3 +721,23 @@ func recordMatrixPageWithRev(start, count int, hasMore bool, fieldID string, rev
 	page["rev"] = json.Number(fmt.Sprintf("%d", rev))
 	return page
 }
+
+func TestRecordAnalysisTipExplainsJSONBodyContinuation(t *testing.T) {
+	// +record-search rejects --offset together with --json, so the shared
+	// pagination tip must point JSON-body callers at the "offset" body field.
+	tip := recordAnalysisOutputTip
+	for _, want := range []string{"--offset in flag mode", `"offset" inside the --json body`, "--json rejects --offset"} {
+		if !strings.Contains(tip, want) {
+			t.Fatalf("recordAnalysisOutputTip missing %q: %s", want, tip)
+		}
+	}
+	found := false
+	for _, tipText := range BaseRecordSearch.Tips {
+		if tipText == recordAnalysisOutputTip {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("+record-search tips must include recordAnalysisOutputTip")
+	}
+}

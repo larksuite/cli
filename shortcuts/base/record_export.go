@@ -25,7 +25,7 @@ import (
 const (
 	maxInlineRecordReadLimit = 200
 	maxNDJSONRecordReadLimit = 2000
-	recordAnalysisOutputTip  = "Record reads default to ndjson; use --output ./records.ndjson for analysis, parsing, or comparison to keep long user data out of model context; process the records file with Python or another data analysis engine. Follow lark-base-record-query-and-analysis-sop.md for engine selection and complete-data checks. Ndjson defaults to limit 2000, so set a smaller --limit only for probes, previews, or an explicitly bounded result. Each list/search command makes one data request, up to 2000 records. If has_more is true, continue explicitly with --offset set to next_offset."
+	recordAnalysisOutputTip  = "Record reads default to ndjson; use --output ./records.ndjson for analysis, parsing, or comparison to keep long user data out of model context; process the records file with Python or another data analysis engine. Follow lark-base-record-query-and-analysis-sop.md for engine selection and complete-data checks. Ndjson defaults to limit 2000, so set a smaller --limit only for probes, previews, or an explicitly bounded result. Each list/search command makes one data request, up to 2000 records. If has_more is true, continue explicitly with next_offset: set --offset in flag mode, or set \"offset\" inside the --json body (--json rejects --offset)."
 )
 
 var recordExportNow = time.Now
