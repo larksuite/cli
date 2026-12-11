@@ -2604,7 +2604,7 @@
           "id": "chat.join_requests.handle",
           "path": "chats/{chat_id}/membership_applications/handle",
           "httpMethod": "POST",
-          "description": "批量审批入群申请（approve/reject，仅群主/管理员，user_access_token）。Approve or reject pending join requests in bulk (1-50 items, processed in order). Identity: `user` only (`user_access_token`); the caller must be the chat owner or an admin. `results[]` mirrors `items[]` in count and order — check each `result` (`success` / `failed` / `already_handled`); exit 0 does not mean every item succeeded",
+          "description": "批量审批入群申请（approve/reject，仅群主/管理员，user_access_token）。Approve or reject pending join requests in bulk (1-10 items, processed in order). Identity: `user` only (`user_access_token`); the caller must be the chat owner or an admin. `results[]` mirrors `items[]` in count and order — check each `result` (`success` / `failed` / `already_handled`); exit 0 does not mean every item succeeded",
           "parameters": {
             "chat_id": {
               "type": "string",
@@ -2647,7 +2647,7 @@
           "requestBody": {
             "items": {
               "type": "array",
-              "description": "待处理的申请项，1-50 条；按下标保序处理",
+              "description": "待处理的申请项，1-10 条；按下标保序处理",
               "required": true,
               "properties": {
                 "member_id": {
@@ -2724,7 +2724,7 @@
           "id": "chat.join_requests.list",
           "path": "chats/{chat_id}/membership_applications",
           "httpMethod": "GET",
-          "description": "列出群的待审批入群申请（仅群主/管理员，user_access_token）。List pending join requests for a chat. Identity: `user` only (`user_access_token`); the caller must be the chat owner or an admin. Paginated (`page_size` 1-100); stop on `has_more == false` — `page_token` is returned even on the last page, so paging while it is present never terminates",
+          "description": "列出群的待审批入群申请（仅群主/管理员，user_access_token）。List pending join requests for a chat. Identity: `user` only (`user_access_token`); the caller must be the chat owner or an admin. Paginated (`page_size` 1-20); stop on `has_more == false` — `page_token` is returned even on the last page, so paging while it is present never terminates",
           "parameters": {
             "chat_id": {
               "type": "string",
@@ -2766,7 +2766,7 @@
               "required": false,
               "description": "分页大小",
               "example": 20,
-              "max": "100",
+              "max": "20",
               "min": "1"
             },
             "page_token": {
