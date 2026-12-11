@@ -12,23 +12,18 @@ import (
 	"github.com/larksuite/cli/shortcuts/common"
 )
 
-// AppsFeatures reads an app's business feature switches (database in this release):
+// AppsFeatures reads an app's business feature switches from the server:
 // each feature's name and whether it is enabled. It is read-only: it never
 // prepares resources, issues credentials, or returns connection strings, and
 // enabled=true says nothing about local development readiness.
 var AppsFeatures = common.Shortcut{
 	Service:     appsService,
 	Command:     "+features",
-	Description: "List an app's business features (database) and whether each is enabled",
+	Description: "List the business features the server reports for an app and whether each is enabled",
 	Risk:        "read",
-	Tips: []string{
-		"Example: lark-cli apps +features --app-id <app_id>",
-		"Example: lark-cli apps +features --app-id <app_id> --operation-ref b3d93913-e777-4968-a00c-afd0a1c7ce44",
-		"Tip: name/enabled is the app's business switch; enabled=true does not mean local development is ready (locally run +env-pull and restart; in a Miaoda sandbox the platform applies it).",
-	},
-	Scopes:    []string{"spark:app:read"},
-	AuthTypes: []string{"user"},
-	HasFormat: true,
+	Scopes:      []string{"spark:app:read"},
+	AuthTypes:   []string{"user"},
+	HasFormat:   true,
 	Flags: []common.Flag{
 		{Name: "app-id", Desc: "app ID", Required: true},
 		{Name: "operation-ref", Desc: "idempotent_key of an earlier +feature-enable, to read that operation's state"},
@@ -56,14 +51,14 @@ var AppsFeatures = common.Shortcut{
 			// without app features answers the same way again.
 			data, err = callFeatureAPI(rctx.Ctx(), rctx, "GET", appFeaturesPath(appID), featuresQueryParams(rctx), nil)
 			if isFeatureAPIAbsentAnswer(err) {
-				return explainFeatureAPIMissing(err, appID)
+				return explainFeatureAPIMissing(err, appID, "")
 			}
 		}
 		if err != nil {
 			if authErr, ok := featureAuthFailure(err); ok {
 				return withFeatureAuthRecovery(authErr)
 			}
-			if ref := canonicalIdempotentKey(rctx.Str("operation-ref")); ref != "" && explainFeatureKeyNotKept(err, appID, ref) {
+			if ref := canonicalIdempotentKey(rctx.Str("operation-ref")); ref != "" && explainFeatureKeyNotKept(err, appID, "", ref) {
 				return err
 			}
 			return withAppsHint(err, appIDListHint)

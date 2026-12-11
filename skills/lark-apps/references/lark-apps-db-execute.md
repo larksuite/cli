@@ -1,6 +1,6 @@
 # apps +db-execute
 
-经妙搭服务端在应用数据库执行 SQL。运行时命令事实以 `lark-cli apps +db-execute --help` 为准。
+经妙搭服务端在应用 PostgreSQL 数据库执行 SQL。Base SQL 使用 [`+db-base-execute`](lark-apps-db-base.md)，不套用本页的 PG 结果解析与平台 SQL 模板。运行时命令事实以 `lark-cli apps +db-execute --help` 为准。
 
 > **写 SQL 前先看文末「平台 SQL 规范」**：妙搭底层是 PostgreSQL + 一层平台约束，SQL 内容不符合会被服务端直接拒或建出行为不对的表。最容易踩的三条：① 建业务表必须带 4 个审计列（`_created_at`/`_updated_at`/`_created_by`/`_updated_by`）+ 启用 RLS + 4 条 policy，一次调用里写全；② 人员字段用内置复合类型 `user_profile`（写入 `ROW('<user_id>')::user_profile`，查询解引用 `(field).user_id`）；③ `CREATE/DROP DATABASE·SCHEMA·USER·ROLE`、非白名单 `CREATE EXTENSION`、平台保留表 `auth`/`users` 会被硬拒，`online` 环境禁 DDL。
 

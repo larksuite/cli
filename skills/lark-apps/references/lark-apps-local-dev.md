@@ -1,6 +1,6 @@
 # lark-apps 本地开发
 
-适用：用户要把妙搭应用（full_stack、frontend 或 html）源码拉到本地，用本地 code agent/IDE 开发、再发布。调试数据库只适用于 `+get` 返回 `full_stack`、且 `+features` 里 `database` 为 `enabled=true` 的应用；frontend / html 应用没有数据库。
+适用：用户要把妙搭应用（full_stack、frontend 或 html）源码拉到本地，用本地 code agent/IDE 开发、再发布。数据库能力按[数据源选择](../SKILL.md#数据源选择)检查和开通。
 
 ## 新建 vs 已有应用
 
@@ -13,14 +13,16 @@
 
 ### full_stack
 
-`+create(full_stack)` -> 需要数据库时 `+features` 看 `database`，`enabled=false` 时 `+feature-enable --feature database`（见 [`lark-apps-features.md`](lark-apps-features.md)）-> `+init`（或手动 `+git-credential-init` + `git clone`）-> 读仓库 Skill -> `npm install && npm run dev` -> 按需 `+db-*` 调库 -> 非自动化改动按本页 commit/push/release；包含自动化 handler 时，在任何 release 前转到 [automation SOP](lark-apps-automation.md)，由它接管状态门禁和完整发布。
+`+create(full_stack)` → 按[数据源选择](../SKILL.md#数据源选择)检查和开通所需能力 → `+init`（或手动 `+git-credential-init` + `git clone`）→ 读仓库 Skill → `npm install && npm run dev` → 按项目指引验证读写 → 非自动化改动按本页 commit/push/release。包含自动化 handler 时，在任何 release 前转到 [automation SOP](lark-apps-automation.md)，由它接管状态门禁和完整发布。
+
+例如新建库存应用且只用飞书 Base，按需开通 `larkbase`，再按 [Base 指南](lark-apps-db-base.md) 创建或绑定表。下方是选择 PostgreSQL 的审批系统示例。
 
 ```bash
 # 新建 full_stack 应用
 lark-cli apps +create --as user --name "审批系统" --app-type full_stack \
   --description "支持登录、提交申请、多级审批、状态查询"
 
-# 需要数据库且 +features 显示 database enabled=false 时，先在服务端开启（+init 不会自动开库）
+# 本例选用 PostgreSQL，仅在 +features 列出 database 且 enabled=false 时执行开通
 lark-cli apps +features --as user --app-id app_xxx
 lark-cli apps +feature-enable --feature database --as user --app-id app_xxx
 
@@ -44,8 +46,8 @@ lark-cli apps +release-create --as user --app-id app_xxx --branch sprint/default
 
 `--app-type frontend` 表示用户没提数据库需求，建出来是哪种工程由服务端决定：以 `+create` 之后 `+get` 返回的 `app_type` 为准，`+init` 也按它拉工程。
 
-- 返回 `frontend`：纯前端应用（vite-react，无数据库）。流程与 full_stack 基本一致——`+init` 装依赖、`npm run dev`、commit/push/release——差别是无 `+db-*` 调库步骤。后续需要数据库/后端能力时不在本地升级，按 SKILL.md「后续加数据库 / 类型升级」引导到云端会话。
-- 返回 `full_stack`：按上面 full_stack 的流程开发，数据库默认未开启。需要数据库时按 [`lark-apps-features.md`](lark-apps-features.md) 用 `+features` / `+feature-enable --feature database` 开启，不用去云端会话。
+- 返回 `frontend`：纯前端应用（vite-react，无数据库）。流程与 full_stack 基本一致——`+init` 装依赖、`npm run dev`、commit/push/release——差别是无 `+db-*` 调库步骤。后续需要数据库/后端能力时不在本地升级，按[数据源选择](../SKILL.md#数据源选择)进入云端会话升级应用类型。
+- 返回 `full_stack`：按上面的 full_stack 流程开发。需要数据库时按[数据源选择](../SKILL.md#数据源选择)检查和开通所需能力。
 
 下面示例是返回 `frontend` 的情况：
 
@@ -137,11 +139,11 @@ lark-cli apps +release-create --app-id app_xxx
 - `git clone` / `git pull` / `git push` 如果报认证失败、401/403、credential helper 缺失或 token 过期，优先重新执行 `lark-cli apps +git-credential-init --app-id <app_id> --as user` 更新本地 Git 凭证，然后重试原 git 命令；刷新凭证也失败时，停止并向用户报告错误，不要换路；不要手动复制 token、不要把 token 拼进 remote URL。
 - 环境变量由脚手架在本地启动时处理；需要手动刷新时用 `+env-pull`。
 - 已在本地开发、后来要调用飞书 OpenAPI：`+lark-integration-get` 看绑定 → 没绑时 `+lark-integration-list` 找应用后 `+lark-integration-bind` → `+env-pull` → 停掉并重启 `npm run dev`（不是你起的进程就提醒用户重启）。解绑后，从本地环境文件中移除旧的 `LARK_APP_ID` 和 `LARK_APP_SECRET`，再重启开发进程。凭证由服务端写入环境变量，不要向用户要 app_secret（见 [`lark-apps-lark-integration.md`](lark-apps-lark-integration.md)）。
-- 已在本地开发、后来才需要数据库：`+features` → 用户确认后 `+feature-enable --feature database` → `+env-pull` → 停掉并重启 `npm run dev` → 建表 / 读写验证。`+init`、`+env-pull` 和启动脚本都不会自动开库；网页或另一台电脑开通后，从 `+env-pull` 这一步接续。
+- 已在本地开发、后来才需要数据库：按 [`lark-apps-features.md`](lark-apps-features.md) 选择并开通 PG 或 Base → `+env-pull` → 停掉并重启 `npm run dev` → 对应数据源读写验证。`+init`、`+env-pull` 和启动脚本都不会自动开库；网页或另一台电脑开通后，从 `+env-pull` 这一步接续。
 - 资源型文件（图片、字体、音视频等）不要直接引用本地路径，也不要提交到 git 仓库或以 base64 内联到代码中。先通过 `lark-cli apps +file-upload --app-id <app_id> --file <local_path>` 上传到应用文件存储，拿到返回的远端 URL 后在代码中引用该 URL。详情读 [`lark-apps-file.md`](lark-apps-file.md)。上传返回的链接按 app 隔离，不同应用必须各自重新上传，不能跨应用复用同一链接。
-- DB 调试用 `+db-table-list` / `+db-table-get` / `+db-execute`；不要裸连数据库或自行拼连接串。
-- DB 分 `dev` / `online`；使用 `--environment dev|online`，不要使用旧的 `--env`。只有确认应用已开启多环境时才引导 `--environment dev`；单环境应用省略 `--environment`（服务端选 online）或显式传 `--environment online`。在 dev 写入不能证明线上 handler 已验证。dev 的库结构变更要上线时，仍按应用发布链路走 `+release-create`，不要另造“数据库发布”步骤。
-- 存量单库应用需要 dev/online 多环境时，用 `+db-env-create --environment dev`。这是不可逆 high-risk 操作。
+- PG 调试用 `+db-table-list` / `+db-table-get` / `+db-execute`，Base 用 `+db-base-*`；不要裸连数据库或自行拼连接串。
+- PG 分 `dev` / `online`；使用 `--environment dev|online`，不要使用旧的 `--env`。只有确认应用已开启多环境时才引导 `--environment dev`；单环境应用省略 `--environment`（服务端选 online）或显式传 `--environment online`。在 dev 写入不能证明线上 handler 已验证。dev 的库结构变更要上线时，仍按应用发布链路走 `+release-create`，不要另造“数据库发布”步骤。
+- PG 存量单库应用需要 dev/online 多环境时，用 `+db-env-create --environment dev`。这是不可逆 high-risk 操作，不用于 Base。
 - 只从 `+list` 看到 `is_published=true`，不能证明本地刚推送的代码已经部署；必须有本轮 `+release-get finished`。
 
 ## 存量应用入口

@@ -29,10 +29,10 @@ import (
 //   - 2 source（list/get）
 //   - 4 Lark integration（list/get/bind/unbind）
 //   - 1 user-id-convert = 106。
-func TestAppsShortcuts_Returns106(t *testing.T) {
+func TestAppsShortcuts_Returns112(t *testing.T) {
 	got := Shortcuts()
-	if len(got) != 106 {
-		t.Fatalf("Shortcuts() returned %d entries, want 106", len(got))
+	if len(got) != 112 {
+		t.Fatalf("Shortcuts() returned %d entries, want 112", len(got))
 	}
 }
 
