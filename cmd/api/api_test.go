@@ -878,6 +878,57 @@ func TestNormalisePath(t *testing.T) {
 	}
 }
 
+func TestNormalisePath_RejectsFullURLOutsideOpenAPIs(t *testing.T) {
+	for _, raw := range []string{
+		"https://www.feishu.cn/approval/openapi/v2/file/upload",
+		"https://open.feishu.cn/approval/openapi/v2/file/upload",
+		"http://open.larksuite.com/api/v1/foo",
+		"https://open.feishu.cn/",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			got, err := normalisePath(raw)
+			if err == nil {
+				t.Fatalf("normalisePath(%q) = %q, want validation error", raw, got)
+			}
+			if got != "" {
+				t.Fatalf("normalisePath(%q) returned path %q alongside the error", raw, got)
+			}
+			var validationErr *errs.ValidationError
+			if !errors.As(err, &validationErr) {
+				t.Fatalf("normalisePath(%q) error = %T, want *errs.ValidationError", raw, err)
+			}
+			if validationErr.Subtype != errs.SubtypeInvalidArgument || validationErr.Param != "path" {
+				t.Fatalf("validation error = %#v, want invalid_argument for path", validationErr)
+			}
+			if strings.Contains(validationErr.Message, "/open-apis/https") {
+				t.Fatalf("validation message = %q, want the raw URL kept out of a synthesised path", validationErr.Message)
+			}
+		})
+	}
+}
+
+func TestApiCmd_FullURLOutsideOpenAPIsIsRejected(t *testing.T) {
+	f, stdout, _, _ := cmdutil.TestFactory(t, &core.CliConfig{
+		AppID: "test-app", AppSecret: "test-secret", Brand: core.BrandFeishu,
+	})
+
+	cmd := newTestApiCmd(f, nil)
+	cmd.SetArgs([]string{"POST", "https://www.feishu.cn/approval/openapi/v2/file/upload", "--as", "bot", "--dry-run"})
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("expected a full URL outside /open-apis to be rejected")
+	}
+	var validationErr *errs.ValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("error = %T, want *errs.ValidationError", err)
+	}
+	if validationErr.Subtype != errs.SubtypeInvalidArgument || validationErr.Param != "path" {
+		t.Fatalf("validation error = %#v, want invalid_argument for path", validationErr)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want no dry-run request for rejected input", stdout.String())
+	}
+}
 func TestNormalisePath_RejectsQueryAndFragment(t *testing.T) {
 	for _, raw := range []string{
 		"/open-apis/test?admin=true",

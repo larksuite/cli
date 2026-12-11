@@ -46,6 +46,10 @@ type APIOptions struct {
 
 var urlPrefixRe = regexp.MustCompile(`https?://[^/]+(/open-apis/.+)`)
 
+// absoluteURLRe matches an absolute URL of any scheme. Such input is never a
+// valid OpenAPI path, so it selects the URL-specific rejection message below.
+var absoluteURLRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.\-]*://`)
+
 func normalisePath(raw string) (string, error) {
 	if strings.ContainsAny(raw, "?#") {
 		return "", errs.NewValidationError(errs.SubtypeInvalidArgument,
@@ -53,9 +57,19 @@ func normalisePath(raw string) (string, error) {
 			WithHint("pass query parameters with --params and omit URL fragments").
 			WithParam("path")
 	}
-	if matches := urlPrefixRe.FindStringSubmatch(raw); len(matches) > 1 {
-		raw = matches[1]
-	} else if !strings.HasPrefix(raw, "/open-apis/") {
+	if absoluteURLRe.MatchString(raw) {
+		// A full URL is accepted only as a convenience wrapper around an
+		// /open-apis/ path. Prefixing anything else would build
+		// "/open-apis/https://host/..." and answer with an opaque 404.
+		if matches := urlPrefixRe.FindStringSubmatch(raw); len(matches) > 1 {
+			return matches[1], nil
+		}
+		return "", errs.NewValidationError(errs.SubtypeInvalidArgument,
+			"path must be an OpenAPI path, not a full URL").
+			WithHint("pass the path alone, e.g. /open-apis/calendar/v4/calendars; this command calls Open Platform endpoints only, so drop the scheme and host").
+			WithParam("path")
+	}
+	if !strings.HasPrefix(raw, "/open-apis/") {
 		raw = "/open-apis/" + strings.TrimPrefix(raw, "/")
 	}
 	return raw, nil
