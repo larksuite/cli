@@ -6,6 +6,7 @@ package event
 import (
 	"context"
 
+	"github.com/larksuite/cli/internal/core"
 	eventlib "github.com/larksuite/cli/internal/event"
 	appconsume "github.com/larksuite/cli/internal/event/application/consume"
 	"github.com/larksuite/cli/internal/event/catalog"
@@ -58,6 +59,13 @@ func readPreconditions(ctx context.Context, pf *preflightCtx, appVerErr, tokenEr
 		} else {
 			console.Detail = "console ledger unavailable"
 		}
+	case pf.identity == core.AsUser && pf.keyDef.SubscriptionType != eventlib.SubTypeCallback:
+		// CoCo patch (larksuite/cli#2833): the published app_versions ledger only
+		// lists bot-identity event subscriptions; user-identity events such as
+		// vc.note.generated_v1 never appear there even when subscribed. Treat the
+		// console check as unverifiable instead of refusing the stream.
+		console.Status = appconsume.PreconditionUnknown
+		console.Detail = "user-identity event subscriptions are not listed in app_versions; could not verify"
 	default:
 		if err := preflightEventTypes(pf); err != nil {
 			console.Status = appconsume.PreconditionBlocked
