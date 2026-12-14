@@ -83,6 +83,7 @@ func TestDefaultKeyStoreSoftwareFallbackLifecycle(t *testing.T) {
 	directory := isolateSoftwareStorage(t)
 	kc := &testMetadataStore{values: map[string]string{}}
 	store := NewKeyStore(kc)
+	provider := localKeyProvider{store: store}
 	var want []string
 	switch runtime.GOOS {
 	case "darwin":
@@ -109,20 +110,20 @@ func TestDefaultKeyStoreSoftwareFallbackLifecycle(t *testing.T) {
 		store.signers[i] = signer
 	}
 	ctx := context.Background()
-	if err := store.ProbeWritableContext(ctx); err != nil {
+	if err := store.ProbeWritable(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if locks, err := filepath.Glob(filepath.Join(directory, "*.json.lock")); err != nil || len(locks) != 0 {
 		t.Fatalf("software probe left key locks behind: %v, err = %v", locks, err)
 	}
-	key, err := store.GenerateContext(ctx)
+	key, _, err := provider.GenerateDPoPKey(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if key.Provider() != keysigner.SoftwareSignerName || key.SecurityLevel() != keysigner.SecurityLevelL3 {
 		t.Fatal("did not select L3 after unavailable platform backends")
 	}
-	if err := store.SaveContext(ctx, key); err != nil {
+	if err := key.Save(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lockDirectory := directory
@@ -134,7 +135,7 @@ func TestDefaultKeyStoreSoftwareFallbackLifecycle(t *testing.T) {
 	}
 	jkt, _ := key.Thumbprint()
 	reopened := NewKeyStore(kc)
-	loaded, err := reopened.LoadContext(ctx, key.ID())
+	loaded, err := reopened.Load(ctx, key.ID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,17 +143,17 @@ func TestDefaultKeyStoreSoftwareFallbackLifecycle(t *testing.T) {
 	if gotJKT != jkt || loaded.Provider() != keysigner.SoftwareSignerName {
 		t.Fatal("reopen changed the key or selected another backend")
 	}
-	if proof, err := loaded.SignProofContext(ctx, "GET", "https://example.test/resource"); err != nil || proof == "" {
+	if proof, err := loaded.signProof(ctx, proofRequest{method: "GET", url: "https://example.test/resource", tokenOperation: TokenAcquire}); err != nil || proof == "" {
 		t.Fatalf("reopened key cannot sign: %v", err)
 	}
 	files, err := filepath.Glob(filepath.Join(directory, "*.json"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("key files = %v, err = %v", files, err)
 	}
-	if err := reopened.DeleteKeyContext(ctx, loaded); err != nil {
+	if err := loaded.Delete(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reopened.Load(key.ID()); !errors.Is(err, ErrKeyNotFound) {
+	if _, err := reopened.Load(ctx, key.ID()); !errors.Is(err, ErrKeyNotFound) {
 		t.Fatalf("deleted metadata still loads: %v", err)
 	}
 	if _, err := reopened.signerByName(keysigner.SoftwareSignerName).PublicKey(ctx, keysigner.KeyRef{Label: key.ID()}); !errors.Is(err, keysigner.ErrKeyNotFound) {
@@ -221,14 +222,15 @@ func TestSoftwareSignerDoesNotReplaceMissingOrCorruptUnlockSecret(t *testing.T) 
 func TestReauthorizationReplacesKeysAfterSoftwareUnlockSecretIsLost(t *testing.T) {
 	directory := isolateSoftwareStorage(t)
 	kc := &testMetadataStore{values: map[string]string{}}
-	store := newKeyStoreWithSigners(kc, []keysigner.Signer{newSoftwareSigner(kc)})
+	store := NewKeyStore(kc, newSoftwareSigner(kc))
+	provider := localKeyProvider{store: store}
 	ctx := context.Background()
 
-	oldKey, err := store.GenerateContext(ctx)
+	oldKey, _, err := provider.GenerateDPoPKey(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveContext(ctx, oldKey); err != nil {
+	if err := oldKey.Save(ctx); err != nil {
 		t.Fatal(err)
 	}
 	unrelated := filepath.Join(directory, "notes.json")
@@ -237,7 +239,7 @@ func TestReauthorizationReplacesKeysAfterSoftwareUnlockSecretIsLost(t *testing.T
 	}
 	delete(kc.values, softwareUnlockAccount)
 
-	removed, err := store.RequireWritableForReauthorizationContext(ctx)
+	removed, err := provider.ProbeAndRecoverForReauthorization(ctx)
 	if err != nil || !removed {
 		t.Fatalf("reauthorization recovery = (%v, %v), want key removal", removed, err)
 	}
@@ -247,10 +249,10 @@ func TestReauthorizationReplacesKeysAfterSoftwareUnlockSecretIsLost(t *testing.T
 	if kc.values[softwareUnlockAccount] == "" {
 		t.Fatal("reauthorization did not establish a new software unlock secret")
 	}
-	if _, err := store.LoadContext(ctx, oldKey.ID()); !errors.Is(err, ErrKeyNotFound) {
+	if _, err := store.Load(ctx, oldKey.ID()); !errors.Is(err, ErrKeyNotFound) {
 		t.Fatalf("old key remained loadable after recovery: %v", err)
 	}
-	if _, err := store.GenerateContext(ctx); err != nil {
+	if _, _, err := provider.GenerateDPoPKey(ctx, ""); err != nil {
 		t.Fatalf("new key generation failed after recovery: %v", err)
 	}
 }

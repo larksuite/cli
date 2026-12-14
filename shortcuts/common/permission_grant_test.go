@@ -94,11 +94,11 @@ func TestAutoGrantStderrWarning_SkippedNoUserProjectsConcealedLogin(t *testing.T
 	}
 	result := AutoGrantCurrentUserDrivePermission(runtime, "tkn_doc", "docx")
 
-	const wantStderr = "Warning: resource was created with bot identity, but no current user open_id is configured, so auto-grant was skipped. Establish a current user identity through this distribution's supported authorization flow and retry, or grant permission manually.\n"
+	const wantStderr = "Warning: resource was created with bot identity, but no current user open_id is configured, so auto-grant was skipped. Establish a current user identity through supported authorization flow and retry, or grant permission manually.\n"
 	if got := stderr.String(); got != wantStderr {
 		t.Fatalf("concealed stderr changed:\n got: %q\nwant: %q", got, wantStderr)
 	}
-	const wantHint = "No current user identity (not logged in or session expired). Establish a current user identity through this distribution's supported authorization flow and retry, or grant permission manually via the Lark document UI."
+	const wantHint = "No current user identity (not logged in or session expired). Establish a current user identity through supported authorization flow and retry, or grant permission manually via the Lark document UI."
 	if got := result["hint"]; got != wantHint {
 		t.Fatalf("concealed hint changed:\n got: %#v\nwant: %q", got, wantHint)
 	}

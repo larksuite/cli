@@ -10,8 +10,6 @@ import (
 	"io/fs"
 	"path/filepath"
 
-	"github.com/gofrs/flock"
-
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/keychain"
 	"github.com/larksuite/cli/internal/keysigner"
@@ -50,7 +48,7 @@ func (s softwareSigner) open(allowCreate bool) (keysigner.Signer, error) {
 	})
 }
 
-func acquireUnlockSecretLock(ctx context.Context, directory string) (*flock.Flock, error) {
+func acquireUnlockSecretLock(ctx context.Context, directory string) (*signingstore.FileLock, error) {
 	lockDirectory, err := unlockSecretLockDirectory(directory)
 	if err != nil {
 		return nil, err
@@ -142,7 +140,7 @@ func missingSoftwareUnlockSecret(directory string) error {
 		recovery.TargetAuthLogin,
 		"run `lark-cli auth login` to replace the unrecoverable local DPoP key and re-authorize",
 	)).WithFallback(
-		"replace the unrecoverable local DPoP key through this distribution's supported authorization flow",
+		"replace the unrecoverable local DPoP key through supported authorization flow",
 	)
 	return recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 		"DPoP software unlock secret is missing; encrypted key directory: %q", directory).

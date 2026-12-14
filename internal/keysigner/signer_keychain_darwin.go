@@ -177,6 +177,14 @@ func loadFFI() error {
 		purego.RegisterLibFunc(&secKeyCopyExternal, sec, "SecKeyCopyExternalRepresentation")
 		purego.RegisterLibFunc(&secKeychainItemDelete, sec, "SecKeychainItemDelete")
 		purego.RegisterLibFunc(&secItemCopyMatching, sec, "SecItemCopyMatching")
+		purego.RegisterLibFunc(&secIdentityCreateWithCertificate, sec, "SecIdentityCreateWithCertificate")
+		purego.RegisterLibFunc(&secCertificateCopyData, sec, "SecCertificateCopyData")
+		purego.RegisterLibFunc(&secPolicyCreateBasicX509, sec, "SecPolicyCreateBasicX509")
+		purego.RegisterLibFunc(&secTrustCreateWithCertificates, sec, "SecTrustCreateWithCertificates")
+		purego.RegisterLibFunc(&secTrustSetNetworkFetchAllowed, sec, "SecTrustSetNetworkFetchAllowed")
+		purego.RegisterLibFunc(&secTrustGetCertificateCount, sec, "SecTrustGetCertificateCount")
+		purego.RegisterLibFunc(&secTrustGetCertificateAtIndex, sec, "SecTrustGetCertificateAtIndex")
+		purego.RegisterLibFunc(&secIdentityCopyPrivateKey, sec, "SecIdentityCopyPrivateKey")
 		purego.RegisterLibFunc(&secItemUpdate, sec, "SecItemUpdate")
 		purego.RegisterLibFunc(&secKeyCreateSignature, sec, "SecKeyCreateSignature")
 		purego.RegisterLibFunc(&secAccessControlCreate, sec, "SecAccessControlCreateWithFlags")
@@ -193,6 +201,9 @@ func loadFFI() error {
 			name   string
 		}{
 			{&kSecClass, sec, "kSecClass"},
+			{&kSecClassCertificate, sec, "kSecClassCertificate"},
+			{&kSecMatchLimit, sec, "kSecMatchLimit"},
+			{&kSecMatchLimitAll, sec, "kSecMatchLimitAll"},
 			{&kSecClassKey, sec, "kSecClassKey"},
 			{&kSecAttrKeyClass, sec, "kSecAttrKeyClass"},
 			{&kSecAttrKeyClassPrivate, sec, "kSecAttrKeyClassPrivate"},

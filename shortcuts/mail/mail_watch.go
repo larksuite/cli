@@ -432,7 +432,9 @@ var MailWatch = common.Shortcut{
 			info(fmt.Sprintf("Filter: label-ids=%s", strings.Join(setKeys(labelIDSet), ",")))
 		}
 
+		auth := client.WebSocketAuth{Config: runtime.Config, Credential: runtime.Factory.Credential}
 		cli := larkws.NewClient(runtime.Config.AppID, runtime.Config.AppSecret,
+			auth.Configure,
 			larkws.WithEventHandler(eventDispatcher),
 			larkws.WithDomain(domain),
 			larkws.WithLogger(sdkLogger),
@@ -486,6 +488,9 @@ var MailWatch = common.Shortcut{
 				}
 				if watchCtx.Err() != nil {
 					return nil
+				}
+				if auth.Err != nil {
+					return auth.Err
 				}
 				return errs.NewNetworkError(errs.SubtypeNetworkTransport, "WebSocket connection failed: %v", err).WithCause(err)
 			}

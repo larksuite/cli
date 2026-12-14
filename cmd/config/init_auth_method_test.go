@@ -332,7 +332,7 @@ func TestConfigInitPrivateKeyFileSelectsPrivateKeyJWTLocalKeyPair(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := runProbePrivateKeyJWTLocalKeyPair(context.Background(), f, cfg.Brand, cfg.AppID, signer, cfg.KeyLabel); err != nil {
+			if err := runProbe(context.Background(), f, larkauth.ClientAuthFromConfig(cfg, signer), cfg.Brand, true); err != nil {
 				t.Fatal(err)
 			}
 			if rt.tatCalls != 2 {
@@ -386,7 +386,8 @@ func TestConfigInitRejectsUnavailableSignerBeforeRegistration(t *testing.T) {
 			registrationStore: keylesshelper.NewKeyStore(tc.signer),
 		})
 		problem := assertRegistrationProblem(t, err, tc.cause, errs.CategoryConfig, errs.SubtypeInvalidClient)
-		if problem.Message != "this machine does not support --private-key-jwt" || !strings.Contains(problem.Hint, "omit --private-key-jwt") {
+		if problem.Message != "local signing check failed for --private-key-jwt" ||
+			!strings.Contains(problem.Hint, "omit --private-key-jwt") {
 			t.Fatalf("unexpected preflight error: %+v", problem)
 		}
 	}

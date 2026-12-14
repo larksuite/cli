@@ -25,7 +25,7 @@ func TestUserAuthorizationGolden(t *testing.T) {
 			visible: "run `lark-cli auth login --recommend --no-wait --json` to get device_code and verification_url; " +
 				"present verification_url to the user exactly and end this turn; after the user confirms authorization, " +
 				"run `lark-cli auth login --device-code <device_code>` in a later turn to finish login",
-			concealed: "obtain or refresh a user credential through this distribution's supported authorization flow, have the user complete authorization, then retry",
+			concealed: "obtain or refresh a user credential through supported authorization flow, have the user complete authorization, then retry",
 		},
 		{
 			name: "multiple scopes",
@@ -33,7 +33,7 @@ func TestUserAuthorizationGolden(t *testing.T) {
 			visible: "run `lark-cli auth login --scope \"docx:document drive:drive\" --no-wait --json` to get device_code and verification_url; " +
 				"present verification_url to the user exactly and end this turn; after the user confirms authorization, " +
 				"run `lark-cli auth login --device-code <device_code>` in a later turn to finish login",
-			concealed: "obtain or refresh a user credential through this distribution's supported authorization flow, have the user complete authorization, then retry\n" +
+			concealed: "obtain or refresh a user credential through supported authorization flow, have the user complete authorization, then retry\n" +
 				"current command requires scope(s): docx:document, drive:drive",
 		},
 	}

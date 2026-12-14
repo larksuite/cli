@@ -23,6 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/auth/jwt"
 	"github.com/larksuite/cli/internal/core"
@@ -30,12 +33,74 @@ import (
 	"github.com/larksuite/cli/internal/httpmock"
 	"github.com/larksuite/cli/internal/keychain"
 	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/testutil/authhelperstub"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return fn(req)
+}
+
+func TestHelperDeviceLoginKeepsProviderAcrossAuthorizationAndPoll(t *testing.T) {
+	const appID = "device-flow-test"
+	endpoints := ResolveOAuthEndpoints(core.BrandLark)
+	authorization := authhelperstub.TokenProofs(t, appID, "authorization-key")
+	grant := authhelperstub.TokenProofs(t, appID, "token-key")
+	helper := authhelperstub.Listen(t, func(w http.ResponseWriter, req authhelperstub.Request) {
+		if req.Operation == "heartbeat" {
+			authhelperstub.Result(w, req.ID, map[string]string{"status": "running"})
+			return
+		}
+		assert.Equal(t, "create_asi_and_dpop", req.Operation)
+		assert.Equal(t, "acquire", req.Params["token_operation"])
+		assert.Equal(t, "uat", req.Params["credential_type"])
+		switch req.Params["htu"] {
+		case endpoints.DeviceAuthorization:
+			authhelperstub.Result(w, req.ID, authorization)
+		case endpoints.Token:
+			authhelperstub.Result(w, req.ID, grant)
+		default:
+			t.Errorf("unexpected proof target: %s", req.Params["htu"])
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == dpop.HeartbeatPath {
+			return jsonResponse(fmt.Sprintf(`{"data":{"now":"%d"}}`, time.Now().Unix())), nil
+		}
+		require.NoError(t, req.ParseForm())
+		require.Empty(t, req.Header.Get("Authorization"))
+		require.False(t, req.PostForm.Has("client_secret"))
+		require.Equal(t, appID, req.PostForm.Get("client_id"))
+		require.Equal(t, jwt.ClientAssertionType, req.PostForm.Get("client_assertion_type"))
+		switch req.URL.String() {
+		case endpoints.DeviceAuthorization:
+			require.Equal(t, authorization.ClientAssertionToken, req.PostForm.Get("client_assertion"))
+			require.Equal(t, "test-scope offline_access", req.PostForm.Get("scope"))
+			return jsonResponse(`{"device_code":"issued","expires_in":120,"interval":1}`), nil
+		case endpoints.Token:
+			require.Equal(t, grant.ClientAssertionToken, req.PostForm.Get("client_assertion"))
+			require.Equal(t, "issued", req.PostForm.Get("device_code"))
+			require.Equal(t, grant.Proof, req.Header.Get(dpop.ProofHeader))
+			return jsonResponse(`{"access_token":"issued-token","token_type":"DPoP","expires_in":3600}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected HTTP request: %s", req.URL)
+		}
+	})}
+	flow := DeviceFlow{ClientAuth: ClientAuth{AppID: appID, AppSecret: "unused"}, Brand: core.BrandLark, HTTPClient: client,
+		DPoPMode: core.DPoPModeDisabled, Policy: NewTerminalPolicy(ProofProviderConfig{Name: dpop.AuthHelperProviderName, AuthHelper: helper})}
+	ctx := context.Background()
+	device, err := flow.Authorize(ctx, "test-scope")
+	require.NoError(t, err)
+	require.Equal(t, helper.Endpoint, device.AuthHelperEndpoint)
+	require.Equal(t, dpop.AuthHelperProviderName, device.ProofProvider)
+	result, err := flow.PollToken(ctx, *device)
+	require.NoError(t, err)
+	require.True(t, result.OK, "%+v", result)
+	require.Equal(t, "issued-token", result.Token.DPoP.Token)
+	require.Equal(t, grant.Binding.KID, result.Token.DPoP.KeyID)
+	require.Equal(t, dpop.AuthHelperProviderName, result.Token.ClientAssertionProvider)
 }
 
 // TestResolveOAuthEndpoints_Feishu validates endpoints for the Feishu brand.
@@ -96,9 +161,14 @@ func TestRequestDeviceAuthorization_LogsResponse(t *testing.T) {
 	})
 	t.Cleanup(restore)
 
-	_, err := RequestDeviceAuthorization(context.Background(), httpmock.NewClient(reg), ClientAuth{AppID: "cli_a", AppSecret: "secret_b"}, core.BrandFeishu, "", nil)
+	flow := DeviceFlow{
+		HTTPClient: httpmock.NewClient(reg),
+		ClientAuth: ClientAuth{AppID: "cli_a", AppSecret: "secret_b"},
+		Brand:      core.BrandFeishu,
+	}
+	_, err := flow.Authorize(context.Background(), "")
 	if err != nil {
-		t.Fatalf("RequestDeviceAuthorization() error: %v", err)
+		t.Fatalf("Authorize() error: %v", err)
 	}
 
 	got := buf.String()
@@ -122,13 +192,13 @@ func TestRequestDeviceAuthorization_LogsResponse(t *testing.T) {
 func TestDeviceAuthorizationClientAuthentication(t *testing.T) {
 	for _, ca := range []ClientAuth{
 		{AppID: "cli_a", AppSecret: "secret"},
-		{AppID: "cli_a", AppSecret: "must-not-send", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair, Signer: newFakeAuthSigner(t), KeyLabel: "key"},
+		{AppID: "cli_a", AppSecret: "must-not-send", AssertionProvider: &LocalAssertionProvider{Signer: newFakeAuthSigner(t), KeyLabel: "key"}},
 	} {
 		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if err := req.ParseForm(); err != nil {
 				t.Fatal(err)
 			}
-			if ca.Signer == nil {
+			if ca.AssertionProvider == nil {
 				id, secret, ok := req.BasicAuth()
 				if !ok || id != ca.AppID || secret != ca.AppSecret || req.PostForm.Has("client_assertion") {
 					t.Fatal("expected Basic authentication")
@@ -139,7 +209,12 @@ func TestDeviceAuthorizationClientAuthentication(t *testing.T) {
 			}
 			return jsonResponse(`{"device_code":"dc","user_code":"uc","verification_uri":"https://example.com","expires_in":60,"interval":1}`), nil
 		})}
-		if _, err := RequestDeviceAuthorization(context.Background(), client, ca, core.BrandFeishu, "", nil); err != nil {
+		flow := DeviceFlow{
+			HTTPClient: client,
+			ClientAuth: ca,
+			Brand:      core.BrandFeishu,
+		}
+		if _, err := flow.Authorize(context.Background(), ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -243,18 +318,24 @@ func TestPollDeviceToken_DefaultsZeroIntervalToFiveSeconds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	t.Cleanup(cancel)
 
-	result, err := PollDeviceToken(ctx, client, ClientAuth{AppID: "cli_a", AppSecret: "secret_b"}, core.BrandFeishu, "device-code", 0, 10, nil)
+	flow := DeviceFlow{
+		HTTPClient: client,
+		ClientAuth: ClientAuth{AppID: "cli_a", AppSecret: "secret_b"},
+		Brand:      core.BrandFeishu,
+		DPoPMode:   core.DPoPModeDisabled,
+	}
+	result, err := flow.PollToken(ctx, DeviceAuthResponse{DeviceCode: "device-code", Interval: 0, ExpiresIn: 10})
 	if err != nil {
-		t.Fatalf("PollDeviceToken() error = %v", err)
+		t.Fatalf("PollToken() error = %v", err)
 	}
 	if result == nil {
-		t.Fatal("PollDeviceToken() returned nil result")
+		t.Fatal("PollToken() returned nil result")
 	}
 	if result.Message != "Polling was cancelled" {
-		t.Fatalf("PollDeviceToken() message = %q, want polling cancellation", result.Message)
+		t.Fatalf("PollToken() message = %q, want polling cancellation", result.Message)
 	}
 	if got := requests.Load(); got != 0 {
-		t.Fatalf("PollDeviceToken() sent %d requests before context cancellation, want 0", got)
+		t.Fatalf("PollToken() sent %d requests before context cancellation, want 0", got)
 	}
 }
 
@@ -279,12 +360,18 @@ func TestPollDeviceToken_PreservesStatusMessage(t *testing.T) {
 		}),
 	}
 
-	result, err := PollDeviceToken(context.Background(), client, ClientAuth{AppID: "cli_a", AppSecret: "secret_b"}, core.BrandFeishu, "device-code", 1, 3, nil)
+	flow := DeviceFlow{
+		HTTPClient: client,
+		ClientAuth: ClientAuth{AppID: "cli_a", AppSecret: "secret_b"},
+		Brand:      core.BrandFeishu,
+		DPoPMode:   core.DPoPModeDisabled,
+	}
+	result, err := flow.PollToken(context.Background(), DeviceAuthResponse{DeviceCode: "device-code", Interval: 1, ExpiresIn: 3})
 	if err != nil {
-		t.Fatalf("PollDeviceToken() error = %v", err)
+		t.Fatalf("PollToken() error = %v", err)
 	}
 	if result == nil || !result.OK || result.Token == nil {
-		t.Fatalf("PollDeviceToken() = %#v, want successful token result", result)
+		t.Fatalf("PollToken() = %#v, want successful token result", result)
 	}
 	if result.Token.StatusMessage != statusMessage {
 		t.Fatalf("StatusMessage = %q, want %q", result.Token.StatusMessage, statusMessage)
@@ -309,12 +396,18 @@ func TestPollDeviceToken_MissingStatusMessageIsEmpty(t *testing.T) {
 		}),
 	}
 
-	result, err := PollDeviceToken(context.Background(), client, ClientAuth{AppID: "cli_a", AppSecret: "secret_b"}, core.BrandFeishu, "device-code", 1, 3, nil)
+	flow := DeviceFlow{
+		HTTPClient: client,
+		ClientAuth: ClientAuth{AppID: "cli_a", AppSecret: "secret_b"},
+		Brand:      core.BrandFeishu,
+		DPoPMode:   core.DPoPModeDisabled,
+	}
+	result, err := flow.PollToken(context.Background(), DeviceAuthResponse{DeviceCode: "device-code", Interval: 1, ExpiresIn: 3})
 	if err != nil {
-		t.Fatalf("PollDeviceToken() error = %v", err)
+		t.Fatalf("PollToken() error = %v", err)
 	}
 	if result == nil || !result.OK || result.Token == nil {
-		t.Fatalf("PollDeviceToken() = %#v, want successful token result", result)
+		t.Fatalf("PollToken() = %#v, want successful token result", result)
 	}
 	if result.Token.StatusMessage != "" {
 		t.Fatalf("StatusMessage = %q, want empty string", result.Token.StatusMessage)
@@ -332,15 +425,21 @@ func TestPollDeviceToken_ReturnsPolicyErrorWithoutRetry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	t.Cleanup(cancel)
 
-	result, err := PollDeviceToken(ctx, client, ClientAuth{AppID: "cli_a", AppSecret: "secret_b"}, core.BrandFeishu, "device-code", 1, 10, nil)
+	flow := DeviceFlow{
+		HTTPClient: client,
+		ClientAuth: ClientAuth{AppID: "cli_a", AppSecret: "secret_b"},
+		Brand:      core.BrandFeishu,
+		DPoPMode:   core.DPoPModeDisabled,
+	}
+	result, err := flow.PollToken(ctx, DeviceAuthResponse{DeviceCode: "device-code", Interval: 1, ExpiresIn: 10})
 	if result != nil {
-		t.Fatalf("PollDeviceToken() result = %#v, want nil", result)
+		t.Fatalf("PollToken() result = %#v, want nil", result)
 	}
 	if !errs.IsSecurityPolicy(err) {
-		t.Fatalf("PollDeviceToken() error = %T (%v), want security policy error", err, err)
+		t.Fatalf("PollToken() error = %T (%v), want security policy error", err, err)
 	}
 	if got := requests.Load(); got != 1 {
-		t.Fatalf("PollDeviceToken() sent %d requests, want exactly 1", got)
+		t.Fatalf("PollToken() sent %d requests, want exactly 1", got)
 	}
 }
 
@@ -356,10 +455,16 @@ func TestPollDeviceTokenPolicyWithoutSigner(t *testing.T) {
 				}
 				return refreshHTTPResponse(req, `{"access_token":"synthetic-token","token_type":"Bearer"}`), nil
 			})}
-			result, err := pollDeviceTokenWithKeyStore(context.Background(), client, ClientAuth{AppID: "cli_test", AppSecret: "synthetic-secret"},
-				core.BrandFeishu, "device-code", 1, 5, nil, mode, nil)
+			flow := DeviceFlow{
+				HTTPClient: client,
+				ClientAuth: ClientAuth{AppID: "cli_test", AppSecret: "synthetic-secret"},
+				Brand:      core.BrandFeishu,
+				keyStore:   &dpop.KeyStore{},
+				DPoPMode:   mode,
+			}
+			result, err := flow.PollToken(context.Background(), DeviceAuthResponse{DeviceCode: "device-code", Interval: 1, ExpiresIn: 5})
 			if err != nil {
-				t.Fatalf("pollDeviceTokenWithKeyStore() error = %v", err)
+				t.Fatalf("PollToken() error = %v", err)
 			}
 			if mode == core.DPoPModeRequired {
 				problem, ok := errs.ProblemOf(result.Err)
@@ -513,7 +618,7 @@ func TestPollDeviceTokenPolicyAndKeyLifetime(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 			signer := newAuthDPoPTestSigner()
-			store := dpop.NewKeyStoreWithSigner(deviceFlowMetadata{}, signer)
+			store := dpop.NewKeyStore(deviceFlowMetadata{}, signer)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			requests := 0
@@ -541,10 +646,17 @@ func TestPollDeviceTokenPolicyAndKeyLifetime(t *testing.T) {
 				return refreshHTTPResponse(req, step.body), nil
 			})}
 			var warnings bytes.Buffer
-			result, err := pollDeviceTokenWithKeyStore(ctx, client, ClientAuth{AppID: "cli_test", AppSecret: "synthetic-secret"},
-				core.BrandFeishu, "device-code", 1, 10, &warnings, tc.mode, store)
+			flow := DeviceFlow{
+				HTTPClient: client,
+				ClientAuth: ClientAuth{AppID: "cli_test", AppSecret: "synthetic-secret"},
+				Brand:      core.BrandFeishu,
+				keyStore:   store,
+				DPoPMode:   tc.mode,
+				ErrOut:     &warnings,
+			}
+			result, err := flow.PollToken(ctx, DeviceAuthResponse{DeviceCode: "device-code", Interval: 1, ExpiresIn: 10})
 			if err != nil {
-				t.Fatalf("pollDeviceTokenWithKeyStore() error = %v", err)
+				t.Fatalf("PollToken() error = %v", err)
 			}
 			if strings.Contains(tc.name, "clock_failure") || tc.name == "required_clock_network_failure" {
 				if !strings.Contains(warnings.String(), "clock synchronization failed") {
@@ -569,7 +681,7 @@ func TestPollDeviceTokenPolicyAndKeyLifetime(t *testing.T) {
 			if result.Token != nil && result.Token.DPoP != nil {
 				wantKeys = 1
 				defer func() {
-					if err := store.DeleteKeyContext(context.Background(), result.Token.DPoP.Key()); err != nil {
+					if err := result.Token.DPoP.Key().Delete(context.Background()); err != nil {
 						t.Error(err)
 					}
 				}()
@@ -594,7 +706,7 @@ func TestDeviceFlowProofFailureBeforeRequestFallsBack(t *testing.T) {
 	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 	signer := newAuthDPoPTestSigner()
 	signer.signErr = errors.New("sign denied")
-	store := dpop.NewKeyStoreWithSigner(deviceFlowMetadata{}, signer)
+	store := dpop.NewKeyStore(deviceFlowMetadata{}, signer)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	tokenCalls := 0
@@ -610,9 +722,16 @@ func TestDeviceFlowProofFailureBeforeRequestFallsBack(t *testing.T) {
 		return refreshHTTPResponse(req, body), nil
 	})}
 
-	result, err := pollDeviceTokenWithKeyStore(ctx, client, ClientAuth{AppID: "app", AppSecret: "secret"}, core.BrandFeishu, "device", 1, 5, nil, core.DPoPModePreferred, store)
+	flow := DeviceFlow{
+		HTTPClient: client,
+		ClientAuth: ClientAuth{AppID: "app", AppSecret: "secret"},
+		Brand:      core.BrandFeishu,
+		keyStore:   store,
+		DPoPMode:   core.DPoPModePreferred,
+	}
+	result, err := flow.PollToken(ctx, DeviceAuthResponse{DeviceCode: "device", Interval: 1, ExpiresIn: 5})
 	if err != nil {
-		t.Fatalf("pollDeviceTokenWithKeyStore() error = %v", err)
+		t.Fatalf("PollToken() error = %v", err)
 	}
 	if !result.OK || result.Token == nil || result.Token.AccessToken != "bearer-token" || result.Token.DPoP != nil {
 		t.Fatalf("device flow proof failure fallback = %+v", result)
@@ -643,7 +762,7 @@ func TestDeviceFlowRepeatedProofFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 			signer := newAuthDPoPTestSigner()
-			store := dpop.NewKeyStoreWithSigner(deviceFlowMetadata{}, signer)
+			store := dpop.NewKeyStore(deviceFlowMetadata{}, signer)
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			calls := 0
@@ -694,9 +813,17 @@ func TestDeviceFlowRepeatedProofFallback(t *testing.T) {
 				return resp, nil
 			})}
 			var warnings bytes.Buffer
-			result, err := pollDeviceTokenWithKeyStore(ctx, client, ClientAuth{AppID: "app", AppSecret: "secret"}, core.BrandFeishu, "device", 1, 22, &warnings, tc.mode, store)
+			flow := DeviceFlow{
+				HTTPClient: client,
+				ClientAuth: ClientAuth{AppID: "app", AppSecret: "secret"},
+				Brand:      core.BrandFeishu,
+				keyStore:   store,
+				DPoPMode:   tc.mode,
+				ErrOut:     &warnings,
+			}
+			result, err := flow.PollToken(ctx, DeviceAuthResponse{DeviceCode: "device", Interval: 1, ExpiresIn: 22})
 			if err != nil {
-				t.Fatalf("pollDeviceTokenWithKeyStore() error = %v", err)
+				t.Fatalf("PollToken() error = %v", err)
 			}
 			if calls != len(tc.responses) || result.OK == tc.wantError {
 				t.Fatalf("calls=%d result=%+v", calls, result)
@@ -728,8 +855,8 @@ func TestDeviceFlowPrivateKeyJWTLocalKeyPairWithDPoP(t *testing.T) {
 				t.Fatal(err)
 			}
 			proofSigner := newAuthDPoPTestSigner()
-			store := dpop.NewKeyStoreWithSigner(deviceFlowMetadata{}, proofSigner)
-			ca := ClientAuth{AppID: "cli-pkjwt", AppSecret: "must-not-send", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair, Signer: appSigner, KeyLabel: "app-key"}
+			store := dpop.NewKeyStore(deviceFlowMetadata{}, proofSigner)
+			ca := ClientAuth{AppID: "cli-pkjwt", AppSecret: "must-not-send", AssertionProvider: &LocalAssertionProvider{Signer: appSigner, KeyLabel: "app-key"}}
 			seen, calls := map[string]bool{}, 0
 			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path == dpop.HeartbeatPath {
@@ -771,7 +898,15 @@ func TestDeviceFlowPrivateKeyJWTLocalKeyPairWithDPoP(t *testing.T) {
 				}
 				return refreshHTTPResponse(req, `{"access_token":"access","refresh_token":"refresh","token_type":"`+tokenType+`","expires_in":7200,"refresh_token_expires_in":86400}`), nil
 			})}
-			result, err := pollDeviceTokenWithKeyStore(context.Background(), client, ca, core.BrandFeishu, "device-code", 1, 15, io.Discard, tc.mode, store)
+			flow := DeviceFlow{
+				HTTPClient: client,
+				ClientAuth: ca,
+				Brand:      core.BrandFeishu,
+				keyStore:   store,
+				DPoPMode:   tc.mode,
+				ErrOut:     io.Discard,
+			}
+			result, err := flow.PollToken(context.Background(), DeviceAuthResponse{DeviceCode: "device-code", Interval: 1, ExpiresIn: 15})
 			if err != nil || result == nil || !result.OK {
 				t.Fatalf("device flow = (%+v, %v)", result, err)
 			}
@@ -799,7 +934,7 @@ func TestDeviceFlowPrivateKeyJWTLocalKeyPairWithDPoP(t *testing.T) {
 func TestDeviceFlowPrivateKeyJWTLocalKeyPairSigningFailureDoesNotDowngrade(t *testing.T) {
 	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 	signer := newAuthDPoPTestSigner()
-	store := dpop.NewKeyStoreWithSigner(deviceFlowMetadata{}, signer)
+	store := dpop.NewKeyStore(deviceFlowMetadata{}, signer)
 	calls := 0
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != dpop.HeartbeatPath {
@@ -808,7 +943,15 @@ func TestDeviceFlowPrivateKeyJWTLocalKeyPairSigningFailureDoesNotDowngrade(t *te
 		}
 		return refreshHTTPResponse(req, `{}`), nil
 	})}
-	result, err := pollDeviceTokenWithKeyStore(context.Background(), client, ClientAuth{AppID: "cli", AppSecret: "must-not-send", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair}, core.BrandFeishu, "device", 1, 3, io.Discard, core.DPoPModePreferred, store)
+	flow := DeviceFlow{
+		HTTPClient: client,
+		ClientAuth: ClientAuth{AppID: "cli", AppSecret: "must-not-send", AssertionProvider: &LocalAssertionProvider{}},
+		Brand:      core.BrandFeishu,
+		keyStore:   store,
+		DPoPMode:   core.DPoPModePreferred,
+		ErrOut:     io.Discard,
+	}
+	result, err := flow.PollToken(context.Background(), DeviceAuthResponse{DeviceCode: "device", Interval: 1, ExpiresIn: 3})
 	if result != nil || err == nil || calls != 0 {
 		t.Fatalf("signing failure = (%+v, %v)", result, err)
 	}
