@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	extcred "github.com/larksuite/cli/extension/credential"
+	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/i18n"
@@ -149,8 +150,20 @@ type TokenSpec struct {
 type TokenResult struct {
 	Token  string
 	Scopes string                // optional, space-separated; empty = skip scope pre-check
-	Source core.CredentialSource // whewe the token came from
+	Source core.CredentialSource // where the token came from
 	DPoP   *dpop.Binding         // nil means a Bearer token
+	// ClientAssertionProvider records the assertion signer used to obtain the local token.
+	ClientAssertionProvider string
+	UATStatus               auth.UATStatus `json:"-"` // Snapshot associated with a local user grant.
+
+	// A local grant must be renewed for the same application and user.
+	spec       TokenSpec
+	brand      core.LarkBrand
+	userOpenID string
+}
+
+func (r *TokenResult) replaces(original *TokenResult) bool {
+	return r != nil && r.Token != "" && r.Token != original.Token && (r.DPoP == nil || r.DPoP.Token == r.Token)
 }
 
 // IdentityHint is credential-layer guidance for resolving the effective identity.

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -121,7 +122,7 @@ func TestDoRefreshToken_UncertainRequestThenSigningFailurePreservesToken(t *test
 		t.Fatalf("SetStoredToken() error = %v", err)
 	}
 	opts := newRefreshTestOptions(stored)
-	opts.AuthMethod, opts.Signer, opts.KeyLabel = core.AuthMethodPrivateKeyJWTLocalKeyPair, signer, "app-key"
+	opts.AssertionProvider = &LocalAssertionProvider{Signer: signer, KeyLabel: "app-key"}
 	signErr := errors.New("second assertion failed")
 
 	var calls atomic.Int32
@@ -132,7 +133,7 @@ func TestDoRefreshToken_UncertainRequestThenSigningFailurePreservesToken(t *test
 			return nil
 		},
 	}}, &calls)
-	refreshed, err := doRefreshToken(context.Background(), client, opts, stored)
+	refreshed, _, err := doRefreshToken(context.Background(), client, &opts, stored, false)
 	if !errors.Is(err, signErr) || refreshed != nil || calls.Load() != 1 {
 		t.Fatalf("doRefreshToken() = (%v, %v), HTTP calls=%d, want signing error after one request", refreshed, err, calls.Load())
 	}
@@ -149,7 +150,7 @@ func TestGetValidAccessTokenPrivateKeyJWTLocalKeyPairFinishesRefreshAfterCallerC
 	setupStoredTokenTest(t)
 	stored := newRefreshTestToken()
 	opts := newRefreshTestOptions(stored)
-	opts.AuthMethod, opts.Signer, opts.KeyLabel = core.AuthMethodPrivateKeyJWTLocalKeyPair, signer, "app-key"
+	opts.AssertionProvider = &LocalAssertionProvider{Signer: signer, KeyLabel: "app-key"}
 	if err := SetStoredToken(stored); err != nil {
 		t.Fatal(err)
 	}
@@ -177,6 +178,7 @@ func TestGetValidAccessTokenPrivateKeyJWTLocalKeyPairFinishesRefreshAfterCallerC
 func TestGetValidAccessTokenRetriesAndStoresSuccessfulRefresh(t *testing.T) {
 	setupStoredTokenTest(t)
 	stored := newRefreshTestToken()
+	stored.ClientAssertionProvider = dpop.LocalKeyProviderName
 	opts := newRefreshTestOptions(stored)
 	var errOut bytes.Buffer
 	opts.ErrOut = &errOut
@@ -232,6 +234,9 @@ func TestGetValidAccessTokenRetriesAndStoresSuccessfulRefresh(t *testing.T) {
 	if current == nil || current.RefreshToken != "refresh-new" || current.Scope != stored.Scope || current.GrantedAt != stored.GrantedAt {
 		t.Fatalf("stored token = %#v, want refreshed generation with stable metadata", current)
 	}
+	if token.ClientAssertionProvider != "" || current.ClientAssertionProvider != "" {
+		t.Fatal("client-secret refresh retained the previous grant's assertion signer")
+	}
 	if raw, err := keychain.Get(keychain.LarkCliService, accountKeyV2(stored.AppId, stored.UserOpenId)); err != nil || raw != "" {
 		t.Fatalf("legacy Bearer refresh wrote v2: %v", err)
 	}
@@ -262,7 +267,7 @@ func TestGetValidAccessTokenPreservesCorruptStoredTokenError(t *testing.T) {
 	if IsNeedUserAuthorizationError(err) {
 		t.Fatalf("error = %v, must not be classified as token_missing", err)
 	}
-	if !errors.Is(err, errStoredTokenCorrupt) {
+	if !errors.Is(err, ErrStoredTokenCorrupt) {
 		t.Fatalf("error = %v, want corruption cause preserved", err)
 	}
 	if !strings.Contains(problem.Hint, "auth login") {
@@ -273,7 +278,7 @@ func TestGetValidAccessTokenPreservesCorruptStoredTokenError(t *testing.T) {
 func TestRefreshDPoPTokenRecoversClockAndKeepsBinding(t *testing.T) {
 	setupStoredTokenTest(t)
 	store, key := newAuthDPoPStore(t)
-	if err := store.SaveContext(context.Background(), key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	jkt, err := key.Thumbprint()
@@ -345,18 +350,18 @@ func TestRefreshDPoPTokenRecoversClockAndKeepsBinding(t *testing.T) {
 		t.Fatalf("legacy DPoP refresh wrote v2: %v", err)
 	}
 
-	otherKey, err := store.EnsureContext(context.Background(), "other-user-key")
+	otherKey, err := store.Ensure(context.Background(), "other-user-key")
 	if err != nil {
 		t.Fatal(err)
 	}
 	expiresIn, refreshExpiresIn := int64(7200), int64(86400)
-	if _, err := saveRefreshResponse(opts, current, refreshResponse{
+	if _, _, err := saveRefreshResponse(opts, current, refreshResponse{
 		AccessToken:           "substituted",
 		RefreshToken:          "substituted",
 		TokenType:             StoredTokenTypeDPoP,
 		ExpiresIn:             &expiresIn,
 		RefreshTokenExpiresIn: &refreshExpiresIn,
-	}, otherKey); err == nil {
+	}, otherKey, "", false); err == nil {
 		t.Fatal("refresh accepted a different DPoP key")
 	}
 
@@ -403,7 +408,7 @@ func TestRefreshDPoPTokenRecoversClockAndKeepsBinding(t *testing.T) {
 				return response, nil
 			})}
 			result := refreshOnce(context.Background(), client, ResolveOAuthEndpoints(opts.Domain).Token,
-				clientAuth, opts, current, tc.key, tc.allowRecovery)
+				clientAuth, opts, current, tc.key, false, tc.allowRecovery)
 			problem := requireRefreshProblem(t, result.err, errs.CategoryAuthentication, tc.subtype, false)
 			if result.action != refreshStopAndPreserve || problem.Hint == "" {
 				t.Fatalf("refresh result = %+v", result)
@@ -425,7 +430,7 @@ func TestRefreshPrivateKeyJWTLocalKeyPairWithDPoPPreservesBinding(t *testing.T) 
 	appSigner := newFakeAuthSigner(t)
 	setupStoredTokenTest(t)
 	store, key := newAuthDPoPStore(t)
-	if err := store.SaveContext(context.Background(), key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	jkt, err := key.Thumbprint()
@@ -445,7 +450,7 @@ func TestRefreshPrivateKeyJWTLocalKeyPairWithDPoPPreservesBinding(t *testing.T) 
 		t.Fatal(err)
 	}
 	opts := newRefreshTestOptions(stored)
-	opts.AuthMethod, opts.Signer, opts.KeyLabel = core.AuthMethodPrivateKeyJWTLocalKeyPair, appSigner, "app-key"
+	opts.AssertionProvider = &LocalAssertionProvider{Signer: appSigner, KeyLabel: "app-key"}
 	opts.DPoPMode, opts.DPoPKeyStore = core.DPoPModeRequired, store
 	seen, calls := map[string]bool{}, 0
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -477,6 +482,9 @@ func TestRefreshPrivateKeyJWTLocalKeyPairWithDPoPPreservesBinding(t *testing.T) 
 	current := mustGetStoredToken(t, stored.AppId, stored.UserOpenId)
 	if current == nil || current.DPoPKeyID != key.ID() || current.DPoPJKT != jkt || current.RefreshToken != "refresh-new" {
 		t.Fatal("refresh lost binding or rotation")
+	}
+	if current.ClientAssertionProvider != dpop.LocalKeyProviderName || result.ClientAssertionProvider != dpop.LocalKeyProviderName {
+		t.Fatal("refresh lost the local client assertion signer")
 	}
 }
 
@@ -681,8 +689,39 @@ func TestRefreshDoesNotOverwriteNewerGeneration(t *testing.T) {
 }
 
 func TestConcurrentRefreshesAreCoalesced(t *testing.T) {
+	t.Run("expired", func(t *testing.T) { testConcurrentRefreshes(t, false) })
+	t.Run("rejected", func(t *testing.T) { testConcurrentRefreshes(t, true) })
+}
+
+func TestReissueSavesRotatedRefreshTokenWhenAccessTokenIsUnchanged(t *testing.T) {
 	setupStoredTokenTest(t)
 	stored := newRefreshTestToken()
+	stored.ExpiresAt = time.Now().Add(time.Hour).UnixMilli()
+	if err := SetStoredToken(stored); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	client := scriptedRefreshClient(t, []refreshHTTPTestStep{{
+		body: `{"code":0,"access_token":"access-old","refresh_token":"refresh-new","expires_in":7200,"refresh_token_expires_in":86400}`,
+	}}, &calls)
+	result, err := ReissueAccessToken(context.Background(), client, newRefreshTestOptions(stored), stored.AccessToken)
+	if err != nil || result == nil || result.AccessToken != stored.AccessToken || calls.Load() != 1 {
+		t.Fatalf("reissue result = %v, err = %v, calls = %d", result, err, calls.Load())
+	}
+	current := mustGetStoredToken(t, stored.AppId, stored.UserOpenId)
+	if current == nil || current.RefreshToken != "refresh-new" {
+		t.Fatal("rotated refresh token was not saved")
+	}
+}
+
+func testConcurrentRefreshes(t *testing.T, rejected bool) {
+	t.Helper()
+	setupStoredTokenTest(t)
+	stored := newRefreshTestToken()
+	opts := newRefreshTestOptions(stored)
+	if rejected {
+		stored.ExpiresAt = time.Now().Add(time.Hour).UnixMilli()
+	}
 	if err := SetStoredToken(stored); err != nil {
 		t.Fatalf("SetStoredToken() error = %v", err)
 	}
@@ -712,7 +751,13 @@ func TestConcurrentRefreshesAreCoalesced(t *testing.T) {
 		go func() {
 			ready.Done()
 			<-start
-			token, err := GetValidAccessToken(context.Background(), client, newRefreshTestOptions(stored))
+			var token *AccessTokenResult
+			var err error
+			if rejected {
+				token, err = ReissueAccessToken(context.Background(), client, opts, stored.AccessToken)
+			} else {
+				token, err = GetValidAccessToken(context.Background(), client, opts)
+			}
 			results <- result{token: token, err: err}
 		}()
 	}
@@ -924,7 +969,7 @@ func TestExpiredTokenWithoutRefreshTokenExplainsRefreshSettingAndClearsWithoutRe
 func TestDPoPTokenWithoutRefreshTokenSynchronizesClockBeforeExpiryDecision(t *testing.T) {
 	setupStoredTokenTest(t)
 	store, key := newAuthDPoPStore(t)
-	if err := store.SaveContext(context.Background(), key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	jkt, err := key.Thumbprint()
@@ -1036,7 +1081,7 @@ func TestDPoPUATClockSyncTTL(t *testing.T) {
 	}
 	want := *stored
 	want.ClockOffsetMs, want.ClockSyncedAtMs = current.ClockOffsetMs, current.ClockSyncedAtMs
-	if *current != want {
+	if !reflect.DeepEqual(current, &want) {
 		t.Fatal("calibration changed credentials")
 	}
 	if raw, err := keychain.Get(keychain.LarkCliService, accountKeyV2(stored.AppId, stored.UserOpenId)); err != nil || raw != "" {
@@ -1095,10 +1140,10 @@ func TestDPoPUATClockSyncFailuresPreserveCredentials(t *testing.T) {
 					t.Fatalf("best-effort calibration = (%+v, %v)", result, err)
 				}
 			}
-			if heartbeatCalls != 1 || (scenario != "expired RT" && (refreshCalls != 0 || current == nil || *current != *stored)) {
+			if heartbeatCalls != 1 || (scenario != "expired RT" && (refreshCalls != 0 || !reflect.DeepEqual(current, stored))) {
 				t.Fatal("failed calibration changed credentials or retried")
 			}
-			if _, err := store.LoadContext(context.Background(), stored.DPoPKeyID); err != nil {
+			if _, err := store.Load(context.Background(), stored.DPoPKeyID); err != nil {
 				t.Fatalf("failed calibration removed key: %v", err)
 			}
 		})

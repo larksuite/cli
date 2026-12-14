@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gofrs/flock"
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/validate"
 	"github.com/larksuite/cli/internal/vfs"
@@ -22,6 +21,19 @@ const (
 )
 
 var processLocks sync.Map
+
+// FileLock holds an acquired cross-process lock file handle.
+type FileLock struct {
+	unlock func() error
+}
+
+// Unlock releases the held cross-process lock.
+func (l *FileLock) Unlock() error {
+	if l == nil || l.unlock == nil {
+		return nil
+	}
+	return l.unlock()
+}
 
 // WithStoreLock serializes by the actual lock path. It is not reentrant;
 // fn must not call another store method holding the same path.
@@ -59,9 +71,8 @@ func WithStoreLock(ctx context.Context, lockPath string, fn func() error) (err e
 			WithCause(err).
 			WithHint("Check whether local CLI storage is accessible, then retry.")
 	}
-	fileLock := flock.New(lockPath)
-	locked, err := fileLock.TryLockContext(lockContext, storeLockRetryDelay)
-	if errors.Is(err, context.DeadlineExceeded) || (err == nil && !locked) {
+	fileLock, err := acquireFileLock(lockContext, lockPath, storeLockRetryDelay)
+	if errors.Is(err, context.DeadlineExceeded) {
 		return errs.NewInternalError(errs.SubtypeStorage, "timed out waiting for key storage lock").
 			WithRetryable().
 			WithCause(context.DeadlineExceeded).

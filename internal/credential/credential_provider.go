@@ -11,9 +11,12 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/larksuite/cli/errs"
 	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/dpop"
+	"github.com/larksuite/cli/internal/errclass"
 )
 
 // DefaultAccountResolver is implemented by the default account provider.
@@ -28,6 +31,10 @@ type dpopPolicyResolver interface {
 // DefaultTokenResolver is implemented by the default token provider.
 type DefaultTokenResolver interface {
 	ResolveToken(ctx context.Context, req TokenSpec) (*TokenResult, error)
+}
+
+type tokenReissuer interface {
+	ReissueToken(ctx context.Context, original *TokenResult) (*TokenResult, error)
 }
 
 var (
@@ -351,6 +358,30 @@ func (p *CredentialProvider) ResolveToken(ctx context.Context, req TokenSpec) (*
 		return result, nil
 	}
 	return nil, &TokenUnavailableError{Type: req.Type}
+}
+
+// RecoverResourceToken renews a local grant after an OpenAPI challenge.
+// The caller retries once with the replacement, or returns the original error if nil.
+func (p *CredentialProvider) RecoverResourceToken(ctx context.Context, original *TokenResult, requestErr error) (*TokenResult, error) {
+	var policy *errs.SecurityPolicyError
+	if !errors.As(requestErr, &policy) || !errclass.IsTokenReissueCode(policy.Code) {
+		return nil, nil
+	}
+	reissuer, ok := p.defaultToken.(tokenReissuer)
+	if !ok || original == nil || original.Source != core.CredentialSourceLocal || original.Token == "" {
+		return nil, nil
+	}
+	if !auth.IsOpenAPIRequest(original.brand, requestErr) {
+		return nil, nil
+	}
+	next, err := reissuer.ReissueToken(ctx, original)
+	if err != nil {
+		return nil, err
+	}
+	if !next.replaces(original) || next.Source != original.Source {
+		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch, "replacement grant must return a new access token with its matching binding").WithCause(dpop.ErrBindingMismatch)
+	}
+	return next, nil
 }
 
 // ActiveExtensionProviderName reports whether an extension provider is managing

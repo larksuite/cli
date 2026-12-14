@@ -19,25 +19,27 @@ import (
 	"time"
 
 	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/errclass"
 	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 	"github.com/larksuite/cli/internal/recovery"
 )
 
 // UATCallOptions contains options for UAT API calls.
 type UATCallOptions struct {
-	UserOpenId   string
-	AppId        string
-	AppSecret    string
-	Domain       core.LarkBrand
-	ErrOut       io.Writer // diagnostic/status output (caller injects f.IOStreams.ErrOut)
-	DPoPMode     core.DPoPMode
-	DPoPKeyStore *dpop.KeyStore
-	AuthMethod   string
-	KeyLabel     string
-	Signer       keysigner.Signer
+	Policy              TerminalPolicy
+	QueryTerminalConfig TerminalConfigQuery
+	UserOpenId          string
+	AppId               string
+	AppSecret           string
+	Domain              core.LarkBrand
+	ErrOut              io.Writer // diagnostic/status output (caller injects f.IOStreams.ErrOut)
+	DPoPMode            core.DPoPMode
+	DPoPKeyStore        *dpop.KeyStore
+	AssertionProvider   ClientAssertionProvider
 }
 
 // UATStatus represents the status of a user access token.
@@ -49,10 +51,22 @@ type UATStatus struct {
 	RefreshExpiresAt int64  `json:"refreshExpiresAt,omitempty"`
 	GrantedAt        int64  `json:"grantedAt,omitempty"`
 	TokenStatus      string `json:"tokenStatus,omitempty"`
+	HasRefreshToken  bool   `json:"-"`
+}
+
+// Status captures the non-secret metadata of this grant. A later read of the
+// store could see a different grant after a concurrent refresh.
+func (t *StoredUAToken) Status() UATStatus {
+	status := TokenStatus(t)
+	return UATStatus{
+		Authorized: status != "expired", UserOpenId: t.UserOpenId, TokenStatus: status,
+		Scope: t.Scope, ExpiresAt: t.ExpiresAt, GrantedAt: t.GrantedAt,
+		RefreshExpiresAt: t.RefreshExpiresAt, HasRefreshToken: t.RefreshToken != "",
+	}
 }
 
 // NewUATCallOptions creates UATCallOptions from a CLI config.
-func NewUATCallOptions(cfg *core.CliConfig, errOut io.Writer, signer keysigner.Signer) UATCallOptions {
+func NewUATCallOptions(cfg *core.CliConfig, errOut io.Writer, signer keysigner.Signer, policy TerminalPolicy) UATCallOptions {
 	if errOut == nil {
 		errOut = os.Stderr
 	}
@@ -61,28 +75,38 @@ func NewUATCallOptions(cfg *core.CliConfig, errOut io.Writer, signer keysigner.S
 		mode = core.DPoPModeDisabled
 	}
 	return UATCallOptions{
-		UserOpenId:   cfg.UserOpenId,
-		AppId:        cfg.AppID,
-		AppSecret:    cfg.AppSecret,
-		Domain:       cfg.Brand,
-		ErrOut:       errOut,
-		DPoPMode:     mode,
-		DPoPKeyStore: dpop.NewKeyStore(nil),
-		AuthMethod:   cfg.AuthMethod,
-		KeyLabel:     cfg.KeyLabel,
-		Signer:       signer,
+		UserOpenId:        cfg.UserOpenId,
+		AppId:             cfg.AppID,
+		AppSecret:         cfg.AppSecret,
+		Domain:            cfg.Brand,
+		ErrOut:            errOut,
+		DPoPMode:          mode,
+		DPoPKeyStore:      dpop.NewKeyStore(nil),
+		Policy:            policy,
+		AssertionProvider: ClientAuthFromConfig(cfg, signer).AssertionProvider,
 	}
 }
 
 // AccessTokenResult carries the token together with its proof-of-possession
 // binding. Binding is nil for Bearer tokens.
 type AccessTokenResult struct {
-	AccessToken string
-	DPoP        *dpop.Binding
+	AccessToken             string
+	DPoP                    *dpop.Binding
+	ClientAssertionProvider string
+	Status                  UATStatus `json:"-"`
 }
 
 // GetValidAccessToken obtains a valid user token and restores its local DPoP binding.
 func GetValidAccessToken(ctx context.Context, httpClient *http.Client, opts UATCallOptions) (*AccessTokenResult, error) {
+	return getValidAccessToken(ctx, httpClient, opts, "")
+}
+
+// ReissueAccessToken refreshes a challenged UAT or uses a newer grant already stored for this account.
+func ReissueAccessToken(ctx context.Context, httpClient *http.Client, opts UATCallOptions, rejectedToken string) (*AccessTokenResult, error) {
+	return getValidAccessToken(ctx, httpClient, opts, rejectedToken)
+}
+
+func getValidAccessToken(ctx context.Context, httpClient *http.Client, opts UATCallOptions, rejectedToken string) (*AccessTokenResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -97,28 +121,73 @@ func GetValidAccessToken(ctx context.Context, httpClient *http.Client, opts UATC
 		return nil, NewNeedUserAuthorizationError(opts.UserOpenId)
 	}
 
-	if !needsDPoPClockSync(stored) && TokenStatus(stored) == "valid" {
-		return accessTokenResultFromStored(ctx, stored, opts)
+	var challenged *StoredUAToken
+	if rejectedToken != "" && rejectedToken == stored.AccessToken {
+		challenged = stored
+	}
+	if stored.requiresTerminalConfigForRestore() && !confirmedGrantExpired(stored) {
+		if err := opts.ensureTerminalConfig(ctx, httpClient, stored); err != nil {
+			return nil, err
+		}
+		if opts.Policy.state == policyUnavailable && challenged == nil {
+			challenged = stored
+		}
+	}
+	var binding *dpop.Binding
+	if challenged != nil || opts.mustRecheckToken(stored) || TokenStatus(stored) != "valid" {
+		var refreshed *StoredUAToken
+		refreshed, binding, err = refreshWithLock(ctx, httpClient, &opts, challenged)
+		if err == nil {
+			if refreshed == nil {
+				return nil, NewNeedUserAuthorizationError(opts.UserOpenId)
+			}
+			stored = refreshed
+		}
 	}
 
-	refreshed, err := refreshWithLock(ctx, httpClient, opts)
 	if err != nil {
 		return nil, err
 	}
-	if refreshed == nil {
-		return nil, NewNeedUserAuthorizationError(opts.UserOpenId)
+	return accessTokenResult(ctx, stored, binding, opts)
+}
+
+func (opts UATCallOptions) mustRecheckToken(stored *StoredUAToken) bool {
+	return opts.Policy.state == policyEnforced || opts.Policy.needsNewGrant(stored) || needsDPoPClockSync(stored)
+}
+
+func (opts *UATCallOptions) ensureTerminalConfig(ctx context.Context, httpClient *http.Client, stored *StoredUAToken) error {
+	// One lookup per operation: an allowed lookup failure is not retried.
+	if opts.Policy.state != policyNotQueried || opts.QueryTerminalConfig == nil {
+		return nil
 	}
-	return accessTokenResultFromStored(ctx, refreshed, opts)
+	ca := ClientAuth{AppID: opts.AppId, AppSecret: opts.AppSecret, AssertionProvider: opts.AssertionProvider}
+	policy, err := opts.QueryTerminalConfig(ctx, httpClient, opts.Domain, ca)
+	if err != nil {
+		policy, err = ContinueAfterTerminalLookupFailure(ctx, err, opts.ErrOut)
+	}
+	if err != nil {
+		return err
+	}
+	opts.Policy = policy
+	return nil
 }
 
 func needsDPoPClockSync(stored *StoredUAToken) bool {
-	if stored == nil || stored.TokenType != StoredTokenTypeDPoP {
+	if stored == nil || stored.TokenType != StoredTokenTypeDPoP || stored.DPoPProvider == dpop.AuthHelperProviderName {
 		return false
 	}
 	now := time.Now().UnixMilli()
 	return stored.ClockSyncedAtMs <= 0 || now < stored.ClockSyncedAtMs ||
 		now-stored.ClockSyncedAtMs >= uatClockSyncTTL.Milliseconds() ||
 		(stored.RefreshToken == "" && tokenNow(stored).UnixMilli() >= stored.ExpiresAt-refreshAheadMs)
+}
+
+func confirmedGrantExpired(stored *StoredUAToken) bool {
+	if needsDPoPClockSync(stored) {
+		return false
+	}
+	now := tokenNow(stored).UnixMilli()
+	return now >= stored.ExpiresAt && (stored.RefreshToken == "" || now >= stored.RefreshExpiresAt)
 }
 
 func logExpiredStoredTokenCleared(errOut io.Writer, stored *StoredUAToken, userOpenID string) {
@@ -129,15 +198,33 @@ func logExpiredStoredTokenCleared(errOut io.Writer, stored *StoredUAToken, userO
 	fmt.Fprintf(errOut, "[lark-cli] uat-client: refresh_token expired for %s, clearing\n", userOpenID)
 }
 
-func accessTokenResultFromStored(ctx context.Context, stored *StoredUAToken, opts UATCallOptions) (*AccessTokenResult, error) {
+func accessTokenResult(ctx context.Context, stored *StoredUAToken, binding *dpop.Binding, opts UATCallOptions) (*AccessTokenResult, error) {
 	if policyErr := rejectBearerTokenWhenDPoPRequired(stored, opts); policyErr != nil {
 		return nil, policyErr
 	}
-	binding, err := ResolveDPoPBindingContext(ctx, stored, opts.DPoPKeyStore)
-	if err != nil {
-		return nil, err
+	if binding == nil && stored.TokenType == StoredTokenTypeDPoP {
+		var err error
+		binding, err = opts.Policy.RestoreBinding(ctx, stored, opts.DPoPKeyStore)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return &AccessTokenResult{AccessToken: stored.AccessToken, DPoP: binding}, nil
+	if opts.Policy.Known() {
+		if err := stored.syncDeviceCertSelector(ctx, binding); err != nil {
+			return nil, err
+		}
+	}
+	assertionProvider := stored.ClientAssertionProvider
+	// Older Helper grants always used a paired assertion and proof.
+	if assertionProvider == "" && binding.Key().ProofProviderName() == dpop.AuthHelperProviderName {
+		assertionProvider = dpop.AuthHelperProviderName
+	}
+	return &AccessTokenResult{
+		AccessToken:             stored.AccessToken,
+		DPoP:                    binding,
+		ClientAssertionProvider: assertionProvider,
+		Status:                  stored.Status(),
+	}, nil
 }
 
 func rejectBearerTokenWhenDPoPRequired(stored *StoredUAToken, opts UATCallOptions) error {
@@ -152,8 +239,9 @@ func rejectBearerTokenWhenDPoPRequired(stored *StoredUAToken, opts UATCallOption
 
 // refreshWithLock serializes clock synchronization and refresh with every
 // stored-token writer and remover for this account.
-func refreshWithLock(ctx context.Context, httpClient *http.Client, opts UATCallOptions) (*StoredUAToken, error) {
+func refreshWithLock(ctx context.Context, httpClient *http.Client, opts *UATCallOptions, failedToken *StoredUAToken) (*StoredUAToken, *dpop.Binding, error) {
 	var refreshed *StoredUAToken
+	var binding *dpop.Binding
 	err := withTokenStorageLockContext(ctx, opts.AppId, opts.UserOpenId, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -165,13 +253,21 @@ func refreshWithLock(ctx context.Context, httpClient *http.Client, opts UATCallO
 		if freshStored == nil {
 			return nil
 		}
-		if policyErr := rejectBearerTokenWhenDPoPRequired(freshStored, opts); policyErr != nil {
+		if failedToken != nil && (failedToken.AccessToken != freshStored.AccessToken || !isSameStoredTokenGeneration(freshStored, failedToken)) {
+			// A concurrent login or refresh owns this token and its current refresh token.
+			if freshStored.AccessToken == failedToken.AccessToken || opts.Policy.needsNewGrant(freshStored) {
+				return errs.NewInternalError(errs.SubtypeStorage, "stored token changed during proof provider switch").WithRetryable().WithHint("retry the command")
+			}
+			refreshed, err = resolveStoredTokenGenerationConflict(freshStored, opts.UserOpenId)
+			return err
+		}
+		if policyErr := rejectBearerTokenWhenDPoPRequired(freshStored, *opts); policyErr != nil && opts.Policy.state != policyEnforced && opts.QueryTerminalConfig == nil {
 			return policyErr
 		}
 
 		switch TokenStatus(freshStored) {
 		case "valid":
-			if needsDPoPClockSync(freshStored) {
+			if failedToken != nil || opts.mustRecheckToken(freshStored) {
 				break
 			}
 			if opts.ErrOut != nil {
@@ -180,32 +276,46 @@ func refreshWithLock(ctx context.Context, httpClient *http.Client, opts UATCallO
 			refreshed = freshStored
 			return nil
 		case "expired":
-			// A persisted DPoP offset may be stale if the local clock changed.
-			// Re-synchronize before making the destructive RT expiry decision.
-			if freshStored.TokenType == StoredTokenTypeDPoP {
+			// Resolve expiry before selecting a replacement provider when the
+			// stored clock is reliable. A stale offset needs calibration first.
+			if freshStored.TokenType == StoredTokenTypeDPoP && !confirmedGrantExpired(freshStored) {
 				break
 			}
-			retained, deleted, err := compareAndDeleteStoredToken(opts.AppId, opts.UserOpenId, freshStored)
-			if err != nil {
-				return err
-			}
-			if !deleted {
-				refreshed, err = resolveStoredTokenGenerationConflict(retained, opts.UserOpenId)
-				return err
-			}
-			if opts.ErrOut != nil {
-				logExpiredStoredTokenCleared(opts.ErrOut, freshStored, opts.UserOpenId)
-			}
-			if freshStored.RefreshToken == "" {
-				return newExpiredWithoutRefreshTokenError(opts)
-			}
-			return nil
+			refreshed, err = clearExpiredStoredToken(*opts, opts.ErrOut, freshStored)
+			return err
 		}
 
-		refreshed, err = doRefreshToken(ctx, httpClient, opts, freshStored)
+		// Calibrating a valid (or non-refreshable) DPoP token's clock uses its
+		// persisted binding directly; consult Terminal only when refreshing or reissuing.
+		if failedToken != nil || (TokenStatus(freshStored) != "valid" && freshStored.RefreshToken != "") {
+			if err := opts.ensureTerminalConfig(ctx, httpClient, freshStored); err != nil {
+				return err
+			}
+		}
+		refreshed, binding, err = doRefreshToken(ctx, httpClient, opts, freshStored, failedToken != nil)
 		return err
 	})
-	return refreshed, err
+	return refreshed, binding, err
+}
+
+func clearExpiredStoredToken(opts UATCallOptions, errOut io.Writer, stored *StoredUAToken) (*StoredUAToken, error) {
+	retained, deleted, err := compareAndDeleteStoredToken(opts.AppId, opts.UserOpenId, stored)
+	if err != nil {
+		if errOut != nil {
+			fmt.Fprintf(errOut, "[lark-cli] [WARN] uat-client: failed to remove expired token: %v\n", err)
+		}
+		return nil, err
+	}
+	if !deleted {
+		return resolveStoredTokenGenerationConflict(retained, opts.UserOpenId)
+	}
+	if errOut != nil {
+		logExpiredStoredTokenCleared(errOut, stored, opts.UserOpenId)
+	}
+	if stored.RefreshToken == "" {
+		return nil, newExpiredWithoutRefreshTokenError(opts)
+	}
+	return nil, nil
 }
 
 const (
@@ -265,83 +375,149 @@ type refreshResult struct {
 	err      error
 }
 
+var errRefreshNeedsTerminalPolicy = errors.New("calibrated UAT needs refresh under the Terminal policy")
+
 // doRefreshToken calibrates DPoP time, then refreshes only if still needed.
 // The caller must hold the account's token storage lock.
-func doRefreshToken(ctx context.Context, httpClient *http.Client, opts UATCallOptions, stored *StoredUAToken) (*StoredUAToken, error) {
+func doRefreshToken(ctx context.Context, httpClient *http.Client, opts *UATCallOptions, stored *StoredUAToken, forceRefresh bool) (*StoredUAToken, *dpop.Binding, error) {
 	errOut := opts.ErrOut
 	if errOut == nil {
 		errOut = os.Stderr
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if policyErr := rejectBearerTokenWhenDPoPRequired(stored, opts); policyErr != nil {
-		return nil, policyErr
+	var saved *StoredUAToken
+	var binding *dpop.Binding
+	tryProviders := func(clockCalibrated bool) error {
+		return opts.Policy.tryRefreshProviders(ctx, stored, forceRefresh, errOut, func(p ProofProviderConfig) error {
+			var err error
+			saved, binding, err = refreshWithProvider(ctx, httpClient, *opts, stored, errOut, p, forceRefresh, clockCalibrated)
+			return err
+		})
 	}
+	err := tryProviders(false)
+	if errors.Is(err, errRefreshNeedsTerminalPolicy) {
+		if err := opts.ensureTerminalConfig(ctx, httpClient, stored); err != nil {
+			return nil, nil, err
+		}
+		err = tryProviders(true)
+	}
+	return saved, binding, err
+}
 
+func refreshWithProvider(ctx context.Context, httpClient *http.Client, opts UATCallOptions, stored *StoredUAToken, errOut io.Writer, provider ProofProviderConfig, forceRefresh, clockCalibrated bool) (*StoredUAToken, *dpop.Binding, error) {
 	endpoint := ResolveOAuthEndpoints(opts.Domain).Token
 	var proofKey *dpop.Key
-	if stored.TokenType == StoredTokenTypeDPoP {
-		binding, err := ResolveDPoPBindingContext(ctx, stored, opts.DPoPKeyStore)
+	var binding *dpop.Binding
+	wasBound := stored.TokenType == StoredTokenTypeDPoP
+	if err := rejectBearerTokenWhenDPoPRequired(stored, opts); err != nil && !dpop.IsEnterpriseProvider(provider.Name) {
+		return nil, nil, err
+	}
+	enterprise := dpop.IsEnterpriseProvider(provider.Name)
+	// An ordinary fallback can keep a valid Bearer or local-key DPoP token without rotating it.
+	changeBinding := (wasBound && !stored.matchesProofProvider(provider)) || (enterprise && !wasBound)
+	replacement := changeBinding || forceRefresh
+	recheckAfterCalibration := !replacement && TokenStatus(stored) == "valid" &&
+		(opts.Policy.state == policyUnavailable || (opts.Policy.state == policyNotQueried && opts.QueryTerminalConfig != nil))
+	if replacement && stored.RefreshToken == "" {
+		return nil, nil, newNeedUserAuthorizationError(opts.UserOpenId, nil, recovery.JoinHints("; ",
+			recovery.Join("", recovery.Text("issuing a replacement access token requires a new grant and this login has no refresh token")),
+			recovery.UserAuthorization()))
+	}
+	createdLocalKey := false
+	if changeBinding && (enterprise || opts.DPoPMode.Enabled()) {
+		p, err := resolveDPoPProvider(provider, opts.DPoPKeyStore, opts.AppId, extcred.TokenTypeUAT)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		proofKey, createdLocalKey, err = p.GenerateDPoPKey(ctx, "")
+		if err != nil {
+			// Enterprise providers classify their own failures.
+			if enterprise {
+				return nil, nil, err
+			}
+			if opts.DPoPMode.Required() || ctx.Err() != nil {
+				return nil, nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing, "could not create a local DPoP key for refresh").WithCause(err).WithHint("%s", dpop.KeyStoreUnavailableHint)
+			}
+			fmt.Fprintln(errOut, "[lark-cli] [WARN] Local DPoP key unavailable for refresh. Requesting a Bearer user token.")
+		}
+		if createdLocalKey {
+			// Ownership transfers only once the token store references this key.
+			defer func() {
+				if createdLocalKey {
+					if err := proofKey.Delete(context.WithoutCancel(ctx)); err != nil {
+						fmt.Fprintf(errOut, "[lark-cli] [WARN] failed to delete an uncommitted DPoP key: %v\n", err)
+					}
+				}
+			}()
+		}
+	} else if wasBound && !changeBinding {
+		var err error
+		binding, err = stored.restoreDPoPBinding(ctx, opts.DPoPKeyStore, provider)
+		if err != nil {
+			return nil, nil, err
 		}
 		proofKey = binding.Key()
 	}
+	if changeBinding && wasBound && proofKey != nil {
+		proofKey.Clock().RestoreState(dpop.ClockState{OffsetMillis: stored.ClockOffsetMs, SyncedAtMillis: stored.ClockSyncedAtMs})
+	}
 	clockSyncFailed := false
-	if proofKey != nil {
+	if (!clockCalibrated || changeBinding) && (proofKey != nil || needsDPoPClockSync(stored)) {
 		if err := synchronizeStoredTokenClock(ctx, httpClient, opts, stored, proofKey); err != nil {
 			problem, ok := errs.ProblemOf(err)
 			if ctx.Err() != nil || !ok || problem.Subtype != errs.SubtypeDPoPClockSyncFailed {
-				return nil, err
+				return nil, nil, err
 			}
 			clockSyncFailed = true
 			fmt.Fprintf(errOut, "[lark-cli] [WARN] uat-client: clock synchronization failed; continuing with the existing clock: %v\n", err)
+			if createdLocalKey {
+				// The unsuccessful clock sync did not persist the new local key.
+				if err := proofKey.Save(ctx); err != nil {
+					return nil, nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing, "failed to persist the new DPoP key").WithCause(err).WithHint("%s", dpop.KeyStoreUnavailableHint)
+				}
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if TokenStatus(stored) == "valid" {
-		return stored, nil
+	if !replacement && TokenStatus(stored) == "valid" {
+		return stored, binding, nil
 	}
-	if TokenStatus(stored) == "expired" && !clockSyncFailed {
-		logExpiredStoredTokenCleared(errOut, stored, opts.UserOpenId)
-		retained, deleted, err := compareAndDeleteStoredToken(opts.AppId, opts.UserOpenId, stored)
-		if err != nil {
-			fmt.Fprintf(errOut, "[lark-cli] [WARN] uat-client: failed to remove expired token: %v\n", err)
-			return nil, err
-		}
-		if !deleted {
-			return resolveStoredTokenGenerationConflict(retained, opts.UserOpenId)
-		}
-		if stored.RefreshToken == "" {
-			return nil, newExpiredWithoutRefreshTokenError(opts)
-		}
-		return nil, nil
+	// TokenStatus includes a refresh-ahead window. A provider change must
+	// not discard an access token that still works with the original provider.
+	if !clockSyncFailed && TokenStatus(stored) == "expired" && (!changeBinding || stored.AccessTokenExpired()) {
+		resolved, err := clearExpiredStoredToken(opts, errOut, stored)
+		return resolved, nil, err
 	}
 	if stored.RefreshToken == "" {
-		return nil, newExpiredWithoutRefreshTokenError(opts)
+		return nil, nil, newExpiredWithoutRefreshTokenError(opts)
 	}
-	if proofKey != nil {
-		if err := opts.DPoPKeyStore.RequireKeyWritableContext(ctx, proofKey); err != nil {
-			return nil, err
+	if recheckAfterCalibration && !clockSyncFailed {
+		// No token request has been sent. Re-evaluate candidates with the
+		// corrected expiry before deciding which provider may refresh the grant.
+		return nil, nil, errRefreshNeedsTerminalPolicy
+	}
+	if proofKey != nil && !dpop.IsEnterpriseProvider(proofKey.ProofProviderName()) {
+		if err := proofKey.ProbeWritable(ctx); err != nil {
+			return nil, nil, err
 		}
 	}
 	if err := ensureTokenStorageWritable(opts.AppId, opts.UserOpenId); err != nil {
 		fmt.Fprintf(errOut, "[lark-cli] [WARN] uat-client: token storage is not writable while refreshing: %v\n", err)
-		return nil, err
+		return nil, nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	clientAuth := ClientAuth{
-		AppID:      opts.AppId,
-		AppSecret:  opts.AppSecret,
-		AuthMethod: opts.AuthMethod,
-		Signer:     opts.Signer,
-		KeyLabel:   opts.KeyLabel,
+		AppID:             opts.AppId,
+		AppSecret:         opts.AppSecret,
+		AssertionProvider: opts.AssertionProvider,
 	}
+	clientAuth = clientAuth.WithProofProvider(provider)
 	// Once token rotation starts, finish it even if the caller disconnects.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uatRefreshTimeout)
 	defer cancel()
@@ -350,16 +526,27 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts UATCallOp
 	clockRecoveryUsed := false
 	ordinaryAttempts := 0
 	for {
-		result := refreshOnce(ctx, httpClient, endpoint, clientAuth, opts, stored, proofKey, !clockRecoveryUsed)
+		result := refreshOnce(ctx, httpClient, endpoint, clientAuth, opts, stored, proofKey, changeBinding, !clockRecoveryUsed)
+		providerUnavailable := dpop.GrantStageOf(result.err) == dpop.GrantProviderUnavailable
+		if (ordinaryAttempts > 0 || clockRecoveryUsed) && providerUnavailable {
+			// Never restart a rotating grant with another provider after a network attempt.
+			return nil, nil, dpop.MarkGrantSent(result.err)
+		}
 		if result.action == refreshSaveResponse {
-			saved, saveErr := saveRefreshResponse(opts, stored, result.response, proofKey)
-			if saveErr != nil {
-				return nil, saveErr
+			saved, savedBinding, saveErr := saveRefreshResponse(opts, stored, result.response, proofKey, clientAuth.AssertionProviderName(), changeBinding)
+			if saveErr != nil || saved == nil {
+				return nil, nil, saveErr
+			}
+			if createdLocalKey && saved.proofProviderName() == proofKey.ProofProviderName() && saved.DPoPKeyID == proofKey.ID() {
+				createdLocalKey = false
+			}
+			if proofKey != nil && strings.EqualFold(result.response.TokenType, StoredTokenTypeBearer) {
+				fmt.Fprintln(errOut, bearerUserTokenWarning)
 			}
 			if result.response.StatusMessage != "" {
 				fmt.Fprintf(errOut, "[lark-cli] uat-client: %s\n", result.response.StatusMessage)
 			}
-			return saved, nil
+			return saved, savedBinding, nil
 		}
 		if result.action == refreshRetryAfterClockSync {
 			clockRecoveryUsed = true
@@ -382,30 +569,34 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts UATCallOp
 			}
 		case refreshStopAndPreserve, refreshStopAndClear:
 		default:
-			return nil, errs.NewInternalError(errs.SubtypeUnknown,
+			return nil, nil, errs.NewInternalError(errs.SubtypeUnknown,
 				"unrecognized token refresh action %d", result.action)
 		}
 
 		clearAfterUncertainResult := result.action == refreshRetryAndClear ||
 			(result.action == refreshRetryAndPreserve && uncertain)
 		clearToken := result.action == refreshStopAndClear || clearAfterUncertainResult
-		if !clearToken {
-			fmt.Fprintf(errOut,
-				"[lark-cli] [WARN] uat-client: refresh failed for %s, preserving token: %v\n",
-				opts.UserOpenId, result.err)
-			return nil, result.err
+		if !clearToken || changeBinding {
+			// TerminalPolicy reports the fallback once it has selected a provider.
+			if !providerUnavailable || opts.Policy.state != policyEnforced {
+				fmt.Fprintf(errOut,
+					"[lark-cli] [WARN] uat-client: refresh failed for %s, preserving token: %v\n",
+					opts.UserOpenId, result.err)
+			}
+			return nil, nil, result.err
 		}
 
 		retained, deleted, err := compareAndDeleteStoredToken(opts.AppId, opts.UserOpenId, stored)
 		if err != nil {
 			fmt.Fprintf(errOut, "[lark-cli] [WARN] uat-client: failed to remove token: %v\n", err)
-			return nil, err
+			return nil, nil, err
 		}
 		if !deleted {
 			fmt.Fprintf(errOut,
 				"[lark-cli] [WARN] uat-client: stored token changed during refresh for %s, preserving current token\n",
 				opts.UserOpenId)
-			return resolveStoredTokenGenerationConflict(retained, opts.UserOpenId)
+			resolved, err := resolveStoredTokenGenerationConflict(retained, opts.UserOpenId)
+			return resolved, nil, err
 		}
 		fmt.Fprintf(errOut,
 			"[lark-cli] [WARN] uat-client: refresh failed for %s, token cleared: %v\n",
@@ -415,9 +606,9 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts UATCallOp
 		// retain the refresh failure as a cause.
 		if problem, ok := errs.ProblemOf(result.err); ok &&
 			problem.Category == errs.CategoryAuthentication && !problem.Retryable {
-			return nil, result.err
+			return nil, nil, result.err
 		}
-		return nil, newNeedUserAuthorizationError(
+		return nil, nil, newNeedUserAuthorizationError(
 			opts.UserOpenId,
 			result.err,
 			recovery.Join("", recovery.Command(
@@ -432,18 +623,38 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts UATCallOp
 
 func synchronizeStoredTokenClock(ctx context.Context, httpClient *http.Client, opts UATCallOptions, stored *StoredUAToken, key *dpop.Key) error {
 	syncCtx, cancel := context.WithTimeout(ctx, uatClockSyncTimeout)
-	err := dpop.SynchronizeClock(syncCtx, httpClient, opts.Domain, key)
 	defer cancel()
-	if err != nil {
+	clock := key.Clock()
+	if key == nil {
+		// A switch to Bearer still needs trustworthy expiry for the old grant.
+		clock = dpop.NewClock(nil)
+	}
+	if err := clock.Synchronize(syncCtx, httpClient, opts.Domain); err != nil {
 		return err
 	}
-	if err := opts.DPoPKeyStore.SaveContext(ctx, key); err != nil {
+	if key == nil {
+		applyClockState(stored, clock)
+		return nil
+	}
+	if err := key.Save(ctx); err != nil {
 		return errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 			"failed to persist synchronized DPoP clock: %v", err).
 			WithCause(err).
 			WithHint("%s", dpop.KeyStoreUnavailableHint)
 	}
+	return persistBoundTokenClock(opts, stored, key)
+}
+
+func persistBoundTokenClock(opts UATCallOptions, stored *StoredUAToken, key *dpop.Key) error {
+	if stored.TokenType != StoredTokenTypeDPoP {
+		return nil
+	}
+	// Use Accounts time for the expiry check, but commit a new provider's
+	// clock only with its own grant.
 	applyClockState(stored, key.Clock())
+	if !stored.matchesProofProvider(key.ProviderConfig()) {
+		return nil
+	}
 	_, swapped, err := compareAndSwapStoredToken(opts.AppId, opts.UserOpenId, stored, stored)
 	if err != nil {
 		return errs.NewInternalError(errs.SubtypeStorage,
@@ -456,23 +667,20 @@ func synchronizeStoredTokenClock(ctx context.Context, httpClient *http.Client, o
 	return nil
 }
 
-func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, clientAuth ClientAuth, opts UATCallOptions, stored *StoredUAToken, proofKey *dpop.Key, allowClockRecovery bool) refreshResult {
+func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, clientAuth ClientAuth, opts UATCallOptions, stored *StoredUAToken, proofKey *dpop.Key, changeBinding, allowClockRecovery bool) refreshResult {
 	request := refreshRequest{
 		GrantType:    "refresh_token",
 		RefreshToken: stored.RefreshToken,
 		ClientID:     opts.AppId,
 	}
 	form := url.Values{}
-	usedAssertion, err := clientAuth.ApplyClientAssertion(ctx, form, core.ClientAssertionAudience(opts.Domain))
+	paired, err := clientAuth.ApplyTokenAuth(ctx, form, core.ClientAssertionAudience(opts.Domain), extcred.TokenTypeUAT, proofKey)
 	if err != nil {
 		return refreshResult{action: refreshStopAndPreserve, err: err}
 	}
-	if usedAssertion {
-		request.ClientAssertionType = form.Get("client_assertion_type")
-		request.ClientAssertion = form.Get("client_assertion")
-	} else {
-		request.ClientSecret = opts.AppSecret
-	}
+	request.ClientAssertionType = form.Get("client_assertion_type")
+	request.ClientAssertion = form.Get("client_assertion")
+	request.ClientSecret = form.Get("client_secret")
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return refreshResult{
@@ -483,14 +691,7 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 		}
 	}
 
-	var wroteRequest atomic.Bool
-	trace := &httptrace.ClientTrace{
-		WroteRequest: func(httptrace.WroteRequestInfo) {
-			wroteRequest.Store(true)
-		},
-	}
-	requestCtx := httptrace.WithClientTrace(ctx, trace)
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return refreshResult{
 			action: refreshStopAndPreserve,
@@ -501,19 +702,40 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	if proofKey != nil {
-		req = req.WithContext(dpop.WithTokenEndpointKey(req.Context(), proofKey))
-		proof, proofErr := proofKey.SignProofContext(req.Context(), http.MethodPost, endpoint)
+		var proofErr error
+		var body dpop.AssertionBody
+		if paired {
+			body = func(assertion string) ([]byte, error) {
+				grant := request
+				grant.ClientAssertion = assertion
+				return json.Marshal(grant)
+			}
+		}
+		req, proofErr = dpop.PrepareTokenRequest(req, proofKey, dpop.TokenRefresh, body)
 		if proofErr != nil {
+			if paired || dpop.GrantStageOf(proofErr) == dpop.GrantProviderUnavailable {
+				return refreshResult{action: refreshStopAndPreserve, err: proofErr}
+			}
 			return refreshResult{action: refreshStopAndPreserve, err: errs.NewAuthenticationError(
 				errs.SubtypeDPoPProofFailed, "failed to generate token refresh DPoP proof: %v", proofErr).
 				WithCause(proofErr)}
 		}
-		req.Header.Set(dpop.ProofHeader, proof)
 	}
 
+	// Only OAuth writes can make refresh-token rotation uncertain.
+	var wroteRequest atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { wroteRequest.Store(true) },
+	}))
 	resp, err := httpClient.Do(req)
 	localReceiveTime := time.Now()
 	if err != nil {
+		if errors.Is(err, authhelper.ErrProofFailed) {
+			if wroteRequest.Load() {
+				err = dpop.MarkGrantSent(err)
+			}
+			return refreshResult{action: refreshStopAndPreserve, err: err}
+		}
 		if ctx.Err() != nil {
 			action := refreshStopAndPreserve
 			if wroteRequest.Load() {
@@ -554,13 +776,19 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 	}
 
 	var parsed refreshResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	decodeErr := json.Unmarshal(body, &parsed)
+	if parsed.Code != 0 || decodeErr != nil {
+		if err := errclass.DecodePolicyError(body); err != nil {
+			return refreshResult{action: refreshStopAndPreserve, err: err}
+		}
+	}
+	if decodeErr != nil {
 		return refreshResult{
 			action: refreshRetryAndClear,
 			err: errs.NewInternalError(errs.SubtypeInvalidResponse,
-				"token refresh returned invalid JSON: %v", err).
+				"token refresh returned invalid JSON: %v", decodeErr).
 				WithRetryable().
-				WithCause(err),
+				WithCause(decodeErr),
 		}
 	}
 	code := parsed.Code
@@ -583,49 +811,20 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 				return refreshResult{action: refreshStopAndPreserve, err: clockErr}
 			}
 			proofKey.Clock().SetServerTime(serverTime, localReceiveTime)
-			if err := opts.DPoPKeyStore.SaveContext(ctx, proofKey); err != nil {
+			if err := proofKey.Save(ctx); err != nil {
 				return refreshResult{action: refreshStopAndPreserve, err: errs.NewAuthenticationError(
 					errs.SubtypeDPoPKeyMissing, "failed to persist recovered DPoP clock: %v", err).
 					WithCause(err).
 					WithHint("%s", dpop.KeyStoreUnavailableHint)}
 			}
-			applyClockState(stored, proofKey.Clock())
-			_, swapped, err := compareAndSwapStoredToken(opts.AppId, opts.UserOpenId, stored, stored)
-			if err != nil {
-				return refreshResult{action: refreshStopAndPreserve, err: errs.NewInternalError(
-					errs.SubtypeStorage, "failed to persist recovered token clock: %v", err).
-					WithCause(err)}
-			}
-			if !swapped {
-				return refreshResult{action: refreshStopAndPreserve, err: errs.NewInternalError(
-					errs.SubtypeStorage, "stored token changed during clock recovery").
-					WithRetryable().WithHint("retry the command")}
+			if err := persistBoundTokenClock(opts, stored, proofKey); err != nil {
+				return refreshResult{action: refreshStopAndPreserve, err: err}
 			}
 			return refreshResult{action: refreshRetryAfterClockSync, err: errs.NewAuthenticationError(
 				errs.SubtypeDPoPTokenRejected, "Token Endpoint rejected DPoP proof because iat was invalid").
 				WithCode(code).WithRetryable()}
 		}
 		meta, knownCode := errclass.LookupCodeMeta(code)
-		if knownCode && meta.Category == errs.CategoryPolicy {
-			var policyFields struct {
-				ChallengeURL string `json:"challenge_url"`
-				CLIHint      string `json:"cli_hint"`
-			}
-			_ = json.Unmarshal(body, &policyFields)
-			return refreshResult{
-				action: refreshStopAndPreserve,
-				err: &errs.SecurityPolicyError{
-					Problem: errs.Problem{
-						Category: errs.CategoryPolicy,
-						Subtype:  meta.Subtype,
-						Code:     code,
-						Message:  parsed.ErrorDescription,
-						Hint:     policyFields.CLIHint,
-					},
-					ChallengeURL: policyFields.ChallengeURL,
-				},
-			}
-		}
 
 		message := parsed.ErrorDescription
 		if message == "" {
@@ -664,7 +863,16 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 				WithRetryable(),
 		}
 	}
-	if proofKey != nil && !strings.EqualFold(parsed.TokenType, dpop.TokenType) {
+	// An ordinary grant may have a new Bearer binding under preferred mode.
+	// A refresh that retains its existing key must receive another DPoP token.
+	ordinarySwitch := (proofKey == nil || !dpop.IsEnterpriseProvider(proofKey.ProofProviderName())) && changeBinding
+	allowNewBearer := ordinarySwitch && !opts.DPoPMode.Required() && strings.EqualFold(parsed.TokenType, StoredTokenTypeBearer)
+	if ordinarySwitch && parsed.TokenType != "" && !strings.EqualFold(parsed.TokenType, StoredTokenTypeBearer) &&
+		!strings.EqualFold(parsed.TokenType, dpop.TokenType) {
+		return refreshResult{action: refreshStopAndPreserve, err: errs.NewInternalError(errs.SubtypeInvalidResponse,
+			"Token Endpoint returned an unsupported token_type for an ordinary grant")}
+	}
+	if proofKey != nil && !strings.EqualFold(parsed.TokenType, dpop.TokenType) && !allowNewBearer {
 		hint := recovery.Join("", recovery.Command(
 			recovery.TargetAuthLogin,
 			"run `lark-cli config set dpop disabled`, then `lark-cli auth login` to replace the DPoP credential with a Bearer credential",
@@ -717,7 +925,13 @@ func refreshActionForCode(code int) refreshAction {
 
 // saveRefreshResponse persists a successful refresh response. The caller must
 // hold the account's token storage lock.
-func saveRefreshResponse(opts UATCallOptions, stored *StoredUAToken, response refreshResponse, proofKey *dpop.Key) (*StoredUAToken, error) {
+func saveRefreshResponse(opts UATCallOptions, stored *StoredUAToken, response refreshResponse, proofKey *dpop.Key, assertionProvider string, changeBinding bool) (*StoredUAToken, *dpop.Binding, error) {
+	if changeBinding && response.AccessToken == stored.AccessToken {
+		return nil, nil, errs.NewInternalError(errs.SubtypeInvalidResponse, "Token Endpoint returned the previous access token for a new proof provider")
+	}
+	if changeBinding && strings.EqualFold(response.TokenType, StoredTokenTypeBearer) {
+		proofKey = nil
+	}
 	now := time.Now().UnixMilli()
 	if proofKey != nil {
 		now = proofKey.Clock().Now().UnixMilli()
@@ -728,36 +942,41 @@ func saveRefreshResponse(opts UATCallOptions, stored *StoredUAToken, response re
 	}
 
 	updated := &StoredUAToken{
-		UserOpenId:       stored.UserOpenId,
-		AppId:            opts.AppId,
-		AccessToken:      response.AccessToken,
-		RefreshToken:     response.RefreshToken,
-		ExpiresAt:        now + *response.ExpiresIn*1000,
-		RefreshExpiresAt: now + *response.RefreshTokenExpiresIn*1000,
-		Scope:            scope,
-		GrantedAt:        stored.GrantedAt,
-		TokenType:        StoredTokenTypeBearer,
+		UserOpenId:              stored.UserOpenId,
+		AppId:                   opts.AppId,
+		AccessToken:             response.AccessToken,
+		RefreshToken:            response.RefreshToken,
+		ExpiresAt:               now + *response.ExpiresIn*1000,
+		RefreshExpiresAt:        now + *response.RefreshTokenExpiresIn*1000,
+		Scope:                   scope,
+		GrantedAt:               stored.GrantedAt,
+		TokenType:               StoredTokenTypeBearer,
+		ClientAssertionProvider: assertionProvider,
 	}
+	var binding *dpop.Binding
 	if proofKey != nil {
-		if stored.TokenType != StoredTokenTypeDPoP || proofKey.ID() != stored.DPoPKeyID {
-			return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch,
+		var err error
+		if changeBinding {
+			binding, err = dpop.NewBinding(response.AccessToken, proofKey)
+		} else if stored.TokenType != StoredTokenTypeDPoP || !proofKey.MatchesKeyID(stored.DPoPKeyID) ||
+			!stored.matchesProofProvider(proofKey.ProviderConfig()) {
+			return nil, nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch,
 				"refresh cannot replace the DPoP key bound to the stored access token"),
 				dpopReauthorizationHint("run `lark-cli auth login` to issue a new DPoP-bound token"))
+		} else if proofKey.ProofProviderName() == dpop.LocalKeyProviderName {
+			binding, err = dpop.RestoreBinding(response.AccessToken, stored.DPoPKeyID, stored.DPoPJKT, proofKey)
+		} else {
+			binding, err = dpop.NewBinding(response.AccessToken, proofKey)
 		}
-		binding, err := dpop.NewBinding(response.AccessToken, proofKey)
 		if err != nil {
-			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
+			return nil, nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
 				"failed to bind refreshed access token: %v", err).WithCause(err)
 		}
-		updated.TokenType = StoredTokenTypeDPoP
-		updated.DPoPKeyID = binding.KeyID
-		updated.DPoPJKT = binding.JKT
-		updated.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)
-		applyClockState(updated, proofKey.Clock())
+		updated.SetDPoPBinding(binding)
 	}
 	current, swapped, err := compareAndSwapStoredToken(opts.AppId, opts.UserOpenId, stored, updated)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !swapped {
 		if opts.ErrOut != nil {
@@ -765,9 +984,13 @@ func saveRefreshResponse(opts UATCallOptions, stored *StoredUAToken, response re
 				"[lark-cli] [WARN] uat-client: stored token changed during refresh for %s, preserving current token\n",
 				opts.UserOpenId)
 		}
-		return resolveStoredTokenGenerationConflict(current, opts.UserOpenId)
+		if current != nil && opts.Policy.needsNewGrant(current) {
+			return nil, nil, errs.NewInternalError(errs.SubtypeStorage, "stored token changed during proof provider switch").WithRetryable().WithHint("retry the command")
+		}
+		resolved, err := resolveStoredTokenGenerationConflict(current, opts.UserOpenId)
+		return resolved, nil, err
 	}
-	return updated, nil
+	return updated, binding, nil
 }
 
 func resolveStoredTokenGenerationConflict(current *StoredUAToken, userOpenId string) (*StoredUAToken, error) {

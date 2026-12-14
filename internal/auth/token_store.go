@@ -8,11 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/keychain"
+	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 	"github.com/larksuite/cli/internal/recovery"
 )
 
@@ -23,25 +27,34 @@ const (
 
 // StoredUAToken represents a stored user access token.
 type StoredUAToken struct {
-	UserOpenId           string `json:"userOpenId"`
-	AppId                string `json:"appId"`
-	AccessToken          string `json:"accessToken"`
-	RefreshToken         string `json:"refreshToken"`
-	ExpiresAt            int64  `json:"expiresAt"`        // Unix ms
-	RefreshExpiresAt     int64  `json:"refreshExpiresAt"` // Unix ms
-	Scope                string `json:"scope"`
-	GrantedAt            int64  `json:"grantedAt"` // Unix ms
-	TokenType            string `json:"tokenType,omitempty"`
-	DPoPKeyID            string `json:"dpopKeyId,omitempty"`
-	DPoPJKT              string `json:"dpopJkt,omitempty"`
-	DPoPKeySecurityLevel string `json:"dpopKeySecurityLevel,omitempty"`
-	ClockOffsetMs        int64  `json:"clockOffsetMs,omitempty"`
-	ClockSyncedAtMs      int64  `json:"clockSyncedAtMs,omitempty"`
+	UserOpenId           string                        `json:"userOpenId"`
+	AppId                string                        `json:"appId"`
+	AccessToken          string                        `json:"accessToken"`
+	RefreshToken         string                        `json:"refreshToken"`
+	ExpiresAt            int64                         `json:"expiresAt"`        // Unix ms
+	RefreshExpiresAt     int64                         `json:"refreshExpiresAt"` // Unix ms
+	Scope                string                        `json:"scope"`
+	GrantedAt            int64                         `json:"grantedAt"` // Unix ms
+	TokenType            string                        `json:"tokenType,omitempty"`
+	DPoPProvider         string                        `json:"dpopProvider,omitempty"`
+	AuthHelperEndpoint   string                        `json:"authHelperEndpoint,omitempty"`
+	AuthHelperConnectMs  int32                         `json:"authHelperConnectMs,omitempty"`
+	AuthHelperRequestMs  int32                         `json:"authHelperRequestMs,omitempty"`
+	DeviceCertSelector   *keysigner.DeviceCertSelector `json:"deviceCertSelector,omitempty"`
+	DPoPKeyID            string                        `json:"dpopKeyId,omitempty"`
+	DPoPJKT              string                        `json:"dpopJkt,omitempty"`
+	DPoPKeySecurityLevel string                        `json:"dpopKeySecurityLevel,omitempty"`
+	ClockOffsetMs        int64                         `json:"clockOffsetMs,omitempty"`
+	ClockSyncedAtMs      int64                         `json:"clockSyncedAtMs,omitempty"`
+
+	// The grant's signer can differ from the current profile's signer.
+	ClientAssertionProvider string `json:"clientAssertionProvider,omitempty"`
 }
 
 const refreshAheadMs = 5 * 60 * 1000 // 5 minutes
 
-var errStoredTokenCorrupt = errors.New("stored token data is corrupt")
+// ErrStoredTokenCorrupt distinguishes a malformed token record from an unreadable store.
+var ErrStoredTokenCorrupt = errors.New("stored token data is corrupt")
 
 // accountKey generates a unique key for an account based on its AppID and UserOpenID.
 func accountKey(appId, userOpenId string) string {
@@ -89,7 +102,7 @@ func readStoredTokenAt(appID, userOpenID, account string) (*StoredUAToken, error
 	if err := json.Unmarshal([]byte(raw), &token); err != nil {
 		return nil, withCorruptTokenRecovery(errs.NewInternalError(errs.SubtypeStorage,
 			"failed to decode stored token: %v", err).
-			WithCause(errors.Join(errStoredTokenCorrupt, err)))
+			WithCause(errors.Join(ErrStoredTokenCorrupt, err)))
 	}
 	if token != nil || account == accountKey(appID, userOpenID) {
 		if err := validateStoredToken(token, appID, userOpenID); err != nil {
@@ -110,13 +123,12 @@ func withCorruptTokenRecovery(err error) error {
 	return recovery.Attach(err, recovery.UserAuthorization())
 }
 
-// ResolveDPoPBindingContext restores a stored DPoP binding using the caller's
-// cancellation and deadline for platform key access.
-func ResolveDPoPBindingContext(ctx context.Context, token *StoredUAToken, store *dpop.KeyStore) (*dpop.Binding, error) {
+func (token *StoredUAToken) restoreDPoPBinding(ctx context.Context, store *dpop.KeyStore, config ProofProviderConfig) (*dpop.Binding, error) {
 	if token == nil || token.TokenType == "" || token.TokenType == StoredTokenTypeBearer {
 		return nil, nil
 	}
-	if token.TokenType != StoredTokenTypeDPoP || token.DPoPKeyID == "" || token.DPoPJKT == "" {
+	if token.TokenType != StoredTokenTypeDPoP ||
+		(dpop.RequiresKeyIDAndJKT(token.DPoPProvider) && (token.DPoPKeyID == "" || token.DPoPJKT == "")) {
 		return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 			"stored DPoP token is missing its key binding"), dpopReauthorizationHint(
 			"run `lark-cli auth login` to re-authorize this profile"))
@@ -124,9 +136,15 @@ func ResolveDPoPBindingContext(ctx context.Context, token *StoredUAToken, store 
 	if store == nil {
 		store = dpop.NewKeyStore(nil)
 	}
-	key, err := store.LoadContext(ctx, token.DPoPKeyID)
+	config.Name = token.DPoPProvider
+	provider, err := resolveDPoPProvider(config, store, token.AppId, extcred.TokenTypeUAT)
+	var key *dpop.Key
+	if err == nil {
+		key, err = provider.RestoreDPoPKey(ctx, token.DPoPKeyID)
+	}
 	if err != nil {
-		if problem, ok := errs.ProblemOf(err); ok && problem.Hint != "" {
+		// Enterprise providers and typed local failures carry their own guidance.
+		if problem, ok := errs.ProblemOf(err); dpop.IsEnterpriseProvider(token.DPoPProvider) || (ok && problem.Hint != "") {
 			return nil, err
 		}
 		return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
@@ -148,10 +166,11 @@ func ResolveDPoPBindingContext(ctx context.Context, token *StoredUAToken, store 
 			WithCause(err), dpopReauthorizationHint(
 			"run `lark-cli auth login` to re-authorize this profile"))
 	}
+
 	if token.DPoPKeySecurityLevel != "" &&
 		token.DPoPKeySecurityLevel != string(binding.KeyStoreSecureLevel) {
 		return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch,
-			"stored DPoP token and key protection level do not match"),
+			"stored DPoP token and key protection level do not match").WithCause(dpop.ErrBindingMismatch),
 			dpopReauthorizationHint("run `lark-cli auth login` to re-authorize this profile"))
 	}
 	return binding, nil
@@ -203,7 +222,7 @@ func writeStoredToken(appID, userOpenID, account string, token *StoredUAToken) e
 	// The token now owns its new key. Best-effort cleanup of the superseded key
 	// happens only after the token write, so a cleanup failure cannot roll back
 	// into a token record whose new key was deleted by the caller.
-	if previous != nil && previous.DPoPKeyID != token.DPoPKeyID {
+	if previous != nil && !previous.isSameDPoPKey(token) {
 		cleanupStoredTokenKey(previous)
 	}
 	return nil
@@ -225,7 +244,7 @@ func validateStoredToken(token *StoredUAToken, appID, userOpenID string) error {
 	}
 	return errs.NewInternalError(errs.SubtypeStorage,
 		"stored token data failed semantic validation").
-		WithCause(errors.Join(errStoredTokenCorrupt, reason))
+		WithCause(errors.Join(ErrStoredTokenCorrupt, reason))
 }
 
 // RemoveStoredToken removes a stored UAT.
@@ -251,6 +270,126 @@ func deleteStoredToken(appID, userOpenID string) error {
 	return nil
 }
 
+func (token *StoredUAToken) proofProviderName() string {
+	if token.DPoPProvider == "" {
+		return dpop.LocalKeyProviderName
+	}
+	return token.DPoPProvider
+}
+
+// bindingIdentity is the signer binding recorded on the token: its provider and,
+// for Auth-Helper, the IPC endpoint.
+func (token *StoredUAToken) bindingIdentity() ProofProviderConfig {
+	return ProofProviderConfig{Name: token.proofProviderName(), AuthHelper: authhelper.IPCClient{Endpoint: token.AuthHelperEndpoint}}
+}
+
+func (token *StoredUAToken) matchesProofProvider(p ProofProviderConfig) bool {
+	return token.bindingIdentity().SameBinding(p)
+}
+
+// setProofProviderConfig records a signer binding and its operational
+// parameters. With storedProofProviderConfig it is the only codec for the
+// provider-specific token fields.
+func (token *StoredUAToken) setProofProviderConfig(p ProofProviderConfig) {
+	token.DPoPProvider = p.Name
+	token.AuthHelperEndpoint, token.AuthHelperConnectMs, token.AuthHelperRequestMs = "", 0, 0
+	token.DeviceCertSelector = nil
+	switch p.Name {
+	case dpop.AuthHelperProviderName:
+		token.AuthHelperEndpoint = p.AuthHelper.Endpoint
+		token.AuthHelperConnectMs = int32(p.AuthHelper.ConnectTimeout / time.Millisecond)
+		token.AuthHelperRequestMs = int32(p.AuthHelper.RequestTimeout / time.Millisecond)
+	case dpop.DeviceCertProviderName:
+		selector := p.DeviceCertSelector
+		selector.CommonNames = slices.Clone(selector.CommonNames)
+		token.DeviceCertSelector = &selector
+	}
+}
+
+func (token *StoredUAToken) storedProofProviderConfig() (ProofProviderConfig, bool) {
+	if token == nil {
+		return ProofProviderConfig{}, false
+	}
+	switch token.DPoPProvider {
+	case dpop.AuthHelperProviderName:
+		if token.AuthHelperEndpoint == "" {
+			return ProofProviderConfig{}, false
+		}
+		return ProofProviderConfig{
+			Name: dpop.AuthHelperProviderName,
+			AuthHelper: authhelper.IPCClient{
+				Endpoint:       token.AuthHelperEndpoint,
+				ConnectTimeout: time.Duration(token.AuthHelperConnectMs) * time.Millisecond,
+				RequestTimeout: time.Duration(token.AuthHelperRequestMs) * time.Millisecond,
+			},
+		}, true
+	case dpop.DeviceCertProviderName:
+		if token.DeviceCertSelector == nil {
+			return ProofProviderConfig{}, false
+		}
+		return ProofProviderConfig{
+			Name: dpop.DeviceCertProviderName,
+			DeviceCertSelector: keysigner.DeviceCertSelector{
+				CommonNames: slices.Clone(token.DeviceCertSelector.CommonNames),
+				CertSAN:     token.DeviceCertSelector.CertSAN,
+			},
+		}, true
+	default:
+		return ProofProviderConfig{Name: token.DPoPProvider}, true
+	}
+}
+
+func sameDeviceCertSelector(a, b *keysigner.DeviceCertSelector) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.CertSAN == b.CertSAN && slices.Equal(a.CommonNames, b.CommonNames)
+}
+
+// Reusing a valid token can change its selector without a grant or clock
+// sync. Compare the binding under the account lock and preserve any newer clock.
+func (token *StoredUAToken) syncDeviceCertSelector(ctx context.Context, binding *dpop.Binding) error {
+	if token.DPoPProvider != dpop.DeviceCertProviderName || binding == nil {
+		return nil
+	}
+	config := binding.Key().ProviderConfig()
+	next := &config.DeviceCertSelector
+	if !token.matchesProofProvider(config) || sameDeviceCertSelector(token.DeviceCertSelector, next) {
+		return nil
+	}
+	return withTokenStorageLockContext(ctx, token.AppId, token.UserOpenId, func() error {
+		current, account, err := readStoredToken(token.AppId, token.UserOpenId)
+		if err != nil {
+			return err
+		}
+		if isSameStoredTokenGeneration(current, token) && current.AccessToken == token.AccessToken &&
+			current.TokenType == StoredTokenTypeDPoP && current.matchesProofProvider(config) {
+			if sameDeviceCertSelector(current.DeviceCertSelector, next) {
+				return nil
+			}
+			if sameDeviceCertSelector(current.DeviceCertSelector, token.DeviceCertSelector) {
+				current.DeviceCertSelector = next
+				return writeStoredToken(token.AppId, token.UserOpenId, account, current)
+			}
+		}
+		return errs.NewInternalError(errs.SubtypeStorage, "stored token changed during certificate policy update").
+			WithRetryable().WithHint("retry the command")
+	})
+}
+
+func (token *StoredUAToken) requiresTerminalConfigForRestore() bool {
+	if token == nil || token.TokenType != StoredTokenTypeDPoP || !dpop.IsEnterpriseProvider(token.DPoPProvider) {
+		return false
+	}
+	_, ok := token.storedProofProviderConfig()
+	return !ok
+}
+
+func (token *StoredUAToken) isSameDPoPKey(other *StoredUAToken) bool {
+	return other != nil && token.DPoPKeyID == other.DPoPKeyID &&
+		token.matchesProofProvider(other.bindingIdentity())
+}
+
 func cleanupStoredTokenKey(token *StoredUAToken) {
 	if token == nil || token.DPoPKeyID == "" {
 		return
@@ -262,11 +401,16 @@ func cleanupStoredTokenKey(token *StoredUAToken) {
 			keychain.LogAuthError("dpop", "cleanup-token-key", err)
 			return
 		}
-		if current != nil && current.DPoPKeyID == token.DPoPKeyID {
+		if token.isSameDPoPKey(current) {
 			return
 		}
 	}
-	if err := dpop.NewKeyStore(nil).Delete(token.DPoPKeyID); err != nil {
+	config := ProofProviderConfig{Name: token.DPoPProvider}
+	provider, err := resolveDPoPProvider(config, dpop.NewKeyStore(nil), token.AppId, extcred.TokenTypeUAT)
+	if err == nil {
+		err = provider.DeleteDPoPKey(context.Background(), token.DPoPKeyID)
+	}
+	if err != nil {
 		keychain.LogAuthError("dpop", "cleanup-token-key", err)
 	}
 }
@@ -357,6 +501,11 @@ func TokenStatus(token *StoredUAToken) string {
 	return "expired"
 }
 
+// AccessTokenExpired checks the issued access token against its saved clock offset.
+func (token *StoredUAToken) AccessTokenExpired() bool {
+	return tokenNow(token).UnixMilli() >= token.ExpiresAt
+}
+
 func tokenNow(token *StoredUAToken) time.Time {
 	now := time.Now()
 	if token == nil || token.ClockSyncedAtMs <= 0 {
@@ -372,4 +521,14 @@ func applyClockState(token *StoredUAToken, clock *dpop.AdjustableClock) {
 	state := clock.State()
 	token.ClockOffsetMs = state.OffsetMillis
 	token.ClockSyncedAtMs = state.SyncedAtMillis
+}
+
+// SetDPoPBinding records the signer and its clock in the token transaction.
+func (token *StoredUAToken) SetDPoPBinding(binding *dpop.Binding) {
+	token.TokenType = StoredTokenTypeDPoP
+	token.setProofProviderConfig(binding.Key().ProviderConfig())
+	token.DPoPKeyID = binding.KeyID
+	token.DPoPJKT = binding.JKT
+	token.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)
+	applyClockState(token, binding.Key().Clock())
 }

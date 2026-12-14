@@ -38,20 +38,19 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	request := req.Clone(req.Context())
 	request.Header = req.Header.Clone()
-	if key, ok := tokenEndpointKeyFromContext(request.Context()); ok {
-		proof, err := key.SignProofContext(request.Context(), request.Method, request.URL.String())
-		if err != nil {
+	if endpoint, ok := tokenEndpointProofFromContext(request.Context()); ok {
+		if err := endpoint.sign(request); err != nil {
 			closeRequestBody(request)
-			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
-				"failed to generate Token Endpoint DPoP proof: %v", err).
-				WithCause(err).
-				WithHint("%s", KeyStoreUnavailableHint)
+			if endpoint.pair != nil {
+				return nil, err
+			}
+			failure, _ := endpoint.key.classifyTransportError(err, "failed to generate Token Endpoint DPoP proof", KeyStoreUnavailableHint)
+			return nil, failure
 		}
-		request.Header.Set(ProofHeader, proof)
 		return roundTripWithoutReplay(base, request)
 	}
-	binding, bound := BindingFromContext(request.Context())
-	if !bound {
+	binding := BindingFromContext(request.Context())
+	if binding == nil {
 		return base.RoundTrip(request)
 	}
 
@@ -63,13 +62,16 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			"DPoP token binding does not match the request authorization").
 			WithHint("re-authorize the profile to replace the inconsistent token binding")
 	}
-	proof, err := binding.SignProofContext(request.Context(), request.Method, request.URL.String())
+	proof, err := binding.SignProof(request.Context(), request.Method, request.URL.String())
 	if err != nil {
+		failure, unavailable := binding.Key().classifyTransportError(err, "failed to generate DPoP proof", KeyAccessUnavailableHint)
+		if unavailable && request.Context().Err() == nil {
+			request.Header.Set("Authorization", fmt.Sprintf("%s %s", Scheme, binding.Token))
+			request.Header.Del(ProofHeader)
+			return base.RoundTrip(request)
+		}
 		closeRequestBody(request)
-		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
-			"failed to generate DPoP proof: %v", err).
-			WithCause(err).
-			WithHint("%s", KeyAccessUnavailableHint)
+		return nil, failure
 	}
 	request.Header.Set("Authorization", fmt.Sprintf("%s %s", Scheme, binding.Token))
 	request.Header.Set(ProofHeader, proof)

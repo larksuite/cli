@@ -24,8 +24,9 @@ import (
 
 type transportTestSigner struct {
 	keysigner.Signer
-	key     *ecdsa.PrivateKey
-	signErr error
+	key       *ecdsa.PrivateKey
+	signErr   error
+	signCalls int
 }
 
 func (s *transportTestSigner) PublicKey(context.Context, keysigner.KeyRef) (crypto.PublicKey, error) {
@@ -33,6 +34,7 @@ func (s *transportTestSigner) PublicKey(context.Context, keysigner.KeyRef) (cryp
 }
 
 func (s *transportTestSigner) Sign(_ context.Context, _ keysigner.KeyRef, message []byte) ([]byte, string, error) {
+	s.signCalls++
 	if s.signErr != nil {
 		return nil, "", s.signErr
 	}
@@ -54,7 +56,7 @@ func transportTestBinding(t *testing.T) (*Binding, *transportTestSigner) {
 		t.Fatal(err)
 	}
 	signer := &transportTestSigner{Signer: newTestStoreSigner("injected", keysigner.SecurityLevelL3), key: private}
-	key := newKey("transport-test-key", &private.PublicKey, signer, NewClock(nil))
+	key := newLocalKey(nil, "transport-test-key", &private.PublicKey, signer, NewClock(nil))
 	binding, err := NewBinding("fixture-token", key)
 	if err != nil {
 		t.Fatal(err)

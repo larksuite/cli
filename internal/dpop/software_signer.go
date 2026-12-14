@@ -10,8 +10,6 @@ import (
 	"io/fs"
 	"path/filepath"
 
-	"github.com/gofrs/flock"
-
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/keychain"
 	"github.com/larksuite/cli/internal/keysigner"
@@ -50,7 +48,7 @@ func (s softwareSigner) open(allowCreate bool) (keysigner.Signer, error) {
 	})
 }
 
-func acquireUnlockSecretLock(ctx context.Context, directory string) (*flock.Flock, error) {
+func acquireUnlockSecretLock(ctx context.Context, directory string) (*signingstore.FileLock, error) {
 	lockDirectory, err := unlockSecretLockDirectory(directory)
 	if err != nil {
 		return nil, err

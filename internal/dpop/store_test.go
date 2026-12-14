@@ -124,30 +124,71 @@ func (s *testStoreSigner) DeleteKey(ctx context.Context, ref keysigner.KeyRef) e
 	return nil
 }
 
+func TestNewKeyStoreWithExplicitNilSigner(t *testing.T) {
+	store := NewKeyStore(&testMetadataStore{}, nil)
+	if len(store.signers) != 0 {
+		t.Fatal("explicit nil signer enabled default backends")
+	}
+}
+
+func TestKeysFromSameProviderSignWithTheirOwnIDs(t *testing.T) {
+	isolateSoftwareStorage(t)
+	ctx := context.Background()
+	signer := newTestStoreSigner("local", keysigner.SecurityLevelL2)
+	store := NewKeyStore(&testMetadataStore{values: map[string]string{}}, signer)
+	provider := NewLocalKeyProvider(store)
+	if provider.Name() != LocalKeyProviderName {
+		t.Fatalf("provider = %q, want %q", provider.Name(), LocalKeyProviderName)
+	}
+	first, _, err := provider.GenerateDPoPKey(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := provider.GenerateDPoPKey(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ID() == second.ID() {
+		t.Fatal("independent grants got the same key ID")
+	}
+	for _, key := range []*Key{second, first} {
+		if _, err := key.signProof(ctx, proofRequest{method: "GET", url: "https://example.test/", tokenOperation: TokenAcquire}); err != nil {
+			t.Fatal(err)
+		}
+		if got := signer.calls[len(signer.calls)-1]; got != "sign:"+key.ID() {
+			t.Fatalf("signing key %s called %s", key.ID(), got)
+		}
+	}
+}
+
 func TestKeyStoreCommitsRestoresAndDeletesExactBinding(t *testing.T) {
 	isolateSoftwareStorage(t)
 	ctx := context.Background()
 	kc := &testMetadataStore{values: map[string]string{}}
 	signer := newTestStoreSigner("original", keysigner.SecurityLevelL2)
-	store := NewKeyStoreWithSigner(kc, signer)
-	key, created, err := store.PrepareReplaceableContext(ctx, "stable-id")
+	store := NewKeyStore(kc, signer)
+	provider := NewLocalKeyProvider(store)
+	key, created, err := provider.GenerateDPoPKey(ctx, "stable-id")
 	if err != nil || !created {
 		t.Fatalf("prepare = %v, %v", created, err)
 	}
 	if len(kc.values) != 0 {
 		t.Fatal("uncommitted key was published")
 	}
-	if _, err := store.Load(key.ID()); !errors.Is(err, ErrKeyNotFound) {
+	if _, err := provider.RestoreDPoPKey(ctx, key.ID()); !errors.Is(err, ErrKeyNotFound) {
 		t.Fatalf("uncommitted key loaded: %v", err)
 	}
 	state := ClockState{OffsetMillis: -3600000, SyncedAtMillis: time.Now().UnixMilli()}
 	key.Clock().RestoreState(state)
-	if err := store.Save(key); err != nil {
+	if err := key.Save(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, pending := store.pending.Load(key.ID()); pending {
+		t.Fatal("saved key is still pending in its issuing store")
+	}
 	stronger := newTestStoreSigner("new-stronger", keysigner.SecurityLevelL1)
-	reopened := newKeyStoreWithSigners(kc, []keysigner.Signer{stronger, signer})
-	loaded, err := reopened.LoadContext(ctx, key.ID())
+	reopened := NewLocalKeyProvider(NewKeyStore(kc, stronger, signer))
+	loaded, err := reopened.RestoreDPoPKey(ctx, key.ID())
 	if err != nil {
 		t.Fatalf("reopen = %v", err)
 	}
@@ -161,7 +202,7 @@ func TestKeyStoreCommitsRestoresAndDeletesExactBinding(t *testing.T) {
 	if len(stronger.calls) != 0 {
 		t.Fatal("existing binding selected a different signer")
 	}
-	if err := reopened.Delete(key.ID()); err != nil {
+	if err := reopened.DeleteDPoPKey(ctx, key.ID()); err != nil {
 		t.Fatal(err)
 	}
 	if len(signer.keys) != 0 || len(kc.values) != 0 || len(stronger.calls) != 0 {
@@ -178,8 +219,8 @@ func TestKeyStoreFallbackOnlyForUnavailableNewKeys(t *testing.T) {
 			first := newTestStoreSigner("L1", keysigner.SecurityLevelL1)
 			first.ensureErr = cause
 			second := newTestStoreSigner("L2", keysigner.SecurityLevelL2)
-			store := newKeyStoreWithSigners(kc, []keysigner.Signer{first, second})
-			key, err := store.Generate()
+			provider := localKeyProvider{store: NewKeyStore(kc, first, second)}
+			key, _, err := provider.GenerateDPoPKey(context.Background(), "")
 			if errors.Is(cause, keysigner.ErrUnavailable) {
 				if err != nil || key.Provider() != "L2" {
 					t.Fatalf("fallback = %v, %v", key, err)
@@ -197,12 +238,13 @@ func TestKeyStoreRejectsTamperingAndNeverRecreatesBoundKey(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			kc := &testMetadataStore{values: map[string]string{}}
 			signer := newTestStoreSigner("original", keysigner.SecurityLevelL2)
-			store := NewKeyStoreWithSigner(kc, signer)
-			key, err := store.Generate()
+			store := NewKeyStore(kc, signer)
+			provider := localKeyProvider{store: store}
+			key, _, err := provider.GenerateDPoPKey(context.Background(), "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := store.Save(key); err != nil {
+			if err := key.Save(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			var md storedKey
@@ -235,7 +277,7 @@ func TestKeyStoreRejectsTamperingAndNeverRecreatesBoundKey(t *testing.T) {
 			}
 			kc.values[keyAccountPrefix+key.ID()] = string(data)
 			signer.calls = nil
-			if _, err := store.Load(key.ID()); err == nil {
+			if _, err := store.Load(context.Background(), key.ID()); err == nil {
 				t.Fatal("accepted broken binding")
 			}
 			for _, call := range signer.calls {
@@ -255,14 +297,15 @@ func TestKeyStoreFailedCommitKeepsRollbackOwnership(t *testing.T) {
 	kc := &testMetadataStore{values: map[string]string{}}
 	signer := newTestStoreSigner("selected", keysigner.SecurityLevelL2)
 	other := newTestStoreSigner("other", keysigner.SecurityLevelL1)
-	store := newKeyStoreWithSigners(kc, []keysigner.Signer{signer, other})
-	key, err := store.Generate()
+	store := NewKeyStore(kc, signer, other)
+	provider := localKeyProvider{store: store}
+	key, _, err := provider.GenerateDPoPKey(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	storeErr := errors.New("injected metadata write failure")
 	kc.setErr = storeErr
-	if err := store.Save(key); !errors.Is(err, storeErr) {
+	if err := key.Save(context.Background()); !errors.Is(err, storeErr) {
 		t.Fatalf("save error = %v", err)
 	}
 	if len(kc.values) != 0 || len(signer.keys) != 1 {
@@ -270,11 +313,11 @@ func TestKeyStoreFailedCommitKeepsRollbackOwnership(t *testing.T) {
 	}
 	deleteErr := errors.New("injected signer deletion failure")
 	signer.deleteErr = deleteErr
-	if err := store.Delete(key.ID()); !errors.Is(err, deleteErr) {
+	if err := store.Delete(context.Background(), key.ID()); !errors.Is(err, deleteErr) {
 		t.Fatalf("rollback error = %v", err)
 	}
 	signer.deleteErr = nil
-	if err := store.Delete(key.ID()); err != nil {
+	if err := store.Delete(context.Background(), key.ID()); err != nil {
 		t.Fatal(err)
 	}
 	if len(signer.keys) != 0 || len(other.calls) != 0 {
@@ -286,10 +329,13 @@ func TestKeyStoreProbeCleansUpAfterCancellationAndPreservesErrors(t *testing.T) 
 	isolateSoftwareStorage(t)
 	kc := &testMetadataStore{values: map[string]string{}}
 	signer := newTestStoreSigner("selected", keysigner.SecurityLevelL2)
-	store := NewKeyStoreWithSigner(kc, signer)
+	store := NewKeyStore(kc, signer)
 	ctx, cancel := context.WithCancel(context.Background())
 	signer.onSign = cancel
-	err := store.RequireWritableContext(ctx)
+	removed, err := store.ProbeAndRecoverForReauthorization(ctx)
+	if removed {
+		t.Fatal("canceled probe reported key removal")
+	}
 	problem, ok := errs.ProblemOf(err)
 	if !ok || problem.Subtype != errs.SubtypeDPoPKeyMissing || !errors.Is(err, context.Canceled) || problem.Hint == "" {
 		t.Fatalf("probe failure = %v", err)
@@ -300,7 +346,7 @@ func TestKeyStoreProbeCleansUpAfterCancellationAndPreservesErrors(t *testing.T) 
 	signer.onSign = nil
 	signErr, deleteErr := errors.New("sign denied"), errors.New("delete denied")
 	signer.signErr, signer.deleteErr = signErr, deleteErr
-	err = store.ProbeWritableContext(context.Background())
+	err = store.ProbeWritable(context.Background())
 	if !errors.Is(err, signErr) || !errors.Is(err, deleteErr) {
 		t.Fatalf("probe lost operation or cleanup failure: %v", err)
 	}
@@ -319,21 +365,22 @@ func TestKeyStoreOnlyReplaceableKeysRecoverFromUnreadablePrivateKey(t *testing.T
 	ctx := context.Background()
 	kc := &testMetadataStore{values: map[string]string{}}
 	signer := newTestStoreSigner("selected", keysigner.SecurityLevelL2)
-	store := NewKeyStoreWithSigner(kc, signer)
-	key, _, err := store.PrepareReplaceableContext(ctx, "tenant-key")
+	store := NewKeyStore(kc, signer)
+	provider := localKeyProvider{store: store}
+	key, _, err := provider.GenerateDPoPKey(ctx, "tenant-key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Save(key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	oldJKT, _ := key.Thumbprint()
 	signer.publicErr = keysigner.ErrUnlock
-	if _, err := store.EnsureContext(ctx, key.ID()); !errors.Is(err, keysigner.ErrUnlock) {
+	if _, err := store.Ensure(ctx, key.ID()); !errors.Is(err, keysigner.ErrUnlock) {
 		t.Fatalf("ordinary ensure replaced an unreadable existing key: %v", err)
 	}
 
-	replaced, created, err := store.PrepareReplaceableContext(ctx, "tenant-key")
+	replaced, created, err := provider.GenerateDPoPKey(ctx, "tenant-key")
 	if err != nil || !created {
 		t.Fatalf("replace unreadable tenant key: %v, %v", created, err)
 	}
@@ -343,30 +390,47 @@ func TestKeyStoreOnlyReplaceableKeysRecoverFromUnreadablePrivateKey(t *testing.T
 	}
 }
 
+func TestTenantKeyReplacesUnreadableMetadata(t *testing.T) {
+	isolateSoftwareStorage(t)
+	ctx := context.Background()
+	kc := &testMetadataStore{values: map[string]string{keyAccountPrefix + "tenant-first": "{"}}
+	first := newTestStoreSigner("first", keysigner.SecurityLevelL1)
+	second := newTestStoreSigner("second", keysigner.SecurityLevelL2)
+	provider := localKeyProvider{store: NewKeyStore(kc, first, second)}
+
+	key, created, err := provider.GenerateDPoPKey(ctx, "tenant")
+	if err != nil || !created || key.ID() != "tenant-first" {
+		t.Fatalf("prepare with unreadable metadata = %v, %v, %v", key, created, err)
+	}
+	if strings.Join(first.calls, ",") != "delete:tenant-first,ensure:tenant-first" || len(second.calls) != 0 || len(kc.values) != 0 {
+		t.Fatalf("unexpected recovery: first=%v, second=%v, metadata=%v", first.calls, second.calls, kc.values)
+	}
+}
+
 func TestReplaceableKeysAreIsolatedByBackend(t *testing.T) {
 	isolateSoftwareStorage(t)
 	ctx := context.Background()
 	kc := &testMetadataStore{values: map[string]string{}}
 	first := newTestStoreSigner("hardware", keysigner.SecurityLevelL1)
 	second := newTestStoreSigner("software", keysigner.SecurityLevelL2)
-	softwareStore := NewKeyStoreWithSigner(kc, second)
-	softwareKey, created, err := softwareStore.PrepareReplaceableContext(ctx, "tenant")
+	softwareProvider := localKeyProvider{store: NewKeyStore(kc, second)}
+	softwareKey, created, err := softwareProvider.GenerateDPoPKey(ctx, "tenant")
 	if err != nil || !created || softwareKey.ID() != "tenant-software" {
 		t.Fatalf("software prepare = %v, %v, %v", softwareKey, created, err)
 	}
-	if err := softwareStore.Save(softwareKey); err != nil {
+	if err := softwareKey.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	store := newKeyStoreWithSigners(kc, []keysigner.Signer{first, second})
-	hardwareKey, created, err := store.PrepareReplaceableContext(ctx, "tenant")
+	provider := localKeyProvider{store: NewKeyStore(kc, first, second)}
+	hardwareKey, created, err := provider.GenerateDPoPKey(ctx, "tenant")
 	if err != nil || !created || hardwareKey.ID() != "tenant-hardware" || hardwareKey.Provider() != first.Name() {
 		t.Fatalf("hardware prepare = %v, %v, %v", hardwareKey, created, err)
 	}
-	if err := store.Save(hardwareKey); err != nil {
+	if err := hardwareKey.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range []*Key{hardwareKey, softwareKey} {
-		if _, err := key.SignProofContext(ctx, "GET", "https://example.test/resource"); err != nil {
+		if _, err := key.signProof(ctx, proofRequest{method: "GET", url: "https://example.test/resource", tokenOperation: TokenAcquire}); err != nil {
 			t.Fatalf("backend switch broke existing token key: %v", err)
 		}
 	}
@@ -374,7 +438,7 @@ func TestReplaceableKeysAreIsolatedByBackend(t *testing.T) {
 	deleteErr := errors.New("delete denied")
 	first.publicErr = loadErr
 	first.deleteErr = deleteErr
-	key, created, err := store.PrepareReplaceableContext(ctx, "tenant")
+	key, created, err := provider.GenerateDPoPKey(ctx, "tenant")
 	if err != nil || created || key.ID() != softwareKey.ID() {
 		t.Fatalf("backend fallback = %v, %v, %v", key, created, err)
 	}
@@ -387,7 +451,7 @@ func TestReplaceableKeysAreIsolatedByBackend(t *testing.T) {
 		t.Fatal("failed cleanup removed the original backend metadata")
 	}
 	first.publicErr, first.deleteErr = nil, nil
-	key, created, err = store.PrepareReplaceableContext(ctx, "tenant")
+	key, created, err = provider.GenerateDPoPKey(ctx, "tenant")
 	if err != nil || created || key.ID() != hardwareKey.ID() || len(kc.values) != 2 {
 		t.Fatalf("return to hardware = %v, %v, %v", key, created, err)
 	}
@@ -408,7 +472,10 @@ func TestKeyStoreMetadataProbeFailsBeforeNativeKeyCreation(t *testing.T) {
 				kc.removeErr = cause
 			}
 			signer := newTestStoreSigner("selected", keysigner.SecurityLevelL2)
-			err := NewKeyStoreWithSigner(kc, signer).RequireWritableContext(context.Background())
+			removed, err := NewKeyStore(kc, signer).ProbeAndRecoverForReauthorization(context.Background())
+			if removed {
+				t.Fatal("metadata probe failure reported key removal")
+			}
 			problem, ok := errs.ProblemOf(err)
 			if !ok || problem.Subtype != errs.SubtypeDPoPKeyMissing || !errors.Is(err, cause) || problem.Hint == "" {
 				t.Fatalf("probe failure = %v", err)
@@ -430,24 +497,30 @@ func TestKeyStoreBoundProbeAndDeletionCannotSwitchProvider(t *testing.T) {
 	isolateSoftwareStorage(t)
 	kc := &testMetadataStore{values: map[string]string{}}
 	signer := newTestStoreSigner("original", keysigner.SecurityLevelL2)
-	store := NewKeyStoreWithSigner(kc, signer)
-	key, err := store.Generate()
+	provider := localKeyProvider{store: NewKeyStore(kc, signer)}
+	key, _, err := provider.GenerateDPoPKey(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Save(key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	metadata := kc.values[keyAccountPrefix+key.ID()]
 	other := newTestStoreSigner("new-stronger", keysigner.SecurityLevelL1)
-	reopened := newKeyStoreWithSigners(kc, []keysigner.Signer{other, signer})
+	reopened := NewKeyStore(kc, other, signer)
 	signer.ensureErr = keysigner.ErrUnavailable
-	if err := reopened.RequireKeyWritableContext(context.Background(), key); !errors.Is(err, keysigner.ErrUnavailable) {
+	restored, err := reopened.Load(context.Background(), key.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = restored.ProbeWritable(context.Background())
+	problem, ok := errs.ProblemOf(err)
+	if !ok || problem.Subtype != errs.SubtypeDPoPKeyMissing || !errors.Is(err, keysigner.ErrUnavailable) {
 		t.Fatalf("bound probe = %v", err)
 	}
 	for _, failure := range []error{keysigner.ErrUnavailable, errors.New("access denied")} {
 		signer.deleteErr = failure
-		if err := reopened.Delete(key.ID()); !errors.Is(err, failure) {
+		if err := reopened.Delete(context.Background(), key.ID()); !errors.Is(err, failure) {
 			t.Fatalf("delete = %v", err)
 		}
 		if len(signer.keys) != 1 || kc.values[keyAccountPrefix+key.ID()] != metadata {
@@ -455,7 +528,7 @@ func TestKeyStoreBoundProbeAndDeletionCannotSwitchProvider(t *testing.T) {
 		}
 	}
 	signer.deleteErr = nil
-	if err := reopened.Delete(key.ID()); err != nil {
+	if err := reopened.Delete(context.Background(), key.ID()); err != nil {
 		t.Fatal(err)
 	}
 	if len(signer.keys) != 0 || len(kc.values) != 0 || len(other.calls) != 0 {
@@ -467,8 +540,8 @@ func TestKeyStoreCommitRejectsKeyChangedAfterIssuance(t *testing.T) {
 	isolateSoftwareStorage(t)
 	kc := &testMetadataStore{values: map[string]string{}}
 	signer := newTestStoreSigner("selected", keysigner.SecurityLevelL2)
-	store := NewKeyStoreWithSigner(kc, signer)
-	key, err := store.Generate()
+	provider := localKeyProvider{store: NewKeyStore(kc, signer)}
+	key, _, err := provider.GenerateDPoPKey(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,13 +550,13 @@ func TestKeyStoreCommitRejectsKeyChangedAfterIssuance(t *testing.T) {
 		t.Fatal(err)
 	}
 	signer.keys[key.ID()] = replacement
-	if err := store.Save(key); err == nil {
+	if err := key.Save(context.Background()); err == nil {
 		t.Fatal("committed token binding with a different private key")
 	}
 	if len(kc.values) != 0 {
 		t.Fatal("published mismatched binding")
 	}
-	if err := store.DeleteKeyContext(context.Background(), key); err != nil {
+	if err := key.Delete(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(signer.keys) != 0 {
@@ -495,19 +568,26 @@ func TestKeyStoreOperationsWaitForSharedLock(t *testing.T) {
 	isolateSoftwareStorage(t)
 	kc := &testMetadataStore{values: map[string]string{}}
 	signer := newTestStoreSigner("selected", keysigner.SecurityLevelL2)
-	store := NewKeyStoreWithSigner(kc, signer)
-	key, err := store.Generate()
+	store := NewKeyStore(kc, signer)
+	provider := localKeyProvider{store: store}
+	key, _, err := provider.GenerateDPoPKey(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Save(key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waiting := NewKeyStore(kc, signer)
+	waitingProvider := localKeyProvider{store: waiting}
+	waitingKey, err := waiting.Load(context.Background(), key.ID())
+	if err != nil {
 		t.Fatal(err)
 	}
 	// Hold the lock inside a real probe while another store instance waits.
 	entered, release := make(chan struct{}), make(chan struct{})
 	signer.onSign = func() { close(entered); <-release }
 	done := make(chan error, 1)
-	go func() { done <- store.ProbeWritableContext(context.Background()) }()
+	go func() { done <- store.ProbeWritable(context.Background()) }()
 	t.Cleanup(func() {
 		close(release)
 		if err := <-done; err != nil {
@@ -519,23 +599,22 @@ func TestKeyStoreOperationsWaitForSharedLock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("probe did not acquire the store lock")
 	}
-	waiting := NewKeyStoreWithSigner(kc, signer)
 	calls := len(signer.calls)
 	for _, tc := range []struct {
 		name string
 		run  func(context.Context) error
 	}{
-		{"probe", waiting.ProbeWritableContext},
-		{"bound_probe", func(ctx context.Context) error { return waiting.ProbeKeyWritableContext(ctx, key) }},
-		{"ensure", func(ctx context.Context) error { _, err := waiting.EnsureContext(ctx, key.ID()); return err }},
+		{"probe", waiting.ProbeWritable},
+		{"bound_probe", waitingKey.ProbeWritable},
+		{"ensure", func(ctx context.Context) error { _, err := waiting.Ensure(ctx, key.ID()); return err }},
 		{"prepare", func(ctx context.Context) error {
-			_, _, err := waiting.PrepareReplaceableContext(ctx, key.ID())
+			_, _, err := waitingProvider.GenerateDPoPKey(ctx, key.ID())
 			return err
 		}},
-		{"save", func(ctx context.Context) error { return waiting.SaveContext(ctx, key) }},
-		{"load", func(ctx context.Context) error { _, err := waiting.LoadContext(ctx, key.ID()); return err }},
-		{"delete_key", func(ctx context.Context) error { return waiting.DeleteKeyContext(ctx, key) }},
-		{"delete", func(ctx context.Context) error { return waiting.DeleteContext(ctx, key.ID()) }},
+		{"save", waitingKey.Save},
+		{"load", func(ctx context.Context) error { _, err := waiting.Load(ctx, key.ID()); return err }},
+		{"delete_key", waitingKey.Delete},
+		{"delete", func(ctx context.Context) error { return waiting.Delete(ctx, key.ID()) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
@@ -563,8 +642,8 @@ func TestKeyStoreLockDirectoryFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	signer := newTestStoreSigner("selected", keysigner.SecurityLevelL2)
-	store := NewKeyStoreWithSigner(&testMetadataStore{values: map[string]string{}}, signer)
-	_, err = store.Generate()
+	provider := localKeyProvider{store: NewKeyStore(&testMetadataStore{values: map[string]string{}}, signer)}
+	_, _, err = provider.GenerateDPoPKey(context.Background(), "")
 	problem, ok := errs.ProblemOf(err)
 	var pathErr *os.PathError
 	if !ok || problem.Category != errs.CategoryInternal || problem.Subtype != errs.SubtypeFileIO ||

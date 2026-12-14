@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/auth/jwt"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/keychain"
@@ -60,9 +61,9 @@ func TestClientAuthRestoresSoftwareSigner(t *testing.T) {
 		t.Fatal(err)
 	}
 	form := url.Values{}
-	used, err := ClientAuthFromConfig(cfg, reopened).ApplyClientAssertion(ctx, form, "https://example.com/token")
-	if err != nil || !used || form.Get("client_assertion_type") != jwt.ClientAssertionType || form.Has("client_secret") {
-		t.Fatalf("software client assertion: used=%v, error=%v", used, err)
+	paired, err := ClientAuthFromConfig(cfg, reopened).ApplyTokenAuth(ctx, form, "https://example.com/token", extcred.TokenTypeUAT, nil)
+	if err != nil || paired || form.Get("client_assertion_type") != jwt.ClientAssertionType || form.Has("client_secret") {
+		t.Fatalf("software client assertion: paired=%v, error=%v", paired, err)
 	}
 	parts := strings.Split(form.Get("client_assertion"), ".")
 	if len(parts) != 3 {
@@ -185,13 +186,18 @@ func TestClientAuthSigningKeyMissing(t *testing.T) {
 				} else {
 					signer.signErr = tc.cause
 				}
-				ca := ClientAuth{AppID: "cli_missing_key", AppSecret: "must-not-send", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair, Signer: signer, KeyLabel: "lost-key"}
+				ca := ClientAuth{AppID: "cli_missing_key", AppSecret: "must-not-send", AssertionProvider: &LocalAssertionProvider{Signer: signer, KeyLabel: "lost-key"}}
 				calls := 0
 				client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 					calls++
 					return nil, errors.New("unexpected HTTP request")
 				})}
-				result, err := RequestDeviceAuthorization(context.Background(), client, ca, core.BrandFeishu, "", nil)
+				flow := DeviceFlow{
+					HTTPClient: client,
+					ClientAuth: ca,
+					Brand:      core.BrandFeishu,
+				}
+				result, err := flow.Authorize(context.Background(), "")
 				if result != nil || !errors.Is(err, tc.cause) || calls != 0 || signer.ensureCalls != 0 {
 					t.Fatalf("result=%v err=%v HTTP calls=%d key creations=%d", result, err, calls, signer.ensureCalls)
 				}

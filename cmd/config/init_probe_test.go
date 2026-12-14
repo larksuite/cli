@@ -18,24 +18,32 @@ import (
 	"time"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/build"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
+
+var probeTestClientAuth = auth.ClientAuth{AppID: "cli_x", AppSecret: "secret_y"}
 
 // fakeRT routes requests to per-path handlers and records what it saw.
 type fakeRT struct {
-	tatHandler   func(req *http.Request) (*http.Response, error)
-	probeHandler func(req *http.Request) (*http.Response, error)
-	tatCalls     int
-	probeCalls   int
-	probeReq     *http.Request
-	probeBody    string
+	heartbeatHandler func(req *http.Request) (*http.Response, error)
+	tatHandler       func(req *http.Request) (*http.Response, error)
+	probeHandler     func(req *http.Request) (*http.Response, error)
+	tatCalls         int
+	probeCalls       int
+	probeReq         *http.Request
+	probeBody        string
 }
 
 func (f *fakeRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	switch {
+	case req.URL.Path == dpop.HeartbeatPath && f.heartbeatHandler != nil:
+		return f.heartbeatHandler(req)
 	case strings.HasSuffix(req.URL.Path, "/oauth/v3/token"):
 		f.tatCalls++
 		if f.tatHandler == nil {
@@ -121,9 +129,7 @@ func jsonResp(code int, body string) *http.Response {
 // t.Setenv(LARKSUITE_CLI_CONFIG_DIR, t.TempDir()) so any incidental config
 // touch lands in a temp dir rather than the developer's real config.
 //
-// The returned buffer is the Factory's stderr. runProbe stays silent unless a
-// successful OAuth TAT response carries status_message, which is an advisory
-// that must remain visible to the caller.
+// The returned buffer captures probe warnings and the TAT status message.
 func fakeFactory(t *testing.T, rt http.RoundTripper) (*cmdutil.Factory, *bytes.Buffer) {
 	t.Helper()
 	isolateRegistrationStorage(t)
@@ -160,15 +166,13 @@ func assertConfigRejection(t *testing.T, err error, errBuf *bytes.Buffer) {
 	}
 }
 
-// assertSilent asserts runProbe stayed quiet: no propagated error and nothing
-// written to stderr. Used for every ambiguous (non-credential) outcome.
-func assertSilent(t *testing.T, err error, errBuf *bytes.Buffer) {
+func assertProbeWarning(t *testing.T, err error, errBuf *bytes.Buffer, want string) {
 	t.Helper()
-	if err != nil {
-		t.Errorf("expected nil (silent), got error: %v", err)
+	if err != nil || !strings.Contains(errBuf.String(), "[WARN]") || !strings.Contains(errBuf.String(), want) {
+		t.Fatalf("probe returned %v, stderr = %q, want a warning containing %q", err, errBuf.String(), want)
 	}
-	if errBuf.Len() != 0 {
-		t.Errorf("expected no stderr output, got: %q", errBuf.String())
+	if strings.Contains(errBuf.String(), "sensitive-fixture") {
+		t.Fatal("probe warning disclosed raw transport or response data")
 	}
 }
 
@@ -183,7 +187,7 @@ func TestRunProbe_TATInvalidClient_ReturnsConfigError(t *testing.T) {
 	}
 	f, errBuf := fakeFactory(t, rt)
 
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
 
 	if rt.probeCalls != 0 {
 		t.Error("probe endpoint must not be called when TAT fails")
@@ -199,7 +203,7 @@ func TestRunProbe_TATOtherClientError_Propagates(t *testing.T) {
 		},
 	}
 	f, errBuf := fakeFactory(t, rt)
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
 	problem, ok := errs.ProblemOf(err)
 	if !ok || problem.Category != errs.CategoryAPI || problem.Subtype != errs.SubtypeInvalidScope || problem.Code != 20068 {
 		t.Fatalf("error = %+v, want api/invalid_scope code=20068", problem)
@@ -210,8 +214,8 @@ func TestRunProbe_TATOtherClientError_Propagates(t *testing.T) {
 }
 
 // Non-200 HTTP at the TAT endpoint is ambiguous (not a payload credential
-// rejection) → silent, exit 0.
-func TestRunProbe_TATHTTPNon200_Silent(t *testing.T) {
+// rejection). It produces a diagnostic and exits successfully.
+func TestRunProbe_TATHTTPNon200_Warns(t *testing.T) {
 	for _, code := range []int{401, 403, 500} {
 		rt := &fakeRT{
 			tatHandler: func(req *http.Request) (*http.Response, error) {
@@ -219,32 +223,44 @@ func TestRunProbe_TATHTTPNon200_Silent(t *testing.T) {
 			},
 		}
 		f, errBuf := fakeFactory(t, rt)
-		assertSilent(t, runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu), errBuf)
+		err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
+		assertProbeWarning(t, err, errBuf, "acquiring a tenant access token")
 	}
 }
 
-func TestRunProbe_TATTransportError_Silent(t *testing.T) {
+func TestRunProbe_TATTransportError_Warns(t *testing.T) {
 	rt := &fakeRT{
 		tatHandler: func(req *http.Request) (*http.Response, error) {
-			return nil, errors.New("network down")
+			return nil, errors.New("network down sensitive-fixture")
 		},
 	}
 	f, errBuf := fakeFactory(t, rt)
-	assertSilent(t, runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu), errBuf)
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
+	assertProbeWarning(t, err, errBuf, "acquiring a tenant access token")
 }
 
-func TestRunProbe_TATSuccess_ProbeFails_Silent(t *testing.T) {
+func TestRunProbe_TATSuccess_ProbeFails_Warns(t *testing.T) {
 	rt := &fakeRT{
 		probeHandler: func(req *http.Request) (*http.Response, error) {
-			return jsonResp(500, `server error`), nil
+			return jsonResp(500, `sensitive-fixture`), nil
 		},
 	}
 	f, errBuf := fakeFactory(t, rt)
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
 	if rt.probeCalls != 1 {
 		t.Errorf("probe should be called once, got %d", rt.probeCalls)
 	}
-	assertSilent(t, err, errBuf)
+	assertProbeWarning(t, err, errBuf, "HTTP 500")
+}
+
+func TestRunProbe_ResourceSigningTimeout(t *testing.T) {
+	rt := &fakeRT{probeHandler: func(*http.Request) (*http.Response, error) {
+		return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed, "resource signing failed").
+			WithCause(context.DeadlineExceeded)
+	}}
+	f, stderr := fakeFactory(t, rt)
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
+	assertProbeWarning(t, err, stderr, "request timed out")
 }
 
 func TestRunProbe_TATSuccess_ProbePolicyError_Propagates(t *testing.T) {
@@ -256,7 +272,7 @@ func TestRunProbe_TATSuccess_ProbePolicyError_Propagates(t *testing.T) {
 	}
 	f, errBuf := fakeFactory(t, rt)
 
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
 	var policyErr *errs.SecurityPolicyError
 	if !errors.As(err, &policyErr) {
 		t.Fatalf("runProbe() error = %T (%v), want *errs.SecurityPolicyError", err, err)
@@ -275,7 +291,7 @@ func TestRunProbe_ProbeRequestShape(t *testing.T) {
 		return jsonResp(http.StatusOK, `{"code":0,"access_token":"t-ok","token_type":"Bearer","expires_in":7200,"status_message":"Some scopes were silently trimmed"}`), nil
 	}}
 	f, errBuf := fakeFactory(t, rt)
-	if err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu); err != nil {
+	if err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := errBuf.String(); got != "[lark-cli] tat-client: "+statusMessage+"\n" {
@@ -302,7 +318,7 @@ func TestRunProbe_ProbeRequestShape(t *testing.T) {
 func TestRunProbe_LarkBrand_HostRoutedCorrectly(t *testing.T) {
 	rt := &fakeRT{}
 	f, _ := fakeFactory(t, rt)
-	if err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandLark); err != nil {
+	if err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandLark, true); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if rt.probeReq == nil {
@@ -313,16 +329,24 @@ func TestRunProbe_LarkBrand_HostRoutedCorrectly(t *testing.T) {
 	}
 }
 
-func TestRunProbe_HTTPClientError_Silent(t *testing.T) {
+func TestRunProbe_HTTPClientError_Warns(t *testing.T) {
 	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 	f, _, errBuf, _ := cmdutil.TestFactory(t, nil)
 	f.HttpClient = func() (*http.Client, error) {
-		return nil, errors.New("client init failed")
+		return nil, errs.NewNetworkError(errs.SubtypeNetworkTransport, "client init failed sensitive-fixture")
 	}
-	assertSilent(t, runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu), errBuf)
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
+	assertProbeWarning(t, err, errBuf, "creating the probe HTTP client")
 }
 
 func TestRunProbe_TimeoutHonored(t *testing.T) {
+	if probeTimeout != 30*time.Second {
+		t.Fatalf("default probeTimeout = %v, want 30s", probeTimeout)
+	}
+	prev := probeTimeout
+	probeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { probeTimeout = prev })
+
 	rt := &fakeRT{
 		tatHandler: func(req *http.Request) (*http.Response, error) {
 			<-req.Context().Done()
@@ -332,15 +356,14 @@ func TestRunProbe_TimeoutHonored(t *testing.T) {
 	f, errBuf := fakeFactory(t, rt)
 
 	start := time.Now()
-	err := runProbe(context.Background(), f, "cli_x", "secret_y", core.BrandFeishu)
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
 	elapsed := time.Since(start)
 
-	if elapsed > 4*time.Second {
-		t.Errorf("runProbe took %v, expected <= ~3s", elapsed)
+	if elapsed > time.Second {
+		t.Errorf("runProbe took %v, expected <= 1s", elapsed)
 	}
-	// A timeout is an ambiguous failure (context deadline → untyped), so it
-	// must stay silent and not block.
-	assertSilent(t, err, errBuf)
+	// An internal probe timeout is advisory.
+	assertProbeWarning(t, err, errBuf, "request timed out")
 }
 
 // Deterministic OAuth rejections propagate so config init cannot report success.
@@ -355,14 +378,18 @@ func TestPrivateKeyJWTProbeTokenErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := &fakeRT{tatHandler: func(*http.Request) (*http.Response, error) {
+				if !tc.rejected {
+					return jsonResp(tc.status, `{"error":"server_error","error_description":"sensitive-fixture"}`), nil
+				}
 				return jsonResp(tc.status, `{"error":"invalid_client"}`), nil
 			}}
 			f, stderr := fakeFactory(t, rt)
-			err := runProbePrivateKeyJWTLocalKeyPair(context.Background(), f, core.BrandFeishu, "cli_x", newProbeTestSigner(t), "agent-key")
+			ca := auth.ClientAuth{AppID: "cli_x", AssertionProvider: &auth.LocalAssertionProvider{Signer: newProbeTestSigner(t), KeyLabel: "agent-key"}}
+			err := runProbe(context.Background(), f, ca, core.BrandFeishu, true)
 			if tc.rejected {
 				assertConfigRejection(t, err, stderr)
 			} else {
-				assertSilent(t, err, stderr)
+				assertProbeWarning(t, err, stderr, "acquiring a tenant access token")
 			}
 			if rt.tatCalls != 1 || rt.probeCalls != 0 {
 				t.Fatalf("TAT calls=%d probe calls=%d", rt.tatCalls, rt.probeCalls)
@@ -378,12 +405,58 @@ func TestProbeInitResultRequiresRegistrationSigner(t *testing.T) {
 		AppID: "cli_x", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair,
 		KeyRef: &core.KeyRef{Source: core.KeySourceTEE, Provider: keysigner.SoftwareSignerName, ID: "k"},
 	}
-	err := probeInitResult(&ConfigInitOptions{Ctx: context.Background()}, f, result)
+	err := finishInitWithProbe(&ConfigInitOptions{Ctx: context.Background(), Factory: f}, result, func() error { t.Fatal("saved without signer"); return nil })
 	var configErr *errs.ConfigError
 	if !errors.As(err, &configErr) || configErr.Subtype != errs.SubtypeInvalidConfig {
 		t.Fatalf("error = %T %v, want config/invalid_config", err, err)
 	}
 	if rt.tatCalls != 0 || errBuf.Len() != 0 {
 		t.Errorf("probe made %d token requests, stderr = %q", rt.tatCalls, errBuf.String())
+	}
+}
+
+func TestRunProbe_EnterpriseHeartbeatTimeout(t *testing.T) {
+	policy := auth.NewTerminalPolicy(auth.ProofProviderConfig{
+		Name: dpop.AuthHelperProviderName, AuthHelper: authhelper.IPCClient{Endpoint: "unused"},
+	})
+	rt := &fakeRT{heartbeatHandler: func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}}
+	f, stderr := fakeFactory(t, rt)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	f.QueryTerminalConfig = func(context.Context, *http.Client, core.LarkBrand, auth.ClientAuth) (auth.TerminalPolicy, error) {
+		return policy, nil
+	}
+	err := runProbe(ctx, f, probeTestClientAuth, core.BrandFeishu, true)
+	assertProbeWarning(t, err, stderr, "timed out")
+	if rt.tatCalls != 0 || rt.probeCalls != 0 {
+		t.Fatalf("TAT/probe calls after timeout = %d/%d", rt.tatCalls, rt.probeCalls)
+	}
+}
+
+func TestRunProbe_TATRateLimit(t *testing.T) {
+	rt := &fakeRT{tatHandler: func(*http.Request) (*http.Response, error) {
+		resp := jsonResp(http.StatusTooManyRequests, `{}`)
+		resp.Header.Set("Retry-After", "5")
+		return resp, nil
+	}}
+	f, _ := fakeFactory(t, rt)
+	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
+	var rateLimit *errs.APIError
+	if !errors.As(err, &rateLimit) || rateLimit.Subtype != errs.SubtypeRateLimit || rateLimit.RetryAfterSeconds != 5 {
+		t.Fatalf("probe rate limit = %v, want upstream retry delay", err)
+	}
+}
+
+func TestRunProbe_CallerCancellation(t *testing.T) {
+	rt := &fakeRT{}
+	f, _ := fakeFactory(t, rt)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := runProbe(ctx, f, probeTestClientAuth, core.BrandFeishu, true)
+	if !errors.Is(err, context.Canceled) || rt.tatCalls != 0 || rt.probeCalls != 0 {
+		t.Fatalf("canceled probe = %v, requests = %d/%d", err, rt.tatCalls, rt.probeCalls)
 	}
 }

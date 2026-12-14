@@ -16,31 +16,51 @@ import (
 	"time"
 
 	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
+	"github.com/larksuite/cli/internal/auth/jwt"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
+	"github.com/larksuite/cli/internal/errclass"
 	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
+
+// DeviceFlow carries the app credentials and proof policy for a device login.
+type DeviceFlow struct {
+	HTTPClient *http.Client
+	ClientAuth ClientAuth
+	Brand      core.LarkBrand
+	DPoPMode   core.DPoPMode
+	Policy     TerminalPolicy
+	ErrOut     io.Writer
+
+	keyStore *dpop.KeyStore
+}
 
 // DeviceAuthResponse is the response from the device authorization endpoint.
 type DeviceAuthResponse struct {
-	DeviceCode              string `json:"device_code"`
-	UserCode                string `json:"user_code"`
-	VerificationUri         string `json:"verification_uri"`
-	VerificationUriComplete string `json:"verification_uri_complete"`
-	ExpiresIn               int    `json:"expires_in"`
-	Interval                int    `json:"interval"`
+	DeviceCode              string        `json:"device_code"`
+	UserCode                string        `json:"user_code"`
+	VerificationUri         string        `json:"verification_uri"`
+	VerificationUriComplete string        `json:"verification_uri_complete"`
+	ExpiresIn               int           `json:"expires_in"`
+	Interval                int           `json:"interval"`
+	ProofProvider           string        `json:"-"` // Selected locally for polling this device code.
+	AuthHelperEndpoint      string        `json:"-"`
+	Fallback                GrantFallback `json:"-"`
 }
 
 // DeviceFlowTokenData contains the token data from a successful device flow.
 type DeviceFlowTokenData struct {
-	AccessToken      string
-	RefreshToken     string
-	ExpiresIn        int
-	RefreshExpiresIn int
-	Scope            string
-	TokenType        string
-	StatusMessage    string
-	DPoP             *dpop.Binding
+	AccessToken             string
+	RefreshToken            string
+	ExpiresIn               int
+	RefreshExpiresIn        int
+	Scope                   string
+	TokenType               string
+	StatusMessage           string
+	DPoP                    *dpop.Binding
+	ClientAssertionProvider string
 }
 
 const (
@@ -48,6 +68,8 @@ const (
 	deviceFlowErrorDPoPKeyGenerationFailed = "dpop_key_generation_failed"
 	deviceFlowErrorDPoPKeyCleanupFailed    = "dpop_key_cleanup_failed"
 )
+
+const bearerUserTokenWarning = "[lark-cli] [WARN] The token endpoint returned a Bearer user token for a DPoP request."
 
 // DeviceFlowResult is the result of polling the token endpoint.
 type DeviceFlowResult struct {
@@ -75,9 +97,43 @@ func ResolveOAuthEndpoints(brand core.LarkBrand) OAuthEndpoints {
 	}
 }
 
-// RequestDeviceAuthorization requests a device authorization code.
-func RequestDeviceAuthorization(ctx context.Context, httpClient *http.Client, ca ClientAuth, brand core.LarkBrand, scope string, errOut io.Writer) (*DeviceAuthResponse, error) {
-	endpoints := ResolveOAuthEndpoints(brand)
+// Authorize requests a device code and records the proof provider that obtained it.
+func (f DeviceFlow) Authorize(ctx context.Context, scope string) (*DeviceAuthResponse, error) {
+	var grant *DeviceAuthResponse
+	fallback, err := f.Policy.GrantWithFallback(ctx, f.ErrOut, func(p ProofProviderConfig) error {
+		var err error
+		grant, err = f.authorizeWithProvider(ctx, scope, p)
+		return err
+	})
+	if grant != nil {
+		grant.Fallback = fallback
+	}
+	return grant, err
+}
+
+// PollToken exchanges the device code using the proof policy for this login.
+func (f DeviceFlow) PollToken(ctx context.Context, grant DeviceAuthResponse) (*DeviceFlowResult, error) {
+	var result *DeviceFlowResult
+	err := f.Policy.pollGrant(ctx, grant, f.ErrOut, func(p ProofProviderConfig) error {
+		var err error
+		result, err = f.pollWithProvider(ctx, grant, p)
+		if err == nil && result != nil && dpop.GrantStageOf(result.Err) == dpop.GrantProviderUnavailable {
+			return result.Err
+		}
+		return err
+	})
+	return result, grant.Fallback.WithPolicyHint(err)
+}
+
+func (f DeviceFlow) authorizeWithProvider(ctx context.Context, scope string, p ProofProviderConfig) (*DeviceAuthResponse, error) {
+	httpClient := f.HTTPClient
+	if p.Name == dpop.DeviceCertProviderName {
+		if err := dpop.ProbeDeviceCertificate(ctx, p.DeviceCertSelector); err != nil {
+			return nil, err
+		}
+	}
+	ca := f.ClientAuth.WithProofProvider(p)
+	endpoints := ResolveOAuthEndpoints(f.Brand)
 
 	if !strings.Contains(scope, "offline_access") {
 		if scope != "" {
@@ -90,9 +146,22 @@ func RequestDeviceAuthorization(ctx context.Context, httpClient *http.Client, ca
 	form := url.Values{}
 	form.Set("client_id", ca.AppID)
 	form.Set("scope", scope)
-	usedAssertion, err := ca.ApplyClientAssertion(ctx, form, core.ClientAssertionAudience(brand))
-	if err != nil {
-		return nil, err
+	if helper, ok := ca.AssertionProvider.(*AuthHelperAssertionProvider); ok {
+		pair, err := helper.CreateClientAssertionAndDPoP(ctx, authhelper.TokenRequest{
+			Identity:       authhelper.Identity{ClientID: ca.AppID, CredentialType: extcred.TokenTypeUAT},
+			HTM:            http.MethodPost,
+			HTU:            endpoints.DeviceAuthorization,
+			TokenOperation: string(dpop.TokenAcquire),
+		})
+		if err != nil {
+			return nil, dpop.AuthHelperGrantError(authhelper.ProofError(errs.SubtypeClientAssertionFailed, err))
+		}
+		form.Set("client_assertion_type", jwt.ClientAssertionType)
+		form.Set("client_assertion", pair.ClientAssertionToken)
+	} else if ca.AssertionProvider != nil {
+		if _, err := ca.ApplyTokenAuth(ctx, form, core.ClientAssertionAudience(f.Brand), extcred.TokenTypeUAT, nil); err != nil {
+			return nil, err
+		}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoints.DeviceAuthorization, strings.NewReader(form.Encode()))
@@ -100,7 +169,7 @@ func RequestDeviceAuthorization(ctx context.Context, httpClient *http.Client, ca
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if !usedAssertion {
+	if ca.AssertionProvider == nil {
 		basicAuth := base64.StdEncoding.EncodeToString([]byte(ca.AppID + ":" + ca.AppSecret))
 		req.Header.Set("Authorization", "Basic "+basicAuth)
 	}
@@ -122,6 +191,9 @@ func RequestDeviceAuthorization(ctx context.Context, httpClient *http.Client, ca
 		return nil, fmt.Errorf("Device authorization failed: HTTP %d – response not JSON", resp.StatusCode)
 	}
 
+	if err := errclass.BuildPolicyError(data); err != nil {
+		return nil, err
+	}
 	_, hasError := data["error"]
 	if resp.StatusCode >= 400 || hasError {
 		msg := getStr(data, "error_description")
@@ -144,6 +216,8 @@ func RequestDeviceAuthorization(ctx context.Context, httpClient *http.Client, ca
 	}
 
 	return &DeviceAuthResponse{
+		ProofProvider:           p.Name,
+		AuthHelperEndpoint:      p.AuthHelper.Endpoint,
 		DeviceCode:              getStr(data, "device_code"),
 		UserCode:                getStr(data, "user_code"),
 		VerificationUri:         verificationUri,
@@ -153,34 +227,28 @@ func RequestDeviceAuthorization(ctx context.Context, httpClient *http.Client, ca
 	}, nil
 }
 
-// PollDeviceToken polls the token endpoint until authorization completes or times out.
-// Typed policy errors are returned unchanged so callers can surface their
-// recovery fields instead of treating them as transient network failures.
-func PollDeviceToken(ctx context.Context, httpClient *http.Client, ca ClientAuth, brand core.LarkBrand, deviceCode string, interval, expiresIn int, errOut io.Writer) (*DeviceFlowResult, error) {
-	return pollDeviceToken(ctx, httpClient, ca, brand, deviceCode, interval, expiresIn, errOut, nil, nil, false)
-}
-
-// PollDeviceTokenWithMode applies the local three-state DPoP policy. Preferred
-// mode may fall back for local DPoP failures before polling sends a Token
-// Endpoint request, or after three consecutive dpop.InvalidProofOAuthError
-// responses. Cancellation never permits fallback.
-func PollDeviceTokenWithMode(ctx context.Context, httpClient *http.Client, ca ClientAuth, brand core.LarkBrand, deviceCode string, interval, expiresIn int, errOut io.Writer, mode core.DPoPMode) (*DeviceFlowResult, error) {
-	return pollDeviceTokenWithKeyStore(ctx, httpClient, ca, brand, deviceCode,
-		interval, expiresIn, errOut, mode, dpop.NewKeyStore(nil))
-}
-
-// pollDeviceTokenWithKeyStore owns policy selection and the key's lifetime;
-// pollDeviceToken below only performs the exchange with the selected key.
-func pollDeviceTokenWithKeyStore(ctx context.Context, httpClient *http.Client, ca ClientAuth, brand core.LarkBrand, deviceCode string, interval, expiresIn int, errOut io.Writer, mode core.DPoPMode, keyStore *dpop.KeyStore) (*DeviceFlowResult, error) {
-	mode = core.EffectiveDPoPMode(mode)
+// Each attempt owns its uncommitted key. Only preferred local DPoP can fall back to Bearer.
+func (f DeviceFlow) pollWithProvider(ctx context.Context, grant DeviceAuthResponse, provider ProofProviderConfig) (*DeviceFlowResult, error) {
+	mode := core.EffectiveDPoPMode(f.DPoPMode)
+	if dpop.IsEnterpriseProvider(provider.Name) {
+		mode = core.DPoPModeRequired
+		f.ClientAuth = f.ClientAuth.WithProofProvider(provider)
+	}
 	if mode == core.DPoPModeDisabled {
-		return PollDeviceToken(ctx, httpClient, ca, brand, deviceCode, interval, expiresIn, errOut)
+		return f.pollTokenEndpoint(ctx, grant, nil, nil, false)
+	}
+	if f.keyStore == nil {
+		f.keyStore = dpop.NewKeyStore(nil)
 	}
 	requestSent := false
 	var key *dpop.Key
-	recoveredSoftwareKeys, err := keyStore.RequireWritableForReauthorizationContext(ctx)
-	if recoveredSoftwareKeys && errOut != nil {
-		fmt.Fprintln(errOut, "[lark-cli] [WARN] auth login: removed unrecoverable DPoP software keys after their unlock secret was lost")
+	proofProvider, err := resolveDPoPProvider(provider, f.keyStore, f.ClientAuth.AppID, extcred.TokenTypeUAT)
+	if err != nil {
+		return nil, err
+	}
+	recoveredSoftwareKeys, err := proofProvider.ProbeAndRecoverForReauthorization(ctx)
+	if recoveredSoftwareKeys && f.ErrOut != nil {
+		fmt.Fprintln(f.ErrOut, "[lark-cli] [WARN] auth login: removed unrecoverable DPoP software keys after their unlock secret was lost")
 	}
 	var result *DeviceFlowResult
 	if err != nil {
@@ -190,14 +258,18 @@ func pollDeviceTokenWithKeyStore(ctx context.Context, httpClient *http.Client, c
 			Message: "DPoP key storage is unavailable",
 			Err:     err,
 		}
-	} else if key, err = keyStore.GenerateContext(ctx); err != nil {
+	} else if key, _, err = proofProvider.GenerateDPoPKey(ctx, ""); err != nil {
+		// Enterprise providers classify their own failures.
+		if dpop.IsEnterpriseProvider(provider.Name) {
+			return nil, err
+		}
 		result = &DeviceFlowResult{OK: false, Error: deviceFlowErrorDPoPKeyGenerationFailed, Message: "failed to generate DPoP key", Err: errs.NewAuthenticationError(
 			errs.SubtypeDPoPProofFailed, "failed to generate DPoP key: %v", err).WithCause(err)}
 	} else {
 		var pollErr error
-		result, pollErr = pollDeviceToken(ctx, httpClient, ca, brand, deviceCode, interval, expiresIn, errOut, key, &requestSent, mode == core.DPoPModePreferred)
+		result, pollErr = f.pollTokenEndpoint(ctx, grant, key, &requestSent, mode == core.DPoPModePreferred)
 		if pollErr != nil {
-			if cleanupErr := keyStore.DeleteKeyContext(context.WithoutCancel(ctx), key); cleanupErr != nil {
+			if cleanupErr := key.Delete(context.WithoutCancel(ctx)); cleanupErr != nil {
 				return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 					"failed to clean up an uncommitted DPoP key: %v", cleanupErr).
 					WithCause(errors.Join(pollErr, cleanupErr)).
@@ -206,10 +278,10 @@ func pollDeviceTokenWithKeyStore(ctx context.Context, httpClient *http.Client, c
 			return nil, pollErr
 		}
 		if !result.OK || result.Token == nil || result.Token.DPoP == nil {
-			if cleanupErr := keyStore.DeleteKeyContext(context.WithoutCancel(ctx), key); cleanupErr != nil {
+			if cleanupErr := key.Delete(context.WithoutCancel(ctx)); cleanupErr != nil {
 				if result != nil && result.OK && result.Token != nil && result.Token.DPoP == nil {
-					if errOut != nil {
-						fmt.Fprintln(errOut, "[lark-cli] [WARN] DPoP key cleanup failed after Bearer token issuance")
+					if f.ErrOut != nil {
+						fmt.Fprintln(f.ErrOut, "[lark-cli] [WARN] DPoP key cleanup failed after Bearer token issuance")
 					}
 					return result, nil
 				}
@@ -232,13 +304,17 @@ func pollDeviceTokenWithKeyStore(ctx context.Context, httpClient *http.Client, c
 	}
 	if mode == core.DPoPModePreferred && ctx.Err() == nil && ((!requestSent && deviceFlowFallbackAllowed(result)) ||
 		errors.Is(result.Err, dpop.ErrRepeatedInvalidProof)) {
-		if errors.Is(result.Err, dpop.ErrRepeatedInvalidProof) && errOut != nil {
-			fmt.Fprintf(errOut, "[lark-cli] [WARN] three consecutive %s responses; retrying new token issuance as Bearer\n", dpop.InvalidProofOAuthError)
+		if f.ErrOut != nil {
+			reason := "Local DPoP setup or signing failed."
+			if errors.Is(result.Err, dpop.ErrRepeatedInvalidProof) {
+				reason = "The token endpoint returned " + dpop.InvalidProofOAuthError + " three times in a row."
+			}
+			if errors.Is(result.Err, keysigner.ErrCleanupFailed) {
+				reason += " DPoP key cleanup failed."
+			}
+			fmt.Fprintln(f.ErrOut, "[lark-cli] [WARN]", reason, "Requesting a Bearer user token.")
 		}
-		if errors.Is(result.Err, keysigner.ErrCleanupFailed) && errOut != nil {
-			fmt.Fprintln(errOut, "[lark-cli] [WARN] DPoP key cleanup failed; retrying new token issuance as Bearer")
-		}
-		return PollDeviceToken(ctx, httpClient, ca, brand, deviceCode, interval, expiresIn, errOut)
+		return f.pollTokenEndpoint(ctx, grant, nil, nil, false)
 	}
 	return result, nil
 }
@@ -264,21 +340,22 @@ func deviceFlowFallbackAllowed(result *DeviceFlowResult) bool {
 	return ok && (problem.Subtype == errs.SubtypeDPoPProofFailed || problem.Subtype == errs.SubtypeDPoPClockSyncFailed)
 }
 
-func pollDeviceToken(ctx context.Context, httpClient *http.Client, ca ClientAuth, brand core.LarkBrand, deviceCode string, interval, expiresIn int, errOut io.Writer, proofKey *dpop.Key, requestSent *bool, allowProofFallback bool) (*DeviceFlowResult, error) {
+func (f DeviceFlow) pollTokenEndpoint(ctx context.Context, grant DeviceAuthResponse, proofKey *dpop.Key, requestSent *bool, allowProofFallback bool) (*DeviceFlowResult, error) {
+	httpClient := f.HTTPClient
+	errOut := f.ErrOut
 	if errOut == nil {
 		errOut = io.Discard
 	}
-
-	if interval < 1 {
-		interval = 5
+	currentInterval := grant.Interval
+	if currentInterval < 1 {
+		currentInterval = 5
 	}
 
 	const maxPollInterval = 60
 	const maxPollAttempts = 600
 
-	endpoints := ResolveOAuthEndpoints(brand)
-	deadline := time.Now().Add(time.Duration(expiresIn) * time.Second)
-	currentInterval := interval
+	endpoints := ResolveOAuthEndpoints(f.Brand)
+	deadline := time.Now().Add(time.Duration(grant.ExpiresIn) * time.Second)
 	attempts := 0
 	invalidProofs := 0
 	clockRecoveryUsed := false
@@ -293,7 +370,7 @@ func pollDeviceToken(ctx context.Context, httpClient *http.Client, ca ClientAuth
 		}
 
 		if proofKey != nil && attempts == 1 {
-			if err := dpop.SynchronizeClock(ctx, httpClient, brand, proofKey); err != nil {
+			if err := dpop.SynchronizeClock(ctx, httpClient, f.Brand, proofKey); err != nil {
 				if ctx.Err() != nil {
 					return &DeviceFlowResult{Error: string(errs.SubtypeDPoPClockSyncFailed), Err: err, Message: "Polling was cancelled"}, nil //nolint:nilerr // DPoP failures stay in DeviceFlowResult.Err for centralized key cleanup and fallback.
 				}
@@ -303,14 +380,11 @@ func pollDeviceToken(ctx context.Context, httpClient *http.Client, ca ClientAuth
 
 		form := url.Values{}
 		form.Set("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
-		form.Set("device_code", deviceCode)
-		form.Set("client_id", ca.AppID)
-		usedAssertion, err := ca.ApplyClientAssertion(ctx, form, core.ClientAssertionAudience(brand))
+		form.Set("device_code", grant.DeviceCode)
+		form.Set("client_id", f.ClientAuth.AppID)
+		paired, err := f.ClientAuth.ApplyTokenAuth(ctx, form, core.ClientAssertionAudience(f.Brand), extcred.TokenTypeUAT, proofKey)
 		if err != nil {
 			return nil, err
-		}
-		if !usedAssertion {
-			form.Set("client_secret", ca.AppSecret)
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoints.Token, strings.NewReader(form.Encode()))
@@ -319,13 +393,18 @@ func pollDeviceToken(ctx context.Context, httpClient *http.Client, ca ClientAuth
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		if proofKey != nil {
-			req = req.WithContext(dpop.WithTokenEndpointKey(req.Context(), proofKey))
-			proof, proofErr := proofKey.SignProofContext(req.Context(), http.MethodPost, endpoints.Token)
+			var proofErr error
+			req, proofErr = PrepareFormTokenRequest(req, proofKey, form, paired)
 			if proofErr != nil {
+				if requestSent != nil && *requestSent {
+					proofErr = dpop.MarkGrantSent(proofErr)
+				}
+				if paired || dpop.GrantStageOf(proofErr) == dpop.GrantProviderUnavailable {
+					return nil, proofErr
+				}
 				return &DeviceFlowResult{OK: false, Error: string(errs.SubtypeDPoPProofFailed), Message: "failed to generate DPoP proof", Err: errs.NewAuthenticationError(
 					errs.SubtypeDPoPProofFailed, "failed to generate Device Flow DPoP proof: %v", proofErr).WithCause(proofErr)}, nil
 			}
-			req.Header.Set(dpop.ProofHeader, proof)
 		}
 
 		if proofKey != nil && requestSent != nil {
@@ -335,6 +414,9 @@ func pollDeviceToken(ctx context.Context, httpClient *http.Client, ca ClientAuth
 		localReceiveTime := time.Now()
 		if err != nil {
 			invalidProofs = 0
+			if errors.Is(err, authhelper.ErrProofFailed) {
+				return nil, dpop.MarkGrantSent(err)
+			}
 			if problem, ok := errs.ProblemOf(err); ok && problem.Category == errs.CategoryPolicy {
 				return nil, err
 			}
@@ -362,6 +444,9 @@ func pollDeviceToken(ctx context.Context, httpClient *http.Client, ca ClientAuth
 			fmt.Fprintf(errOut, "[lark-cli] [WARN] device-flow: poll parse error: %v\n", err)
 			currentInterval = minInt(currentInterval+1, maxPollInterval)
 			continue
+		}
+		if err := errclass.BuildPolicyError(data); err != nil {
+			return nil, err
 		}
 
 		// Project the response fields used by the issuance fallback policy.
@@ -415,6 +500,7 @@ func pollDeviceToken(ctx context.Context, httpClient *http.Client, ca ClientAuth
 						errs.SubtypeDPoPRequired, "Token Endpoint returned %q token_type for a DPoP request", tokenType).
 						WithHint("run `lark-cli config set dpop disabled`, then restart authorization")}, nil
 				}
+				fmt.Fprintln(errOut, bearerUserTokenWarning)
 			}
 			if proofKey == nil && strings.EqualFold(tokenType, dpop.TokenType) {
 				return &DeviceFlowResult{OK: false, Error: string(errs.SubtypeDPoPKeyMissing), Message: "Token Endpoint returned a DPoP token without a local key", Err: errs.NewAuthenticationError(
@@ -441,14 +527,15 @@ func pollDeviceToken(ctx context.Context, httpClient *http.Client, ca ClientAuth
 			return &DeviceFlowResult{
 				OK: true,
 				Token: &DeviceFlowTokenData{
-					AccessToken:      accessToken,
-					RefreshToken:     refreshToken,
-					ExpiresIn:        tokenExpiresIn,
-					RefreshExpiresIn: refreshExpiresIn,
-					Scope:            getStr(data, "scope"),
-					StatusMessage:    getStr(data, "status_message"),
-					TokenType:        tokenType,
-					DPoP:             binding,
+					AccessToken:             accessToken,
+					RefreshToken:            refreshToken,
+					ExpiresIn:               tokenExpiresIn,
+					RefreshExpiresIn:        refreshExpiresIn,
+					Scope:                   getStr(data, "scope"),
+					StatusMessage:           getStr(data, "status_message"),
+					TokenType:               tokenType,
+					DPoP:                    binding,
+					ClientAssertionProvider: f.ClientAuth.AssertionProviderName(),
 				},
 			}, nil
 		}

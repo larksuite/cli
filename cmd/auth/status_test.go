@@ -107,6 +107,9 @@ func TestAuthStatusRun_VerifyReportsBotIdentity(t *testing.T) {
 	if got.Identities.Bot.OpenID != "ou_bot" {
 		t.Fatalf("bot open id = %q, want ou_bot", got.Identities.Bot.OpenID)
 	}
+	if strings.Contains(stdout.String(), `"dpopProofProvider"`) || strings.Contains(stdout.String(), `"clientAssertionProvider"`) {
+		t.Fatal("client-secret Bearer verification must omit both providers")
+	}
 	if got.Identities.User.Status != "missing" {
 		t.Fatalf("user status = %q, want missing", got.Identities.User.Status)
 	}
@@ -195,26 +198,32 @@ func TestAuthStatusRun_VerifyReportsBotPolicyError(t *testing.T) {
 	if problem.ChallengeURL != challengeURL {
 		t.Fatalf("identity.error challenge URL = %q, want %q", problem.ChallengeURL, challengeURL)
 	}
+	if !strings.Contains(got.Note, message) || strings.Contains(got.Note, "Configure bot credentials") {
+		t.Fatalf("note = %q, want verification failure instead of configure-credentials prompt", got.Note)
+	}
 }
 
 type statusOutput struct {
-	AuthMethod string `json:"authMethod"`
-	Identity   string `json:"identity"`
-	Verified   *bool  `json:"verified"`
-	Note       string `json:"note"`
-	Identities struct {
+	AuthMethod    string `json:"authMethod"`
+	Identity      string `json:"identity"`
+	Verified      *bool  `json:"verified"`
+	DPoPKeyStatus string `json:"dpopKeyStatus"`
+	Note          string `json:"note"`
+	Identities    struct {
 		Bot  statusIdentity `json:"bot"`
 		User statusIdentity `json:"user"`
 	} `json:"identities"`
 }
 
 type statusIdentity struct {
-	Status    string             `json:"status"`
-	Available bool               `json:"available"`
-	Verified  *bool              `json:"verified"`
-	OpenID    string             `json:"openId"`
-	Hint      string             `json:"hint"`
-	Error     *statusPolicyError `json:"error"`
+	Status                  string             `json:"status"`
+	Available               bool               `json:"available"`
+	Verified                *bool              `json:"verified"`
+	OpenID                  string             `json:"openId"`
+	Hint                    string             `json:"hint"`
+	Error                   *statusPolicyError `json:"error"`
+	DPoPProofProvider       string             `json:"dpopProofProvider"`
+	ClientAssertionProvider string             `json:"clientAssertionProvider"`
 }
 
 type statusPolicyError struct {

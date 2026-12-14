@@ -12,6 +12,7 @@ import (
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 
+	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/dpop"
 )
 
@@ -32,14 +33,17 @@ func VerifyUserToken(ctx context.Context, sdk *lark.Client, accessToken string, 
 	logSDKResponse(PathUserInfoV1, apiResp)
 
 	var resp struct {
-		Code int    `json:"code"`
+		Code *int   `json:"code"`
 		Msg  string `json:"msg"`
 	}
 	if err := json.Unmarshal(apiResp.RawBody, &resp); err != nil {
-		return fmt.Errorf("failed to parse response: %w", err)
+		return errs.NewInternalError(errs.SubtypeInvalidResponse, "failed to parse response: %v", err).WithCause(err)
 	}
-	if resp.Code != 0 {
-		return fmt.Errorf("[%d] %s", resp.Code, resp.Msg)
+	if resp.Code == nil || apiResp.StatusCode >= 500 || (apiResp.StatusCode/100 != 2 && *resp.Code == 0) {
+		return errs.NewInternalError(errs.SubtypeInvalidResponse, "user verification returned an inconclusive response (HTTP %d)", apiResp.StatusCode)
+	}
+	if *resp.Code != 0 {
+		return fmt.Errorf("[%d] %s", *resp.Code, resp.Msg)
 	}
 	return nil
 }

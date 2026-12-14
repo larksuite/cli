@@ -62,7 +62,7 @@ func TestFilterRecoveryProjectsTopLevelAndNestedErrorHintTogether(t *testing.T) 
 func TestFilterRecoveryPreservesPolicyFieldsWithoutMutatingSource(t *testing.T) {
 	source := errs.NewSecurityPolicyError(errs.SubtypeChallengeRequired, "challenge required").
 		WithChallengeURL("https://example.com/challenge").WithHint("run auth login")
-	identity := withCommandRecovery(withPolicyError(Identity{}, source), recovery.TargetAuthLogin, source.Hint)
+	identity := withCommandRecovery(withVerificationError(Identity{}, "User", source), recovery.TargetAuthLogin, source.Hint)
 	plan := surface.NewPlan(map[surface.CommandID]surface.CommandState{
 		surface.CommandAuthLogin: surface.CommandConcealed,
 	})

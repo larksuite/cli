@@ -217,7 +217,7 @@ func TestProblem_MarshalJSON_Troubleshooter(t *testing.T) {
 
 func TestSecurityPolicyError_MarshalJSON(t *testing.T) {
 	spe := &SecurityPolicyError{
-		Problem:      Problem{Category: CategoryPolicy, Subtype: SubtypeChallengeRequired, Message: "blocked"},
+		Problem:      Problem{Category: CategoryPolicy, Subtype: SubtypeChallengeRequired, Code: 21002, Message: "blocked"},
 		ChallengeURL: "https://chal.example",
 	}
 	b, _ := json.Marshal(spe)
@@ -226,6 +226,7 @@ func TestSecurityPolicyError_MarshalJSON(t *testing.T) {
 		`"type":"policy"`,
 		`"subtype":"challenge_required"`,
 		`"challenge_url":"https://chal.example"`,
+		`"code":21002`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in %s", want, s)

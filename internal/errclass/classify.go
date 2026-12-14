@@ -6,6 +6,7 @@ package errclass
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"strings"
 
@@ -25,6 +26,33 @@ type ClassifyContext struct {
 	AppID    string // placed in console_url
 	Identity string // "user" / "bot" / "" — caller converts core.Identity at the boundary
 	LarkCmd  string // e.g. "drive +delete" — used as Action fallback on CategoryConfirmation arm
+}
+
+// BuildPolicyError recognizes explicit server policy decisions in OpenAPI and OAuth responses.
+func BuildPolicyError(resp map[string]any) error {
+	code := intFromAny(resp["code"])
+	if code == 0 {
+		// A CLI error envelope carries the upstream code inside error.
+		block, _ := resp["error"].(map[string]any)
+		code = intFromAny(block["code"])
+		if code != 0 {
+			resp = maps.Clone(resp)
+			resp["code"] = code
+		}
+	}
+	if meta, ok := LookupCodeMeta(code); !ok || meta.Category != errs.CategoryPolicy {
+		return nil
+	}
+	return BuildAPIError(resp, ClassifyContext{})
+}
+
+// DecodePolicyError preserves policy fields when a typed token response reports a failure.
+func DecodePolicyError(body []byte) error {
+	var resp map[string]any
+	if json.Unmarshal(body, &resp) == nil {
+		return BuildPolicyError(resp)
+	}
+	return nil
 }
 
 // BuildAPIError consumes a parsed Lark API response and returns a typed error.
@@ -179,42 +207,44 @@ func BuildAPIError(resp map[string]any, cc ClassifyContext) error {
 	}
 }
 
-// buildSecurityPolicyError extracts challenge_url and the hint from a Lark API
-// response's data block, so the typed SecurityPolicyError carries the same
-// browser-challenge information that internal/auth/transport.go surfaces at
-// the HTTP layer.
-//
-// Data shapes accepted (whichever the upstream sends):
-//
-//	{"code": 21000, "msg": "...", "data": {"challenge_url": "...", "hint"|"cli_hint": "..."}}
-//	{"code": 21000, "error": {"data": {"challenge_url": "...", "hint"|"cli_hint": "..."}}}
-//
-// challenge_url is dropped (set to "") if it is not an https:// URL — same
-// validation policy as internal/auth/transport.go.isValidChallengeURL.
-// Hint is read from `data.hint` first and falls back to `data.cli_hint` so
-// either spelling surfaces, matching the transport layer.
+// Policy guidance can be nested in data or error, or supplied at the top level.
 func buildSecurityPolicyError(p errs.Problem, resp map[string]any) *errs.SecurityPolicyError {
+	if description := stringFromAny(resp["error_description"]); description != "" {
+		p.Message = description
+	} else if name := stringFromAny(resp["error"]); name != "" && stringFromAny(resp["msg"]) == "" {
+		p.Message = name
+	}
 	dataMap, _ := resp["data"].(map[string]any)
-	if dataMap == nil {
-		if errBlock, ok := resp["error"].(map[string]any); ok {
-			dataMap, _ = errBlock["data"].(map[string]any)
+	errBlock, _ := resp["error"].(map[string]any)
+	errData, _ := errBlock["data"].(map[string]any)
+	blocks := []map[string]any{dataMap, errData, errBlock, resp}
+	if IsTokenReissueCode(p.Code) {
+		for _, block := range blocks {
+			subtype := errs.Subtype(stringFromAny(block["subtype"]))
+			if subtype == errs.SubtypeAccessDenied || subtype == errs.SubtypeChallengeRequired {
+				p.Subtype = subtype
+				break
+			}
 		}
 	}
-	if dataMap == nil {
-		return &errs.SecurityPolicyError{Problem: p}
+	var challengeURL string
+	for _, block := range blocks {
+		candidate := strings.Trim(stringFromAny(block["challenge_url"]), " `")
+		if isHTTPSURL(candidate) {
+			challengeURL = candidate
+			break
+		}
 	}
 
-	challengeURL := strings.Trim(stringFromAny(dataMap["challenge_url"]), " `")
-	if challengeURL != "" && !isHTTPSURL(challengeURL) {
-		challengeURL = ""
-	}
-
-	hint := stringFromAny(dataMap["hint"])
-	if hint == "" {
-		hint = stringFromAny(dataMap["cli_hint"])
-	}
-	if hint != "" {
-		p.Hint = hint
+	for _, block := range blocks {
+		hint := stringFromAny(block["hint"])
+		if hint == "" {
+			hint = stringFromAny(block["cli_hint"])
+		}
+		if hint != "" {
+			p.Hint = hint
+			break
+		}
 	}
 
 	return &errs.SecurityPolicyError{
@@ -223,9 +253,6 @@ func buildSecurityPolicyError(p errs.Problem, resp map[string]any) *errs.Securit
 	}
 }
 
-// isHTTPSURL is the local-to-errclass duplicate of internal/auth/transport.go's
-// isValidChallengeURL. Kept local to avoid coupling errclass to internal/auth;
-// the two collapse once the auth transport adopts BuildAPIError directly.
 func isHTTPSURL(rawURL string) bool {
 	if rawURL == "" {
 		return false
@@ -234,7 +261,7 @@ func isHTTPSURL(rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	return u.Scheme == "https"
+	return u.Scheme == "https" && u.Hostname() != ""
 }
 
 // stringFromAny coerces a map value to string when it is a string, returning "" otherwise.
