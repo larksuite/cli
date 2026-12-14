@@ -359,6 +359,7 @@ jobs:
 
   publish-github:
     needs: [preflight, create-draft-release, verify-macos]
+    if: ${{ success() && needs.preflight.outputs.channel != 'beta' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
@@ -429,6 +430,7 @@ jobs:
 
   publish-npm:
     needs: [preflight, build-sign-notarize, publish-github]
+    if: ${{ success() && needs.preflight.outputs.channel != 'beta' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     concurrency:
