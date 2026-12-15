@@ -85,10 +85,6 @@ var ImMessagesSend = common.Shortcut{
 			receiveId = userFlag
 		}
 
-		if msgType == "text" || msgType == "post" {
-			content = normalizeAtMentions(content)
-		}
-
 		body := map[string]interface{}{"receive_id": receiveId, "msg_type": msgType, "content": content}
 		if idempotencyKey != "" {
 			body["uuid"] = idempotencyKey
@@ -236,15 +232,10 @@ var ImMessagesSend = common.Shortcut{
 			receiveId = userFlag
 		}
 
-		normalizedContent := content
-		if msgType == "text" || msgType == "post" {
-			normalizedContent = normalizeAtMentions(content)
-		}
-
 		data := map[string]interface{}{
 			"receive_id": receiveId,
 			"msg_type":   msgType,
-			"content":    normalizedContent,
+			"content":    content,
 		}
 		if idempotencyKey != "" {
 			data["uuid"] = idempotencyKey

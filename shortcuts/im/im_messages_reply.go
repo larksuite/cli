@@ -76,10 +76,6 @@ var ImMessagesReply = common.Shortcut{
 			desc += "--attachment adds files to the post attachment zone"
 		}
 
-		if msgType == "text" || msgType == "post" {
-			content = normalizeAtMentions(content)
-		}
-
 		body := map[string]interface{}{"msg_type": msgType, "content": content}
 		if replyInThread {
 			body["reply_in_thread"] = true
@@ -207,14 +203,9 @@ var ImMessagesReply = common.Shortcut{
 			content = merged
 		}
 
-		normalizedContent := content
-		if msgType == "text" || msgType == "post" {
-			normalizedContent = normalizeAtMentions(content)
-		}
-
 		data := map[string]interface{}{
 			"msg_type": msgType,
-			"content":  normalizedContent,
+			"content":  content,
 		}
 		if replyInThread {
 			data["reply_in_thread"] = true
