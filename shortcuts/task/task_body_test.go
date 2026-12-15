@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/output"
@@ -146,5 +147,33 @@ func TestBuildTaskUpdateBody_StructuredErrors(t *testing.T) {
 				t.Errorf("message = %q, want substring %q", err.Error(), tt.wantSubstr)
 			}
 		})
+	}
+}
+
+func TestTaskDueDateCreateAndUpdate(t *testing.T) {
+	original := time.Local
+	t.Cleanup(func() { time.Local = original })
+	time.Local = time.FixedZone("UTC+8", 8*3600)
+
+	cmd := &cobra.Command{}
+	cmd.Flags().String("summary", "test", "")
+	cmd.Flags().String("due", "2026-12-07", "")
+	runtime := &common.RuntimeContext{Cmd: cmd}
+	create, err := buildTaskCreateBody(runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update, err := buildTaskUpdateBody(runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]map[string]interface{}{
+		"create": create,
+		"update": update["task"].(map[string]interface{}),
+	} {
+		due := body["due"].(map[string]interface{})
+		if due["timestamp"] != "1796601600000" || due["is_all_day"] != true {
+			t.Errorf("%s due = %v, want 2026-12-07 at UTC midnight with is_all_day=true", name, due)
+		}
 	}
 }
