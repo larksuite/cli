@@ -5,7 +5,6 @@ package im
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -45,8 +44,7 @@ var ImMessagesEdit = common.Shortcut{
 			msgType = "post"
 			content, desc = wrapMarkdownAsPostForDryRun(markdown)
 		} else if text != "" {
-			jsonBytes, _ := json.Marshal(map[string]string{"text": text})
-			content = string(jsonBytes)
+			content = marshalTextContent(text)
 		}
 
 		// Attachment zone: merge --set-attachments files into the post content.
@@ -151,8 +149,7 @@ var ImMessagesEdit = common.Shortcut{
 		if markdown != "" {
 			msgType, content = "post", resolveMarkdownAsPost(ctx, runtime, markdown)
 		} else if text != "" {
-			jsonBytes, _ := json.Marshal(map[string]string{"text": text})
-			content = string(jsonBytes)
+			content = marshalTextContent(text)
 		}
 
 		// Attachment zone: merge --set-attachments files into the post content.
@@ -183,14 +180,9 @@ var ImMessagesEdit = common.Shortcut{
 			content = merged
 		}
 
-		normalizedContent := content
-		if msgType == "text" || msgType == "post" {
-			normalizedContent = normalizeAtMentions(content)
-		}
-
 		data := map[string]interface{}{
 			"msg_type": msgType,
-			"content":  normalizedContent,
+			"content":  content,
 		}
 
 		resData, err := runtime.DoAPIJSONTyped(http.MethodPut,
