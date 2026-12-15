@@ -37,6 +37,7 @@ type StoredUAToken struct {
 	DPoPKeySecurityLevel string `json:"dpopKeySecurityLevel,omitempty"`
 	ClockOffsetMs        int64  `json:"clockOffsetMs,omitempty"`
 	ClockSyncedAtMs      int64  `json:"clockSyncedAtMs,omitempty"`
+	RefreshRetryAtMs     int64  `json:"refreshRetryAtMs,omitempty"` // Local deadline shared by callers of this grant.
 }
 
 const refreshAheadMs = 5 * 60 * 1000 // 5 minutes
