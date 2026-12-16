@@ -1383,3 +1383,55 @@ func TestExecute_MergedRegionHints(t *testing.T) {
 		}
 	})
 }
+
+func TestExecute_SheetNameNotFoundHint(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, serverMsg string
+		flags           []string
+		wantHint        bool
+	}{
+		{
+			name:      "ID-shaped range qualifier is read as a name",
+			serverMsg: `sheet "0bQ9rX" not found`,
+			flags:     []string{"--range", "0bQ9rX!A1:B2"},
+			wantHint:  true,
+		},
+		{
+			name:      "explicit name lookup with workbook detail",
+			serverMsg: `sheet "Budget" not found, available sheets: Summary`,
+			flags:     []string{"--sheet-name", "Budget", "--range", "A1:B2"},
+			wantHint:  true,
+		},
+		{
+			name:      "missing sheet referenced elsewhere",
+			serverMsg: `sheet "Other" not found`,
+			flags:     []string{"--sheet-name", "Budget", "--range", "A1:B2"},
+		},
+		{
+			name:      "already selected by ID",
+			serverMsg: `sheet "0bQ9rX" not found`,
+			flags:     []string{"--sheet-id", "0bQ9rX", "--range", "A1:B2"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			parent, _, _, reg := newTestRig(t, shortcutFromRegistry(t, "+cells-get"))
+			reg.Register(&httpmock.Stub{
+				Method: "POST", URL: "/open-apis/sheet_ai/v2/spreadsheets/" + testToken + "/tools/invoke_read",
+				Body: map[string]interface{}{
+					"code": 900015206, "msg": tc.serverMsg, "data": map[string]interface{}{},
+				},
+			})
+			parent.SetArgs(append([]string{"+cells-get", "--url", testURL}, tc.flags...))
+			p := requireProblem(t, parent.Execute(), errs.CategoryAPI, errs.SubtypeServerError, tc.serverMsg)
+			if p.Code != 900015206 {
+				t.Errorf("Code = %d, want 900015206", p.Code)
+			}
+			if got := strings.Contains(p.Hint, "--sheet-id <sheet-id>") &&
+				strings.Contains(p.Hint, "+workbook-info"); got != tc.wantHint {
+				t.Errorf("hint = %q, want sheet selector guidance: %v", p.Hint, tc.wantHint)
+			}
+		})
+	}
+}
