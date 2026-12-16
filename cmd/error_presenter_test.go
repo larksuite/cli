@@ -204,9 +204,11 @@ func TestRootErrorPresenterPreservesPermissionGuidanceWhenAuthLoginIsConcealed(t
 			wantHint: "check the token's granted scopes; " + authorizationFallback,
 		},
 		{
-			name:     "user unauthorized",
-			subtype:  errs.SubtypeUserUnauthorized,
-			wantHint: authorizationFallback + "; if re-auth does not help, the operation may be blocked by external-chat or admin policy",
+			name:    "user unauthorized",
+			subtype: errs.SubtypeUserUnauthorized,
+			wantHint: "check the app's user scopes in the developer console. Ask the app developer to enable any required scopes missing there. " +
+				"If only some chats fail, check external-chat or admin policy for those chats. " +
+				"Only if a required scope is enabled but missing from the user's grant in `lark-cli auth status` for this profile, " + authorizationFallback,
 		},
 	}
 
