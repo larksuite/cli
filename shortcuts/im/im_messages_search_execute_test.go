@@ -263,7 +263,11 @@ func TestMessagesSearchPaginationOutput(t *testing.T) {
 			stdout := runtime.IO().Out.(*bytes.Buffer).String()
 			stderr := runtime.IO().ErrOut.(*bytes.Buffer).String()
 			if format != "csv" && format != "ndjson" {
-				const want = "[pagination] reached page limit (1) while has_more=true; result is incomplete. Resume with --page-token."
+				const prefix = "[pagination] reached page limit (1) while has_more=true; result is incomplete. Resume with --page-token"
+				want := prefix + "."
+				if format == "jq" {
+					want = prefix + ` "resume".`
+				}
 				if strings.TrimSpace(stderr) != want {
 					t.Fatalf("stderr = %q, want %q", stderr, want)
 				}
