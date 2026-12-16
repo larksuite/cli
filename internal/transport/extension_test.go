@@ -731,6 +731,7 @@ func TestDefaultClientBridgeCoversWebSocketSDKBootstrap(t *testing.T) {
 		"test-app",
 		"test-secret",
 		larkws.WithDomain(server.URL),
+		larkws.WithHttpClient(SDKBootstrapHTTPClient()),
 		larkws.WithAutoReconnect(false),
 	)
 	if err := client.Start(context.Background()); err == nil {
@@ -784,6 +785,7 @@ func TestSDKTransportBridgeUsesPinnedClientAfterGlobalReplacement(t *testing.T) 
 	client := larkws.NewClient(
 		"test-app",
 		"test-secret",
+		larkws.WithHttpClient(SDKBootstrapHTTPClient()),
 		larkws.WithAutoReconnect(false),
 	)
 	if err := client.Start(context.Background()); err == nil {
