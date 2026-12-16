@@ -484,10 +484,12 @@ func permissionRecoveryHint(missing []string, identity string, subtype errs.Subt
 			return recovery.Join("", recovery.Text(
 				"check that the app has the required bot permissions, is installed and available to the target tenant, and the bot can access the target resource; if those checks pass, ask the tenant admin to inspect app and resource policy restrictions"))
 		}
-		return recovery.JoinHints("; ",
-			recovery.UserAuthorization(missing...),
+		return recovery.JoinHints(" ",
 			recovery.Join("", recovery.Text(
-				"if re-auth does not help, the operation may be blocked by external-chat or admin policy")),
+				"check the app's user scopes in the developer console. Ask the app developer to enable any required scopes missing there. "+
+					"If only some chats fail, check external-chat or admin policy for those chats. "+
+					"Only if a required scope is enabled but missing from the user's grant in `lark-cli auth status` for this profile,")),
+			recovery.UserAuthorization(missing...),
 		)
 	case errs.SubtypeAppUnavailable:
 		return recovery.Join("", recovery.Text(
