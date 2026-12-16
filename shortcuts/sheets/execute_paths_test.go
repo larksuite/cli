@@ -1389,30 +1389,37 @@ func TestExecute_SheetNameNotFoundHint(t *testing.T) {
 	for _, tc := range []struct {
 		name, serverMsg string
 		flags           []string
-		wantHint        bool
+		wantSelector    string
 		command         string
 		wantRange       bool
 	}{
 		{
-			name:      "ID-shaped range qualifier is read as a name",
-			serverMsg: `sheet "0bQ9rX" not found`,
-			flags:     []string{"--range", "0bQ9rX!A1:B2"},
-			wantHint:  true,
-			wantRange: true,
+			name:         "ID-shaped range qualifier is read as a name",
+			serverMsg:    `sheet "0bQ9rX" not found`,
+			flags:        []string{"--range", "0bQ9rX!A1:B2"},
+			wantSelector: "--sheet-id",
+			wantRange:    true,
 		},
 		{
-			name:      "explicit name lookup with workbook detail",
-			serverMsg: `sheet "Budget" not found, available sheets: Summary`,
-			flags:     []string{"--sheet-name", "Budget", "--range", "A1:B2"},
-			wantHint:  true,
-			wantRange: true,
+			name:         "explicit name lookup with workbook detail",
+			serverMsg:    `sheet "Budget" not found, available sheets: Summary`,
+			flags:        []string{"--sheet-name", "Budget", "--range", "A1:B2"},
+			wantSelector: "--sheet-id",
+			wantRange:    true,
 		},
 		{
-			name:      "dimension command has no range flag",
-			serverMsg: `sheet "Budget" not found`,
-			command:   "+dim-insert",
-			flags:     []string{"--sheet-name", "Budget", "--position", "3", "--count", "2"},
-			wantHint:  true,
+			name:         "dimension command has no range flag",
+			serverMsg:    `sheet "Budget" not found`,
+			command:      "+dim-insert",
+			flags:        []string{"--sheet-name", "Budget", "--position", "3", "--count", "2"},
+			wantSelector: "--sheet-id",
+		},
+		{
+			name:         "pivot placement uses the target selector",
+			serverMsg:    `sheet "Budget" not found`,
+			command:      "+pivot-create",
+			flags:        []string{"--target-sheet-name", "Budget", "--source", "Data!A1:F20", "--properties", `{"rows":[{"field":"A"}]}`},
+			wantSelector: "--target-sheet-id",
 		},
 		{
 			name:      "missing sheet referenced elsewhere",
@@ -1443,9 +1450,13 @@ func TestExecute_SheetNameNotFoundHint(t *testing.T) {
 			if p.Code != 900015206 {
 				t.Errorf("Code = %d, want 900015206", p.Code)
 			}
-			if got := strings.Contains(p.Hint, "--sheet-id <sheet-id>") &&
-				strings.Contains(p.Hint, "+workbook-info"); got != tc.wantHint {
-				t.Errorf("hint = %q, want sheet selector guidance: %v", p.Hint, tc.wantHint)
+			for _, flag := range []string{"--sheet-id", "--target-sheet-id"} {
+				if got := strings.Contains(p.Hint, flag+" <sheet-id>"); got != (tc.wantSelector == flag) {
+					t.Errorf("hint = %q, want selector %q", p.Hint, tc.wantSelector)
+				}
+			}
+			if got := strings.Contains(p.Hint, "+workbook-info"); got != (tc.wantSelector != "") {
+				t.Errorf("hint = %q, want workbook guidance: %v", p.Hint, tc.wantSelector != "")
 			}
 			if got := strings.Contains(p.Hint, "bare A1 range"); got != tc.wantRange {
 				t.Errorf("hint = %q, want range guidance: %v", p.Hint, tc.wantRange)
