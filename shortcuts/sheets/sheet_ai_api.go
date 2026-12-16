@@ -98,6 +98,12 @@ func callTool(
 			}
 			p.Message = fmt.Sprintf("tool %q failed: [%d] %s", toolName, p.Code, flat)
 			annotateMergedRegionConflict(p)
+			sheetName, _ := input["sheet_name"].(string)
+			annotateSheetNameNotFound(p, flat, sheetNameLookup{
+				name:                  sheetName,
+				idFlag:                sheetNameIDFlag(runtime.Command()),
+				acceptsRangeQualifier: rangeSheetPrefixApplies(runtime.Command()),
+			})
 		}
 		return nil, err
 	}
@@ -112,6 +118,53 @@ func callTool(
 			"tool %q returned invalid JSON output: %v", toolName, err).WithCause(err)
 	}
 	return out, nil
+}
+
+type sheetNameLookup struct {
+	name                  string
+	idFlag                string
+	acceptsRangeQualifier bool
+}
+
+// sheetNameIDFlag finds the CLI counterpart of the sheet_name wire field.
+// Prefer the ordinary selector if the command also takes destination flags.
+func sheetNameIDFlag(command string) string {
+	defs, err := loadFlagDefs()
+	if err != nil {
+		return ""
+	}
+	spec, ok := defs[command]
+	if !ok {
+		return ""
+	}
+	for _, prefix := range []string{"sheet-", "target-sheet-"} {
+		var hasID, hasName bool
+		for _, flag := range spec.Flags {
+			hasID = hasID || flag.Name == prefix+"id"
+			hasName = hasName || flag.Name == prefix+"name"
+		}
+		if hasID && hasName {
+			return "--" + prefix + "id"
+		}
+	}
+	return ""
+}
+
+// annotateSheetNameNotFound explains the explicit ID selector without guessing
+// a sheet or retrying a write. Match only the missing name from this request.
+func annotateSheetNameNotFound(p *errs.Problem, msg string, lookup sheetNameLookup) {
+	if p.Hint != "" || lookup.name == "" || lookup.idFlag == "" {
+		return
+	}
+	suffix, ok := strings.CutPrefix(strings.TrimSpace(msg), fmt.Sprintf("sheet %q not found", lookup.name))
+	if !ok || (suffix != "" && !strings.ContainsRune(" ,.:;\n", rune(suffix[0]))) {
+		return
+	}
+	p.Hint = fmt.Sprintf("this command looked up the sheet by name. If you have a sheet ID, pass %s <sheet-id>.", lookup.idFlag)
+	if lookup.acceptsRangeQualifier {
+		p.Hint += " A prefix in --range is read as a name; use a bare A1 range when passing an ID."
+	}
+	p.Hint += " To list names and IDs, run +workbook-info."
 }
 
 // mergedRegionBoundsRE matches the 0-based bounds the backend prints for the
