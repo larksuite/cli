@@ -39,7 +39,7 @@ func newMessagesSearchRuntime(t *testing.T, stringFlags map[string]string, boolF
 	}
 	cmd.Flags().Int("page-size", 20, "")
 	cmd.Flags().Int("page-limit", 20, "")
-	boolFlagNames := []string{"page-all"}
+	boolFlagNames := []string{"page-all", "no-reactions"}
 	for _, name := range boolFlagNames {
 		cmd.Flags().Bool(name, false, "")
 	}
@@ -165,7 +165,7 @@ func TestImMessagesSearchExecuteExplicitPageLimitWithoutPageAll(t *testing.T) {
 	runtime := newMessagesSearchRuntime(t, map[string]string{
 		"query":      "incident",
 		"page-limit": "2",
-	}, nil, shortcutRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+	}, map[string]bool{"no-reactions": true}, shortcutRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		switch {
 		case strings.Contains(req.URL.Path, "/open-apis/im/v1/messages/search"):
 			searchCalls++
@@ -229,13 +229,16 @@ func TestImMessagesSearchExecuteExplicitPageLimitWithoutPageAll(t *testing.T) {
 		t.Fatalf("ImMessagesSearch.Execute() error = %v", err)
 	}
 	assertListPaginationMeta(t, runtime, true, 2, 2, "")
+	if stderr := runtime.IO().ErrOut.(*bytes.Buffer).String(); stderr != "" {
+		t.Fatalf("completed search wrote to stderr: %q", stderr)
+	}
 	if searchCalls != 2 {
 		t.Fatalf("searchCalls = %d, want 2", searchCalls)
 	}
 }
 
 func TestMessagesSearchPaginationOutput(t *testing.T) {
-	for _, format := range []string{"json", "table", "csv", "ndjson"} {
+	for _, format := range []string{"json", "jq", "pretty", "table", "csv", "ndjson"} {
 		t.Run(format, func(t *testing.T) {
 			runtime := newMessagesSearchRuntime(t, map[string]string{
 				"query": "incident", "page-token": "start", "page-limit": "1",
@@ -250,11 +253,20 @@ func TestMessagesSearchPaginationOutput(t *testing.T) {
 				}), nil
 			}))
 			runtime.Format = format
+			if format == "jq" {
+				runtime.Format = "json"
+				runtime.JqExpr = ".data.messages"
+			}
 			if err := ImMessagesSearch.Execute(context.Background(), runtime); err != nil {
 				t.Fatal(err)
 			}
 			stdout := runtime.IO().Out.(*bytes.Buffer).String()
 			stderr := runtime.IO().ErrOut.(*bytes.Buffer).String()
+			if format != "csv" && format != "ndjson" {
+				if strings.Count(stderr, "[pagination] reached page limit (1)") != 1 {
+					t.Fatalf("expected one page-limit warning, got %q", stderr)
+				}
+			}
 			switch format {
 			case "json":
 				assertListPaginationMeta(t, runtime, false, 1, 0, "resume")
@@ -262,7 +274,11 @@ func TestMessagesSearchPaginationOutput(t *testing.T) {
 				if data["has_more"] != true || data["page_token"] != "resume" {
 					t.Fatalf("unexpected search data: %v", data)
 				}
-			case "table":
+			case "jq":
+				if strings.TrimSpace(stdout) != "[]" {
+					t.Fatalf("unexpected filtered output: %q", stdout)
+				}
+			case "pretty", "table":
 				if !strings.Contains(stdout, `Pagination: incomplete (1 page(s), 0 item(s)); resume token: "resume"`) {
 					t.Fatalf("missing pagination summary in %q", stdout)
 				}
