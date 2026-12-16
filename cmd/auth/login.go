@@ -564,13 +564,21 @@ func completeDeviceLogin(opts *LoginOptions, config *core.CliConfig, msg *loginM
 	}
 	if token.DPoP != nil {
 		if err := token.DPoP.Key().Save(opts.Ctx); err != nil {
+			if errs.IsTyped(err) {
+				return cleanupPendingKey(err)
+			}
 			return cleanupPendingKey(errs.NewInternalError(errs.SubtypeStorage,
-				"failed to save DPoP key: %v", err).WithCause(err))
+				"failed to save DPoP key: %v", err).
+				WithCause(err).
+				WithHint("%s", dpop.KeyStoreUnavailableHint))
 		}
 		storedToken.SetDPoPBinding(token.DPoP)
 	}
 	scopeSummary.Refresh = newLoginRefreshInfo(config.Brand, config.AppID, storedToken)
 	if err := larkauth.SetStoredToken(storedToken); err != nil {
+		if errs.IsTyped(err) {
+			return cleanupPendingKey(err)
+		}
 		return cleanupPendingKey(errs.NewInternalError(errs.SubtypeStorage,
 			"failed to save token: %v", err).WithCause(err))
 	}

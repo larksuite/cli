@@ -237,6 +237,9 @@ func TestRunProbe_TATTransportError_Warns(t *testing.T) {
 	f, errBuf := fakeFactory(t, rt)
 	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
 	assertProbeWarning(t, err, errBuf, "acquiring a tenant access token")
+	if strings.Contains(errBuf.String(), "sandbox") {
+		t.Fatalf("unexpected sandbox hint for transport failure: %q", errBuf)
+	}
 }
 
 func TestRunProbe_TATSuccess_ProbeFails_Warns(t *testing.T) {
@@ -261,6 +264,7 @@ func TestRunProbe_ResourceSigningTimeout(t *testing.T) {
 	f, stderr := fakeFactory(t, rt)
 	err := runProbe(context.Background(), f, probeTestClientAuth, core.BrandFeishu, true)
 	assertProbeWarning(t, err, stderr, "request timed out")
+	assertProbeWarning(t, err, stderr, "outside the sandbox")
 }
 
 func TestRunProbe_TATSuccess_ProbePolicyError_Propagates(t *testing.T) {
@@ -386,6 +390,9 @@ func TestPrivateKeyJWTProbeTokenErrors(t *testing.T) {
 			f, stderr := fakeFactory(t, rt)
 			ca := auth.ClientAuth{AppID: "cli_x", AssertionProvider: &auth.LocalAssertionProvider{Signer: newProbeTestSigner(t), KeyLabel: "agent-key"}}
 			err := runProbe(context.Background(), f, ca, core.BrandFeishu, true)
+			if strings.Contains(stderr.String(), "outside the sandbox") {
+				t.Fatalf("unexpected sandbox warning on server response: %s", stderr)
+			}
 			if tc.rejected {
 				assertConfigRejection(t, err, stderr)
 			} else {
@@ -431,6 +438,9 @@ func TestRunProbe_EnterpriseHeartbeatTimeout(t *testing.T) {
 	}
 	err := runProbe(ctx, f, probeTestClientAuth, core.BrandFeishu, true)
 	assertProbeWarning(t, err, stderr, "timed out")
+	if strings.Contains(stderr.String(), "sandbox") {
+		t.Fatalf("unexpected sandbox hint for heartbeat timeout: %q", stderr)
+	}
 	if rt.tatCalls != 0 || rt.probeCalls != 0 {
 		t.Fatalf("TAT/probe calls after timeout = %d/%d", rt.tatCalls, rt.probeCalls)
 	}

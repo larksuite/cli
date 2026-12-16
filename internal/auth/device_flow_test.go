@@ -707,7 +707,7 @@ func TestDeviceFlowProofFailureBeforeRequestFallsBack(t *testing.T) {
 	if !result.OK || result.Token == nil || result.Token.AccessToken != "bearer-token" || result.Token.DPoP != nil {
 		t.Fatalf("device flow proof failure fallback = %+v", result)
 	}
-	if strings.Count(warnings.String(), "[WARN] Local DPoP setup or signing failed. Requesting a Bearer user token.") != 1 {
+	if strings.Count(warnings.String(), "[WARN] Local DPoP setup or signing failed. Requesting a Bearer user token.") != 1 || !strings.Contains(warnings.String(), "outside the sandbox") {
 		t.Fatalf("fallback warnings = %q", warnings.String())
 	}
 	if tokenCalls != 1 {
@@ -804,6 +804,9 @@ func TestDeviceFlowRepeatedProofFallback(t *testing.T) {
 			}
 			if tc.name == "cleanup failed" && !strings.Contains(warnings.String(), "DPoP key cleanup failed") {
 				t.Fatalf("cleanup fallback warning = %q", warnings.String())
+			}
+			if strings.Contains(warnings.String(), "outside the sandbox") {
+				t.Fatalf("unexpected sandbox warning on proof rejection: %s", &warnings)
 			}
 			if n := strings.Count(warnings.String(), "Requesting a Bearer user token"); n > 1 || (n == 1) != tc.wantBearer {
 				t.Fatalf("Bearer fallback warnings = %q", warnings.String())

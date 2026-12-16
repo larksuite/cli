@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	storageAccessHint   = "check that local CLI storage is accessible and retry; if sandbox restrictions block access, retry outside the sandbox"
 	storeLockTimeout    = 60 * time.Second
 	storeLockRetryDelay = 500 * time.Millisecond
 )
@@ -69,7 +70,7 @@ func WithStoreLock(ctx context.Context, lockPath string, fn func() error) (err e
 	if err := vfs.MkdirAll(lockDir, 0700); err != nil {
 		return errs.NewInternalError(errs.SubtypeFileIO, "failed to prepare key storage lock").
 			WithCause(err).
-			WithHint("Check whether local CLI storage is accessible, then retry.")
+			WithHint("%s", storageAccessHint)
 	}
 	fileLock, err := acquireFileLock(lockContext, lockPath, storeLockRetryDelay)
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -81,13 +82,13 @@ func WithStoreLock(ctx context.Context, lockPath string, fn func() error) (err e
 	if err != nil {
 		return errs.NewInternalError(errs.SubtypeFileIO, "failed to acquire key storage lock").
 			WithCause(err).
-			WithHint("Check whether local CLI storage is accessible, then retry.")
+			WithHint("%s", storageAccessHint)
 	}
 	defer func() {
 		if unlockErr := fileLock.Unlock(); err == nil && unlockErr != nil {
 			err = errs.NewInternalError(errs.SubtypeFileIO, "failed to release key storage lock").
 				WithCause(unlockErr).
-				WithHint("Retry the command. If this persists, check whether local CLI storage is accessible.")
+				WithHint("%s", storageAccessHint)
 		}
 	}()
 	return fn()

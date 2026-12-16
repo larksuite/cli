@@ -172,14 +172,16 @@ func runExistingAppForm(ctx context.Context, f *cmdutil.Factory, requestedAuthMe
 	}, nil
 }
 
+const registrationKeyAccessHint = "check local key store/Keychain access; if sandbox restrictions block key access, retry the same command outside the sandbox"
+
 func probeRegistrationSigner(ctx context.Context, store *keylesshelper.KeyStore) error {
 	err := store.ProbeWritableContext(ctx)
 	if err == nil || errs.IsTyped(err) {
 		return err
 	}
-	return errs.NewConfigError(errs.SubtypeInvalidClient, "this machine does not support --private-key-jwt").
+	return errs.NewConfigError(errs.SubtypeInvalidClient, "local signing check failed for --private-key-jwt").
 		WithCause(err).
-		WithHint("omit --private-key-jwt to register with an app secret")
+		WithHint("%s; to register with an app secret instead, omit --private-key-jwt", registrationKeyAccessHint)
 }
 
 // runCreateAppFlow runs the "create new app" flow via OpenClaw device flow.
@@ -265,7 +267,11 @@ func runCreateAppFlow(ctx context.Context, f *cmdutil.Factory, brandOverride cor
 		var signErr error
 		registrationKey, beginOpts.AuthAttestation, signErr = store.CreateAttestationContext(ctx, keyLabel, initResp.Nonce, time.Now())
 		if signErr != nil {
-			return nil, errs.NewConfigError(errs.SubtypeInvalidClient, "failed to prepare registration key attestation: %v", signErr).WithCause(signErr)
+			if errs.IsTyped(signErr) {
+				return nil, signErr
+			}
+			return nil, errs.NewConfigError(errs.SubtypeInvalidClient, "failed to prepare registration key attestation: %v", signErr).
+				WithCause(signErr).WithHint("%s", registrationKeyAccessHint)
 		}
 		initResult.KeyID, signErr = registrationKey.Thumbprint()
 		if signErr != nil {

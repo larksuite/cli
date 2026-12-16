@@ -133,7 +133,7 @@ func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand
 				if attempt.repeatedProofRejection {
 					result.bearerWarning = "The token endpoint returned " + dpop.InvalidProofOAuthError + " three times in a row. A Bearer tenant token was issued."
 				} else {
-					result.bearerWarning = "Local DPoP setup or signing failed. A Bearer tenant token was issued."
+					result.bearerWarning = "Local DPoP setup or signing failed. A Bearer tenant token was issued. " + dpop.KeyAccessFallbackHint
 				}
 			}
 		}
@@ -231,8 +231,7 @@ func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBra
 			if attempt != nil {
 				attempt.localFailure = true
 			}
-			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
-				"failed to generate TAT DPoP proof: %v", proofErr).WithCause(proofErr)
+			return nil, proofKey.ClassifyProofError(proofErr, "failed to generate TAT DPoP proof")
 		}
 	}
 

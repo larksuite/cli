@@ -454,7 +454,7 @@ func privateKeyFileResult(
 	path, err := keylesshelper.ResolvePrivateKeyFilePath(path)
 	if err != nil {
 		return nil, errs.NewValidationError(errs.SubtypeInvalidArgument, "invalid --private-key-file path: %v", err).
-			WithParam("--private-key-file").WithCause(err)
+			WithParam("--private-key-file").WithCause(err).WithHint("%s", keylesshelper.PrivateKeyPathHint(err))
 	}
 	signer := &keylesshelper.FileSigner{}
 	pub, err := signer.PublicKey(ctx, keysigner.KeyRef{Label: path})
@@ -462,7 +462,7 @@ func privateKeyFileResult(
 		return nil, errs.NewValidationError(errs.SubtypeInvalidArgument,
 			"invalid --private-key-file: %v", err).
 			WithParam("--private-key-file").
-			WithCause(err)
+			WithCause(err).WithHint("%s", keylesshelper.PrivateKeyFileHint(err))
 	}
 	kid, err := keysigner.PublicKeyThumbprint(pub)
 	if err != nil {

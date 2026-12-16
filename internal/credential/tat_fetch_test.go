@@ -288,6 +288,12 @@ func TestFetchTATApplicationSigningFailureDoesNotFallBack(t *testing.T) {
 					if !ok || got.Category != want.Category || got.Subtype != want.Subtype {
 						t.Fatalf("application error classification changed: %v", err)
 					}
+				} else if errors.Is(tc.err, keysigner.ErrUnavailable) {
+					got, ok := errs.ProblemOf(err)
+					if !ok || got.Category != errs.CategoryAuthentication || got.Subtype != errs.SubtypeClientAssertionFailed ||
+						!strings.Contains(got.Hint, "outside the sandbox") {
+						t.Fatalf("unavailable application signer = %+v, want authentication/client_assertion_failed with sandbox hint", got)
+					}
 				}
 				if len(proof.keys) != 0 {
 					t.Fatalf("uncommitted proof keys retained: %d", len(proof.keys))
@@ -747,10 +753,17 @@ func TestFetchTATLocalFailureBeforeRequestFallsBack(t *testing.T) {
 					problem.Hint == "" || strings.Contains(problem.Hint, "auth login") || tokenCalls != 0 {
 					t.Fatalf("required failure = %v, token calls = %d", err, tokenCalls)
 				}
+			} else {
+				_, err := fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "proof-failure", AppSecret: "secret"}, core.DPoPModeRequired, auth.ProofProviderConfig{}, store)
+				p, ok := errs.ProblemOf(err)
+				if !ok || p.Subtype != errs.SubtypeDPoPProofFailed || !errors.Is(err, tc.signErr) || !strings.Contains(p.Hint, "outside the sandbox") || tokenCalls != 0 {
+					t.Fatalf("required signing failure = %+v, token calls = %d", p, tokenCalls)
+				}
 			}
 			token, err := fetchTAT(context.Background(), client, core.BrandFeishu, auth.ClientAuth{AppID: "proof-failure", AppSecret: "secret"}, core.DPoPModePreferred, auth.ProofProviderConfig{}, store)
 			if err != nil || token == nil || token.AccessToken != "bearer-token" || token.DPoP != nil ||
-				!strings.Contains(token.bearerWarning, "Local DPoP setup or signing failed") || !strings.Contains(token.bearerWarning, "Bearer") {
+				!strings.Contains(token.bearerWarning, "Local DPoP setup or signing failed") || !strings.Contains(token.bearerWarning, "Bearer") ||
+				!strings.Contains(token.bearerWarning, "outside the sandbox") {
 				t.Fatalf("fetchTAT proof failure fallback = (%+v, %v)", token, err)
 			}
 			if tokenCalls != 1 {
@@ -1107,6 +1120,7 @@ func TestFetchTATRepeatedProofFallback(t *testing.T) {
 				t.Fatalf("calls=%d token=%+v err=%v", calls, token, err)
 			}
 			if !tc.wantError && (token == nil || (token.DPoP == nil) != tc.wantBearer ||
+				strings.Contains(token.bearerWarning, "outside the sandbox") ||
 				strings.Contains(token.bearerWarning, dpop.InvalidProofOAuthError) != tc.wantBearer) {
 				t.Fatalf("unexpected token: %+v", token)
 			}

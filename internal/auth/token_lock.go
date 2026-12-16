@@ -19,6 +19,7 @@ import (
 )
 
 const (
+	tokenStorageAccessHint     = "check that local CLI storage is accessible and retry; if sandbox restrictions block access, retry outside the sandbox"
 	tokenStorageLockTimeout    = 60 * time.Second
 	tokenStorageLockRetryDelay = 500 * time.Millisecond
 	tatIssuanceLockTimeout     = 60 * time.Second
@@ -109,7 +110,7 @@ func withTokenStorageLockContext(ctx context.Context, appID, userOpenID string, 
 		return errs.NewInternalError(errs.SubtypeFileIO,
 			"failed to prepare token storage lock").
 			WithCause(err).
-			WithHint("Check whether local CLI storage is accessible, then retry.")
+			WithHint("%s", tokenStorageAccessHint)
 	}
 
 	fileLock := flock.New(tokenStorageLockPath(appID, userOpenID))
@@ -125,7 +126,7 @@ func withTokenStorageLockContext(ctx context.Context, appID, userOpenID string, 
 		return errs.NewInternalError(errs.SubtypeFileIO,
 			"failed to acquire token storage lock for user %q", userOpenID).
 			WithCause(err).
-			WithHint("Check whether local CLI storage is accessible, then retry.")
+			WithHint("%s", tokenStorageAccessHint)
 	}
 	if !locked {
 		return errs.NewInternalError(errs.SubtypeStorage,
@@ -139,7 +140,7 @@ func withTokenStorageLockContext(ctx context.Context, appID, userOpenID string, 
 			err = errs.NewInternalError(errs.SubtypeFileIO,
 				"failed to release token storage lock").
 				WithCause(unlockErr).
-				WithHint("Retry the command. If this persists, check whether local CLI storage is accessible.")
+				WithHint("%s", tokenStorageAccessHint)
 		}
 	}()
 	return fn()

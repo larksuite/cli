@@ -124,6 +124,14 @@ func FetchTerminalConfig(ctx context.Context, httpClient *http.Client, brand cor
 	}
 	form := url.Values{"client_id": {ca.AppID}}
 	if _, err := ca.ApplyTokenAuth(ctx, form, core.ClientAssertionAudience(brand), "", nil); err != nil {
+		// Keep PEM and storage lock guidance on the grant, not the lookup's fallback reason.
+		if cloned, ok := recovery.CloneTyped(err); ok {
+			p, _ := errs.ProblemOf(cloned)
+			if p.Subtype == errs.SubtypeInvalidConfig || p.Subtype == errs.SubtypeFileIO {
+				p.Hint = ""
+				return TerminalPolicy{}, cloned
+			}
+		}
 		return TerminalPolicy{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, core.ResolveEndpoints(brand).Accounts+PathDeviceFlowConfiguration, strings.NewReader(form.Encode()))

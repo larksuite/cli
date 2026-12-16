@@ -21,19 +21,22 @@ import (
 )
 
 const (
-	keyAccountPrefix      = "dpop:key:v1:"
-	probeAccountPrefix    = "dpop:probe:v1:"
-	probeCredentialMarker = "writable"
-	storedKeyVersion      = 1
+	keyAccountPrefix           = "dpop:key:v1:"
+	probeAccountPrefix         = "dpop:probe:v1:"
+	probeCredentialMarker      = "writable"
+	storedKeyVersion           = 1
+	KeyAccessFallbackHint      = "If sandbox restrictions block key access, run future commands outside the sandbox."
+	KeyReauthorizeFallbackHint = "If sandbox restrictions block key access, re-authorize outside the sandbox to bind a DPoP key."
+	KeyStoreAccessHint         = "restore access to a supported platform KeyStore/Keychain; if sandbox or automation restrictions block access, retry the same command from an interactive session outside the sandbox"
 	// KeyStoreUnavailableHint is safe to use before or after a Token Endpoint
 	// exchange because it makes no claim about whether a request was sent.
-	KeyStoreUnavailableHint = "restore access to a supported platform KeyStore/Keychain; if the current sandbox or automation environment blocks it, have the agent or user retry the same command from a trusted interactive session outside the sandbox; Bearer fallback was not attempted"
+	KeyStoreUnavailableHint = KeyStoreAccessHint + "; Bearer fallback was not attempted"
 	// KeyStorePreExchangeUnavailableHint adds the stronger guarantee available
 	// only when key storage fails before the Token Endpoint request.
 	KeyStorePreExchangeUnavailableHint = "no OAuth token request was sent; " + KeyStoreUnavailableHint
 	// KeyAccessUnavailableHint covers an already-bound token whose key cannot be
 	// loaded or used to sign the protected resource request.
-	KeyAccessUnavailableHint = "restore access to the platform KeyStore/Keychain; if the current sandbox or automation environment blocks it, have the agent or user retry the same command from a trusted interactive session outside the sandbox; the protected request was not sent and Bearer fallback was not attempted"
+	KeyAccessUnavailableHint = KeyStoreAccessHint + "; the protected request was not sent and Bearer fallback was not attempted"
 )
 
 var ErrKeyNotFound = errors.New("DPoP key not found")
@@ -147,6 +150,22 @@ func (s *KeyStore) ProbeAndRecoverForReauthorization(ctx context.Context) (bool,
 		return false, err
 	}
 	return removed, wrapKeyStoreProbeError(s.ProbeWritable(ctx))
+}
+
+// WrapKeyGenerationError classifies a local DPoP key generation failure before
+// any Token Endpoint request is sent while preserving cancellations, timeouts,
+// and already-typed storage diagnostics.
+func WrapKeyGenerationError(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errs.IsTyped(err) {
+		return err
+	}
+	return errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
+		"failed to generate DPoP key: %v", err).
+		WithCause(err).
+		WithHint("%s", KeyStorePreExchangeUnavailableHint)
 }
 
 func wrapKeyStoreProbeError(err error) error {

@@ -263,8 +263,12 @@ func (f DeviceFlow) pollWithProvider(ctx context.Context, grant DeviceAuthRespon
 		if dpop.IsEnterpriseProvider(provider.Name) {
 			return nil, err
 		}
-		result = &DeviceFlowResult{OK: false, Error: deviceFlowErrorDPoPKeyGenerationFailed, Message: "failed to generate DPoP key", Err: errs.NewAuthenticationError(
-			errs.SubtypeDPoPProofFailed, "failed to generate DPoP key: %v", err).WithCause(err)}
+		result = &DeviceFlowResult{
+			OK:      false,
+			Error:   deviceFlowErrorDPoPKeyGenerationFailed,
+			Message: "failed to generate DPoP key",
+			Err:     dpop.WrapKeyGenerationError(err),
+		}
 	} else {
 		var pollErr error
 		result, pollErr = f.pollTokenEndpoint(ctx, grant, key, &requestSent, mode == core.DPoPModePreferred)
@@ -306,13 +310,16 @@ func (f DeviceFlow) pollWithProvider(ctx context.Context, grant DeviceAuthRespon
 		errors.Is(result.Err, dpop.ErrRepeatedInvalidProof)) {
 		if f.ErrOut != nil {
 			reason := "Local DPoP setup or signing failed."
+			action := "Requesting a Bearer user token."
 			if errors.Is(result.Err, dpop.ErrRepeatedInvalidProof) {
 				reason = "The token endpoint returned " + dpop.InvalidProofOAuthError + " three times in a row."
+			} else {
+				action += " " + dpop.KeyReauthorizeFallbackHint
 			}
 			if errors.Is(result.Err, keysigner.ErrCleanupFailed) {
 				reason += " DPoP key cleanup failed."
 			}
-			fmt.Fprintln(f.ErrOut, "[lark-cli] [WARN]", reason, "Requesting a Bearer user token.")
+			fmt.Fprintln(f.ErrOut, "[lark-cli] [WARN]", reason, action)
 		}
 		return f.pollTokenEndpoint(ctx, grant, nil, nil, false)
 	}
@@ -330,7 +337,7 @@ func deviceFlowFallbackAllowed(result *DeviceFlowResult) bool {
 		return true
 	}
 	switch result.Error {
-	case deviceFlowErrorDPoPKeyUnavailable, deviceFlowErrorDPoPKeyGenerationFailed:
+	case deviceFlowErrorDPoPKeyUnavailable, deviceFlowErrorDPoPKeyGenerationFailed, string(errs.SubtypeDPoPProofFailed):
 		return true
 	}
 	if keysigner.CanFallback(result.Err) {
@@ -402,8 +409,12 @@ func (f DeviceFlow) pollTokenEndpoint(ctx context.Context, grant DeviceAuthRespo
 				if paired || dpop.GrantStageOf(proofErr) == dpop.GrantProviderUnavailable {
 					return nil, proofErr
 				}
-				return &DeviceFlowResult{OK: false, Error: string(errs.SubtypeDPoPProofFailed), Message: "failed to generate DPoP proof", Err: errs.NewAuthenticationError(
-					errs.SubtypeDPoPProofFailed, "failed to generate Device Flow DPoP proof: %v", proofErr).WithCause(proofErr)}, nil
+				return &DeviceFlowResult{
+					OK:      false,
+					Error:   string(errs.SubtypeDPoPProofFailed),
+					Message: "failed to generate DPoP proof",
+					Err:     proofKey.ClassifyProofError(proofErr, "failed to generate Device Flow DPoP proof"),
+				}, nil
 			}
 		}
 

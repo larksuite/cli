@@ -29,9 +29,46 @@ import (
 const (
 	maxPrivateKeyFileBytes = 1_048_576
 	FileSignerName         = "file"
+
+	privateKeyAccessHint   = "check the private key path and read permissions; if sandbox restrictions block file access, retry outside the sandbox"
+	privateKeyPathHint     = "check that the private key path is valid and outside protected directories"
+	privateKeyRegularHint  = "check that the path points to a non-empty regular private key file no larger than 1 MiB"
+	privateKeyMaterialHint = "check that the file contains one supported PEM private key"
 )
 
 var ErrLifecycleNotSupported = errors.New("signing key lifecycle operation is unsupported")
+
+func isPrivateKeyAccessError(err error) bool {
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr) || errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist)
+}
+
+// PrivateKeyPathHint classifies path-resolution errors into filesystem access
+// or path policy guidance.
+func PrivateKeyPathHint(err error) string {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ""
+	}
+	if isPrivateKeyAccessError(err) {
+		return privateKeyAccessHint
+	}
+	return privateKeyPathHint
+}
+
+// PrivateKeyFileHint returns recovery guidance for a FileSigner error,
+// preferring the hint attached when the error was classified.
+func PrivateKeyFileHint(err error) string {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ""
+	}
+	if p, ok := errs.ProblemOf(err); ok && p.Hint != "" {
+		return p.Hint
+	}
+	if isPrivateKeyAccessError(err) {
+		return privateKeyAccessHint
+	}
+	return privateKeyMaterialHint
+}
 
 // FileSigner reads a host-local credential referenced by keysigner.KeyRef.Label
 // through vfs. It is independent of workspace FileIO and never copies the key.
@@ -45,18 +82,21 @@ func (s *FileSigner) load(ctx context.Context, ref keysigner.KeyRef) (crypto.Sig
 		return nil, ctx.Err()
 	}
 	if ref.Label == "" {
-		return nil, fmt.Errorf("keysigner: private key file path is empty")
+		return nil, errs.NewConfigError(errs.SubtypeInvalidConfig, "keysigner: private key file path is empty").
+			WithHint("%s", privateKeyPathHint)
 	}
 	if s.key != nil {
 		return s.key, nil
 	}
-	data, err := readPrivateKeyData(ref.Label)
+	data, hint, err := readPrivateKeyData(ref.Label)
 	if err != nil {
-		return nil, errs.NewConfigError(errs.SubtypeInvalidConfig, "cannot read private key file: %v", err).WithCause(err)
+		return nil, errs.NewConfigError(errs.SubtypeInvalidConfig, "cannot read private key file: %v", err).
+			WithCause(err).WithHint("%s", hint)
 	}
 	key, err := parsePrivateKey(data)
 	if err != nil {
-		return nil, errs.NewConfigError(errs.SubtypeInvalidConfig, "invalid private key file: %v", err).WithCause(err)
+		return nil, errs.NewConfigError(errs.SubtypeInvalidConfig, "invalid private key file: %v", err).
+			WithCause(err).WithHint("%s", privateKeyMaterialHint)
 	}
 	return key, nil
 }
@@ -167,29 +207,29 @@ func ResolvePrivateKeyFilePath(path string) (string, error) {
 	return validate.LocalInputPath(resolved)
 }
 
-func readPrivateKeyData(path string) ([]byte, error) {
+func readPrivateKeyData(path string) ([]byte, string, error) {
 	path, err := ResolvePrivateKeyFilePath(path)
 	if err != nil {
-		return nil, fmt.Errorf("keysigner: resolve private key file: %w", err)
+		return nil, PrivateKeyPathHint(err), fmt.Errorf("keysigner: resolve private key file: %w", err)
 	}
 	info, err := vfs.Stat(path)
 	if err != nil {
-		return nil, fmt.Errorf("keysigner: stat private key file: %w", err)
+		return nil, privateKeyAccessHint, fmt.Errorf("keysigner: stat private key file: %w", err)
 	}
 	if err := validatePrivateKeyFileInfo(info.Size(), info.Mode()); err != nil {
-		return nil, err
+		return nil, privateKeyRegularHint, err
 	}
 	f, err := vfs.OpenFile(path, privateKeyOpenFlags, 0)
 	if err != nil {
-		return nil, fmt.Errorf("keysigner: open private key file: %w", err)
+		return nil, privateKeyAccessHint, fmt.Errorf("keysigner: open private key file: %w", err)
 	}
 	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("keysigner: stat opened private key file: %w", err)
+		return nil, privateKeyAccessHint, fmt.Errorf("keysigner: stat opened private key file: %w", err)
 	}
 	if err := validatePrivateKeyFileInfo(opened.Size(), opened.Mode()); err != nil {
-		return nil, err
+		return nil, privateKeyRegularHint, err
 	}
 	return readBoundedPrivateKey(f)
 }
@@ -201,15 +241,15 @@ func validatePrivateKeyFileInfo(size int64, mode fs.FileMode) error {
 	return nil
 }
 
-func readBoundedPrivateKey(r io.Reader) ([]byte, error) {
+func readBoundedPrivateKey(r io.Reader) ([]byte, string, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxPrivateKeyFileBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("keysigner: read private key file: %w", err)
+		return nil, privateKeyAccessHint, fmt.Errorf("keysigner: read private key file: %w", err)
 	}
 	if len(data) > maxPrivateKeyFileBytes {
-		return nil, fmt.Errorf("keysigner: private key file exceeds %d bytes", maxPrivateKeyFileBytes)
+		return nil, privateKeyRegularHint, fmt.Errorf("keysigner: private key file exceeds %d bytes", maxPrivateKeyFileBytes)
 	}
-	return data, nil
+	return data, "", nil
 }
 
 func parsePrivateKey(data []byte) (crypto.Signer, error) {

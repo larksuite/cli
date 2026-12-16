@@ -440,7 +440,7 @@ func refreshWithProvider(ctx context.Context, httpClient *http.Client, opts UATC
 			if opts.DPoPMode.Required() || ctx.Err() != nil {
 				return nil, nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing, "could not create a local DPoP key for refresh").WithCause(err).WithHint("%s", dpop.KeyStoreUnavailableHint)
 			}
-			fmt.Fprintln(errOut, "[lark-cli] [WARN] Local DPoP key unavailable for refresh. Requesting a Bearer user token.")
+			fmt.Fprintln(errOut, "[lark-cli] [WARN] Local DPoP key unavailable for refresh. Requesting a Bearer user token.", dpop.KeyReauthorizeFallbackHint)
 		}
 		if createdLocalKey {
 			// Ownership transfers only once the token store references this key.
@@ -716,9 +716,10 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 			if paired || dpop.GrantStageOf(proofErr) == dpop.GrantProviderUnavailable {
 				return refreshResult{action: refreshStopAndPreserve, err: proofErr}
 			}
-			return refreshResult{action: refreshStopAndPreserve, err: errs.NewAuthenticationError(
-				errs.SubtypeDPoPProofFailed, "failed to generate token refresh DPoP proof: %v", proofErr).
-				WithCause(proofErr)}
+			return refreshResult{
+				action: refreshStopAndPreserve,
+				err:    proofKey.ClassifyProofError(proofErr, "failed to generate token refresh DPoP proof"),
+			}
 		}
 	}
 

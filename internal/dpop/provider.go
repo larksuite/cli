@@ -68,6 +68,35 @@ func terminalSigningError(err error) bool {
 		errors.Is(err, ErrBindingMismatch) || errors.Is(err, keysigner.ErrCleanupFailed)
 }
 
+// ClassifyProofError classifies a token-endpoint proof generation failure
+// according to the key's proof provider while preserving cancellations,
+// timeouts, and already-typed provider or storage diagnostics.
+func (k *Key) ClassifyProofError(err error, message string) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errs.IsTyped(err) {
+		return err
+	}
+	if k.ProofProviderName() == AuthHelperProviderName {
+		return err
+	}
+	hint := KeyStoreUnavailableHint
+	if k.ProofProviderName() == DeviceCertProviderName {
+		if terminalSigningError(err) {
+			hint = ""
+		} else {
+			hint = DeviceCertUnavailableHint
+		}
+	}
+	failure := errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed, "%s: %v", message, err).
+		WithCause(err)
+	if hint != "" {
+		failure.WithHint("%s", hint)
+	}
+	return failure
+}
+
 // classifyTransportError supplies the provider's diagnostic and reports local
 // unavailability. A transport error can never authorize another grant attempt.
 func (k *Key) classifyTransportError(err error, message, localHint string) (failure error, unavailable bool) {

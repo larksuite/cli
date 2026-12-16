@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"time"
@@ -22,6 +23,8 @@ import (
 	"github.com/larksuite/cli/internal/credential"
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/errclass"
+	"github.com/larksuite/cli/internal/keysigner"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
 
 // probeTimeout is the total wall-clock budget for the credential probe step
@@ -46,18 +49,31 @@ func runProbe(parent context.Context, f *cmdutil.Factory, ca auth.ClientAuth, br
 	}
 	var netErr net.Error
 	timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+
+	var signingFailure bool
 	if p, ok := errs.ProblemOf(err); ok && p.Category != errs.CategoryNetwork {
-		// A local heartbeat or signing timeout can arrive as an authentication error.
-		localAuth := p.Category == errs.CategoryAuthentication && p.Code == 0 && !errors.Is(err, dpop.ErrInvalidProofResponse)
-		if !localAuth || (!timedOut && p.Subtype != errs.SubtypeDPoPClockSyncFailed) {
+		if p.Category != errs.CategoryAuthentication || p.Code != 0 || errors.Is(err, dpop.ErrInvalidProofResponse) {
 			return err
 		}
+		keyAccessDenied := p.Subtype == errs.SubtypeClientAssertionFailed &&
+			errors.Is(err, fs.ErrPermission) && !errors.Is(err, authhelper.ErrProofFailed)
+		if !timedOut && !keyAccessDenied && p.Subtype != errs.SubtypeDPoPClockSyncFailed {
+			return err
+		}
+		signingFailure = p.Subtype == errs.SubtypeDPoPProofFailed || p.Subtype == errs.SubtypeClientAssertionFailed
+	} else {
+		signingFailure = errors.Is(err, keysigner.ErrUnavailable) || errors.Is(err, keysigner.ErrUnlockRequired)
 	}
+
+	// Upstream error text may contain credentials. Report only the operation.
 	if timedOut {
 		stage += " (request timed out)"
 	}
-	// Upstream error text may contain credentials. Report only the operation.
-	fmt.Fprintf(warnings, "[lark-cli] [WARN] Configuration probe failed while %s.\n", stage)
+	hint := ""
+	if signingFailure {
+		hint = " If sandbox restrictions block signing, verify this profile outside the sandbox with `lark-cli doctor`."
+	}
+	fmt.Fprintf(warnings, "[lark-cli] [WARN] Configuration probe failed while %s.%s\n", stage, hint)
 	return nil
 }
 

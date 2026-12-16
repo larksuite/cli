@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"time"
 
@@ -51,17 +52,33 @@ func (p *LocalAssertionProvider) PrepareClientAssertion(ctx context.Context, for
 	} else {
 		assertion, err = keylesshelper.SignClientAssertionContext(ctx, p.Signer, p.KeyLabel, request.ClientID, request.Audience, time.Now())
 	}
-	if _, typed := errs.ProblemOf(err); !typed && errors.Is(err, keysigner.ErrKeyNotFound) {
-		err = errs.NewAuthenticationError(errs.SubtypeSigningKeyMissing,
+	if err == nil {
+		form.Set("client_assertion", assertion)
+		return false, nil
+	}
+	switch {
+	case errs.IsTyped(err):
+		return false, err
+	case errors.Is(err, keysigner.ErrKeyNotFound):
+		return false, errs.NewAuthenticationError(errs.SubtypeSigningKeyMissing,
 			"application signing key is missing; cannot authenticate with private-key JWT").
 			WithHint("run `lark-cli config init --private-key-jwt` in a terminal, choose the existing-app option, and enter app ID %s to re-register its signing key", request.ClientID).
 			WithCause(err)
-	}
-	if err != nil {
+	case request.CredentialType == "", errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// Terminal discovery has no credential type. Leave access guidance to the grant.
 		return false, err
+	case errors.Is(err, fs.ErrPermission):
+		return false, errs.NewAuthenticationError(errs.SubtypeClientAssertionFailed,
+			"cannot access local application signing key storage").
+			WithHint("check the signing key directory and file permissions; if sandbox restrictions block access, retry outside the sandbox").
+			WithCause(err)
+	case errors.Is(err, keysigner.ErrUnavailable), errors.Is(err, keysigner.ErrUnlockRequired):
+		return false, errs.NewAuthenticationError(errs.SubtypeClientAssertionFailed,
+			"application signing key is unavailable: %v", err).
+			WithHint("%s", dpop.KeyStoreAccessHint).
+			WithCause(err)
 	}
-	form.Set("client_assertion", assertion)
-	return false, nil
+	return false, err
 }
 
 type AuthHelperAssertionProvider struct{ authhelper.IPCClient }
