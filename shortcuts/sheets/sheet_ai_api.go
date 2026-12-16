@@ -98,7 +98,11 @@ func callTool(
 			}
 			p.Message = fmt.Sprintf("tool %q failed: [%d] %s", toolName, p.Code, flat)
 			annotateMergedRegionConflict(p)
-			annotateSheetNameNotFound(p, flat, input)
+			sheetName, _ := input["sheet_name"].(string)
+			annotateSheetNameNotFound(p, flat, sheetNameLookup{
+				name:                  sheetName,
+				acceptsRangeQualifier: rangeSheetPrefixApplies(runtime.Command()),
+			})
 		}
 		return nil, err
 	}
@@ -115,18 +119,26 @@ func callTool(
 	return out, nil
 }
 
+type sheetNameLookup struct {
+	name                  string
+	acceptsRangeQualifier bool
+}
+
 // annotateSheetNameNotFound explains the explicit ID selector without guessing
 // a sheet or retrying a write. Match only the missing name from this request.
-func annotateSheetNameNotFound(p *errs.Problem, msg string, input map[string]interface{}) {
-	name, _ := input["sheet_name"].(string)
-	if p.Hint != "" || name == "" {
+func annotateSheetNameNotFound(p *errs.Problem, msg string, lookup sheetNameLookup) {
+	if p.Hint != "" || lookup.name == "" {
 		return
 	}
-	suffix, ok := strings.CutPrefix(strings.TrimSpace(msg), fmt.Sprintf("sheet %q not found", name))
+	suffix, ok := strings.CutPrefix(strings.TrimSpace(msg), fmt.Sprintf("sheet %q not found", lookup.name))
 	if !ok || (suffix != "" && !strings.ContainsRune(" ,.:;\n", rune(suffix[0]))) {
 		return
 	}
-	p.Hint = "this command looked up the sheet by name; a prefix in --range is read as a name. If you have a sheet ID, pass --sheet-id <sheet-id> and use a bare A1 range. To list names and IDs, run +workbook-info."
+	p.Hint = "this command looked up the sheet by name. If you have a sheet ID, pass --sheet-id <sheet-id>."
+	if lookup.acceptsRangeQualifier {
+		p.Hint += " A prefix in --range is read as a name; use a bare A1 range when passing an ID."
+	}
+	p.Hint += " To list names and IDs, run +workbook-info."
 }
 
 // mergedRegionBoundsRE matches the 0-based bounds the backend prints for the
