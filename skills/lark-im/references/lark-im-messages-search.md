@@ -80,7 +80,7 @@ lark-cli im +messages-search --query "test" --dry-run
 | `--page-size <n>` | No | Page size (default 20, range 1-50) |
 | `--page-token <token>` | No | Starting cursor, normally returned by a previous response |
 | `--page-all` | No | Automatically paginate through all result pages (up to 40 pages) |
-| `--page-limit <n>` | No | Max pages to fetch when auto-pagination is enabled (default 20, max 40). Setting it explicitly also enables auto-pagination |
+| `--page-limit <n>` | No | Fetch up to 1–40 pages. Setting this flag also enables auto-pagination |
 | `--format <fmt>` | No | Output format: `json` (default) / `pretty` / `table` / `ndjson` / `csv` |
 | `--as <identity>` | No | Identity type: `user` or `bot` |
 | `--dry-run` | No | Print the request only, do not execute it |
@@ -135,7 +135,8 @@ Each message in JSON output contains:
 - `--page-all` enables auto-pagination and uses a default cap of **40 pages**.
 - With both flags, auto-pagination starts at `--page-token` and continues from that cursor.
 - `--page-limit <n>` enables auto-pagination with an explicit cap. If you pass `--page-limit` without `--page-all`, auto-pagination is still enabled.
-- When auto-pagination stops because of the configured page cap, the response still includes the last `has_more` / `page_token` so you can continue manually, and a `[pagination] reached page limit` warning is written to stderr in every `--format`. The result is incomplete until `has_more` is `false`.
+- JSON keeps `data.has_more` and `data.page_token`. Check `meta.pagination.complete` before treating results as exhaustive. If false, pass `meta.pagination.next_token` to `--page-token` with the same search filters.
+- Pretty and table output include a pagination summary and a resume token for incomplete results. CSV and NDJSON keep records on stdout and write a JSON pagination diagnostic to stderr.
 
 ### 5. Search results contain follow-up clues
 

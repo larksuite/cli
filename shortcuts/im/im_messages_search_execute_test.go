@@ -154,16 +154,8 @@ func TestImMessagesSearchExecuteAutoPaginationBatches(t *testing.T) {
 	if !strings.Contains(output, "55 search result(s)") {
 		t.Fatalf("stdout = %q, want search results summary", output)
 	}
-	// The page-limit warning goes to stderr so every --format sees it, and
-	// stdout stays parseable.
-	if strings.Contains(output, "[pagination] reached page limit") {
-		t.Fatalf("stdout = %q, must not carry the page limit warning", output)
-	}
-	stderr := runtime.IO().ErrOut.(*bytes.Buffer).String()
-	for _, want := range []string{"[pagination] reached page limit (2)", "has_more=true", "result is incomplete", "max 40", "--page-token", "page_token returned in stdout"} {
-		if !strings.Contains(stderr, want) {
-			t.Fatalf("stderr = %q, want %q", stderr, want)
-		}
+	if !strings.Contains(output, `Pagination: incomplete (2 page(s), 55 item(s)); resume token: "tok_p3"`) {
+		t.Fatalf("missing pagination summary in %q", output)
 	}
 }
 
@@ -232,11 +224,59 @@ func TestImMessagesSearchExecuteExplicitPageLimitWithoutPageAll(t *testing.T) {
 		}
 	}))
 
+	runtime.Format = "json"
 	if err := ImMessagesSearch.Execute(context.Background(), runtime); err != nil {
 		t.Fatalf("ImMessagesSearch.Execute() error = %v", err)
 	}
+	assertListPaginationMeta(t, runtime, true, 2, 2, "")
 	if searchCalls != 2 {
 		t.Fatalf("searchCalls = %d, want 2", searchCalls)
+	}
+}
+
+func TestMessagesSearchPaginationOutput(t *testing.T) {
+	for _, format := range []string{"json", "table", "csv", "ndjson"} {
+		t.Run(format, func(t *testing.T) {
+			runtime := newMessagesSearchRuntime(t, map[string]string{
+				"query": "incident", "page-token": "start", "page-limit": "1",
+			}, nil, shortcutRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodPost || req.URL.Query().Get("page_token") != "start" {
+					t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
+				}
+				return shortcutJSONResponse(200, map[string]interface{}{
+					"code": 0, "data": map[string]interface{}{
+						"items": []interface{}{}, "has_more": true, "next_page_token": "resume",
+					},
+				}), nil
+			}))
+			runtime.Format = format
+			if err := ImMessagesSearch.Execute(context.Background(), runtime); err != nil {
+				t.Fatal(err)
+			}
+			stdout := runtime.IO().Out.(*bytes.Buffer).String()
+			stderr := runtime.IO().ErrOut.(*bytes.Buffer).String()
+			switch format {
+			case "json":
+				assertListPaginationMeta(t, runtime, false, 1, 0, "resume")
+				data := listPageAllOutputData(t, runtime)
+				if data["has_more"] != true || data["page_token"] != "resume" {
+					t.Fatalf("unexpected search data: %v", data)
+				}
+			case "table":
+				if !strings.Contains(stdout, `Pagination: incomplete (1 page(s), 0 item(s)); resume token: "resume"`) {
+					t.Fatalf("missing pagination summary in %q", stdout)
+				}
+			default:
+				if strings.Contains(stdout, "_diagnostic") || strings.Contains(stdout, "next_token") {
+					t.Fatalf("pagination leaked into records: %q", stdout)
+				}
+				var diagnostic map[string]any
+				if json.Unmarshal([]byte(stderr), &diagnostic) != nil || diagnostic["_diagnostic"] != "pagination" ||
+					diagnostic["complete"] != false || diagnostic["next_token"] != "resume" {
+					t.Fatalf("unexpected pagination diagnostic: %q", stderr)
+				}
+			}
+		})
 	}
 }
 
