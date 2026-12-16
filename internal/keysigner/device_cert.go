@@ -51,7 +51,6 @@ type deviceCertScan struct {
 	proof      *deviceCertProof
 	publicOnly bool
 	exactDER   []byte
-	issuers    []*x509.Certificate
 	seen       map[[sha256.Size]byte]bool
 	certs      []*x509.Certificate
 	failures   []error
@@ -83,12 +82,7 @@ func (s *deviceCertScan) consider(der []byte, useKey func(*x509.Certificate) err
 		s.failures = append(s.failures, fmt.Errorf("parse system certificate: %w", err))
 		return
 	}
-	if s.publicOnly && cert.IsCA {
-		s.issuers = append(s.issuers, cert)
-		return
-	}
-	// A CA-only store can contribute issuers but never signing identities.
-	if useKey == nil || !s.selector.matches(cert) {
+	if !s.selector.matches(cert) {
 		return
 	}
 	id := sha256.Sum256(der)

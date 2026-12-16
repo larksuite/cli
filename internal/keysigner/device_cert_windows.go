@@ -23,21 +23,11 @@ func scanDeviceCertificates(ctx context.Context, scan *deviceCertScan) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := scanWindowsStore(ctx, location, "MY", scan); err != nil {
+		if err := scanWindowsStore(ctx, location, scan); err != nil {
 			scan.failures = append(scan.failures, err)
 		}
 		if scan.signed() {
 			break
-		}
-	}
-	if scan.publicOnly && len(scan.certs) > 1 {
-		for _, location := range []uint32{windows.CERT_SYSTEM_STORE_CURRENT_USER, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE} {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			// CA stores provide optional issuer keys for OCSP ranking only;
-			// missing or inaccessible CA stores degrade to Unknown rather than failing selection.
-			_ = scanWindowsStore(ctx, location, "CA", scan)
 		}
 	}
 	return nil
@@ -51,8 +41,8 @@ func isEndOfWindowsStoreErr(err error) bool {
 	return errors.Is(err, syscall.Errno(windows.CRYPT_E_NOT_FOUND)) || errors.Is(err, windows.ERROR_NO_MORE_FILES)
 }
 
-func scanWindowsStore(ctx context.Context, location uint32, storeName string, scan *deviceCertScan) error {
-	name := windows.StringToUTF16Ptr(storeName)
+func scanWindowsStore(ctx context.Context, location uint32, scan *deviceCertScan) error {
+	name := windows.StringToUTF16Ptr("MY")
 	store, err := windows.CertOpenStore(windows.CERT_STORE_PROV_SYSTEM_W, 0, 0,
 		location|windows.CERT_STORE_READONLY_FLAG|windows.CERT_STORE_OPEN_EXISTING_FLAG, uintptr(unsafe.Pointer(name)))
 	runtime.KeepAlive(name)
@@ -60,7 +50,7 @@ func scanWindowsStore(ctx context.Context, location uint32, storeName string, sc
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("open Windows %s store (%#x): %w", storeName, location, err)
+		return fmt.Errorf("open Windows MY store (%#x): %w", location, err)
 	}
 	defer windows.CertCloseStore(store, 0)
 	var cert *windows.CertContext
@@ -71,7 +61,7 @@ func scanWindowsStore(ctx context.Context, location uint32, storeName string, sc
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("enumerate Windows %s store (%#x): %w", storeName, location, err)
+			return fmt.Errorf("enumerate Windows MY store (%#x): %w", location, err)
 		}
 		if cert == nil {
 			return errors.New("Windows returned a null certificate context")
@@ -83,10 +73,6 @@ func scanWindowsStore(ctx context.Context, location uint32, storeName string, sc
 		der, err := windowsCertificateDER(cert)
 		if err != nil {
 			scan.failures = append(scan.failures, err)
-			continue
-		}
-		if storeName == "CA" {
-			scan.consider(der, nil)
 			continue
 		}
 		scan.consider(der, func(leaf *x509.Certificate) error {
