@@ -198,7 +198,7 @@ When the user asks you to summarize work, generate a weekly report, or compile a
 2. **Prefer auto-pagination** — for report and summary tasks, use `--page-all --format json` by default. If you need a bounded run, use `--page-limit <n> --format json`.
 3. **Accumulate before summarizing** — collect all pages of messages first, then analyze and summarize. Do not summarize after the first page alone — you will miss important context.
 4. **Fall back to `--page-token` when resuming** — if auto-pagination hits the configured page cap and the response still has `has_more=true`, continue from the returned `page_token`.
-5. **Use `--format json`** — JSON output includes `has_more` and `page_token` fields needed for pagination. `pretty` and `table` formats are useful for reading but not for resuming pagination reliably.
+5. **Choose a resume token** — In JSON, use `meta.pagination.next_token` or `data.page_token`. In `pretty` and `table` output, copy the resume token from the pagination summary. Pass it to `--page-token` with the same search filters.
 
 ### Example: Weekly work summary from a project chat
 

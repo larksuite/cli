@@ -263,8 +263,9 @@ func TestMessagesSearchPaginationOutput(t *testing.T) {
 			stdout := runtime.IO().Out.(*bytes.Buffer).String()
 			stderr := runtime.IO().ErrOut.(*bytes.Buffer).String()
 			if format != "csv" && format != "ndjson" {
-				if strings.Count(stderr, "[pagination] reached page limit (1)") != 1 {
-					t.Fatalf("expected one page-limit warning, got %q", stderr)
+				const want = "[pagination] reached page limit (1) while has_more=true; result is incomplete. Resume with --page-token."
+				if strings.TrimSpace(stderr) != want {
+					t.Fatalf("stderr = %q, want %q", stderr, want)
 				}
 			}
 			switch format {

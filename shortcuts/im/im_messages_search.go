@@ -112,7 +112,7 @@ var ImMessagesSearch = common.Shortcut{
 		// CSV and NDJSON already emit a structured pagination diagnostic on stderr.
 		format, _ := output.ParseFormat(runtime.Format)
 		if autoPaginate && !pagination.Complete && format != output.FormatCSV && format != output.FormatNDJSON {
-			fmt.Fprintf(runtime.IO().ErrOut, "[pagination] reached page limit (%d) while has_more=true; result is incomplete. Resume with --page-token using meta.pagination.next_token from JSON output.\n", limit)
+			fmt.Fprintf(runtime.IO().ErrOut, "[pagination] reached page limit (%d) while has_more=true; result is incomplete. Resume with --page-token.\n", limit)
 		}
 
 		meta := &output.Meta{Pagination: pagination}
