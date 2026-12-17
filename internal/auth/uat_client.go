@@ -214,6 +214,9 @@ func accessTokenResult(ctx context.Context, stored *StoredUAToken, binding *dpop
 			return nil, err
 		}
 	}
+	if binding != nil {
+		binding.ErrOut = opts.ErrOut
+	}
 	assertionProvider := stored.ClientAssertionProvider
 	// Older Helper grants always used a paired assertion and proof.
 	if assertionProvider == "" && binding.Key().ProofProviderName() == dpop.AuthHelperProviderName {

@@ -85,6 +85,9 @@ func FetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand
 	})
 	if token != nil {
 		token.Fallback = fallback
+		if token.DPoP != nil {
+			token.DPoP.ErrOut = warnings
+		}
 		if token.bearerWarning != "" && warnings != nil {
 			fmt.Fprintln(warnings, "[lark-cli] [WARN]", token.bearerWarning)
 		}

@@ -527,6 +527,9 @@ func (f DeviceFlow) pollTokenEndpoint(ctx context.Context, grant DeviceAuthRespo
 					return &DeviceFlowResult{OK: false, Error: "dpop_binding_failed", Message: "failed to bind DPoP token", Err: errs.NewAuthenticationError(
 						errs.SubtypeDPoPProofFailed, "failed to bind Device Flow token: %v", err).WithCause(err)}, nil
 				}
+				if binding != nil {
+					binding.ErrOut = errOut
+				}
 			}
 			refreshToken := getStr(data, "refresh_token")
 			tokenExpiresIn := getInt(data, "expires_in", 7200)

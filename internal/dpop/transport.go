@@ -68,6 +68,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if unavailable && request.Context().Err() == nil {
 			request.Header.Set("Authorization", fmt.Sprintf("%s %s", Scheme, binding.Token))
 			request.Header.Del(ProofHeader)
+			if binding.ErrOut != nil {
+				fmt.Fprintln(binding.ErrOut, "[lark-cli] [WARN] Failed to obtain DPoP proof. Sending request without DPoP proof.", KeyAccessFallbackHint)
+			}
 			return base.RoundTrip(request)
 		}
 		closeRequestBody(request)

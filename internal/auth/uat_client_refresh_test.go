@@ -333,6 +333,9 @@ func TestRefreshDPoPTokenRecoversClockAndKeepsBinding(t *testing.T) {
 	if err != nil || result == nil || result.AccessToken != "access-new" || result.DPoP == nil {
 		t.Fatalf("GetValidAccessToken() = (%+v, %v)", result, err)
 	}
+	if result.DPoP.ErrOut != opts.ErrOut {
+		t.Fatal("refreshed binding lost the caller warning stream")
+	}
 	if heartbeatCalls != 1 || tokenCalls != 2 || len(proofs) != 2 || proofs[0] == proofs[1] {
 		t.Fatalf("requests = heartbeat:%d token:%d proofs:%d", heartbeatCalls, tokenCalls, len(proofs))
 	}

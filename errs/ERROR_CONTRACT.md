@@ -167,9 +167,14 @@ without a refresh token requires user authorization.
 
 When the CLI confirms that both the access token and refresh token have expired, it removes that grant and returns `authentication/token_missing` with the `need_user_authorization` marker even if Terminal changed providers. A stale DPoP clock alone cannot justify removing the grant.
 
-If a previously selected Helper is unreachable when signing an OpenAPI resource
-request, the CLI returns the Helper `authentication/dpop_proof_failed` error
-directly without re-querying Terminal or reissuing the token. During token
+When a selected Helper is unreachable or a device certificate is locally
+unavailable during OpenAPI resource signing, the CLI warns on stderr before
+each request it forwards without a DPoP proof. The warning includes the
+provider, cause and recovery guidance. The request retains its `DPoP`
+authorization scheme. The warning alone does not indicate whether the
+operation succeeded. Check the command result before retrying.
+
+During token
 issuance, UAT refresh, or reissuance after an OpenAPI challenge, an unreachable Helper before the
 grant is sent falls back through the Terminal candidate order to `device-cert`
 or ordinary application authentication. A Token Endpoint `21001` stops the flow

@@ -10,6 +10,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"strings"
 	"sync"
@@ -321,6 +322,7 @@ func RequiresKeyIDAndJKT(provider string) bool {
 
 // Binding associates a token with its proof provider.
 type Binding struct {
+	ErrOut              io.Writer `json:"-"` // Resource signing warnings for this invocation.
 	Token               string
 	KeyID               string
 	JKT                 string
