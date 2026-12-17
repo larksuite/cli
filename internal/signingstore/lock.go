@@ -10,18 +10,31 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gofrs/flock"
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/validate"
 	"github.com/larksuite/cli/internal/vfs"
 )
 
 const (
+	storageAccessHint   = "check that local CLI storage is accessible and retry; if sandbox restrictions block access, retry outside the sandbox"
 	storeLockTimeout    = 60 * time.Second
 	storeLockRetryDelay = 500 * time.Millisecond
 )
 
 var processLocks sync.Map
+
+// FileLock holds an acquired cross-process lock file handle.
+type FileLock struct {
+	unlock func() error
+}
+
+// Unlock releases the held cross-process lock.
+func (l *FileLock) Unlock() error {
+	if l == nil || l.unlock == nil {
+		return nil
+	}
+	return l.unlock()
+}
 
 // WithStoreLock serializes by the actual lock path. It is not reentrant;
 // fn must not call another store method holding the same path.
@@ -57,11 +70,10 @@ func WithStoreLock(ctx context.Context, lockPath string, fn func() error) (err e
 	if err := vfs.MkdirAll(lockDir, 0700); err != nil {
 		return errs.NewInternalError(errs.SubtypeFileIO, "failed to prepare key storage lock").
 			WithCause(err).
-			WithHint("Check whether local CLI storage is accessible, then retry.")
+			WithHint("%s", storageAccessHint)
 	}
-	fileLock := flock.New(lockPath)
-	locked, err := fileLock.TryLockContext(lockContext, storeLockRetryDelay)
-	if errors.Is(err, context.DeadlineExceeded) || (err == nil && !locked) {
+	fileLock, err := acquireFileLock(lockContext, lockPath, storeLockRetryDelay)
+	if errors.Is(err, context.DeadlineExceeded) {
 		return errs.NewInternalError(errs.SubtypeStorage, "timed out waiting for key storage lock").
 			WithRetryable().
 			WithCause(context.DeadlineExceeded).
@@ -70,13 +82,13 @@ func WithStoreLock(ctx context.Context, lockPath string, fn func() error) (err e
 	if err != nil {
 		return errs.NewInternalError(errs.SubtypeFileIO, "failed to acquire key storage lock").
 			WithCause(err).
-			WithHint("Check whether local CLI storage is accessible, then retry.")
+			WithHint("%s", storageAccessHint)
 	}
 	defer func() {
 		if unlockErr := fileLock.Unlock(); err == nil && unlockErr != nil {
 			err = errs.NewInternalError(errs.SubtypeFileIO, "failed to release key storage lock").
 				WithCause(unlockErr).
-				WithHint("Retry the command. If this persists, check whether local CLI storage is accessible.")
+				WithHint("%s", storageAccessHint)
 		}
 	}()
 	return fn()

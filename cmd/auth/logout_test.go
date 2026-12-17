@@ -37,6 +37,21 @@ func (kc *logoutSecretLookup) Get(string, string) (string, error) {
 	return "", errors.New("unexpected App Secret lookup")
 }
 
+func writeTestSigningKey(t *testing.T, path string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAuthLogoutRun_PrivateKeyJWT(t *testing.T) {
 	for _, hint := range []string{"refresh_token", "access_token", "missing_key"} {
 		t.Run(hint, func(t *testing.T) {
@@ -47,19 +62,9 @@ func TestAuthLogoutRun_PrivateKeyJWT(t *testing.T) {
 			}
 			t.Setenv("LARKSUITE_CLI_CONFIG_DIR", filepath.Join(root, "config"))
 			t.Setenv("LARKSUITE_CLI_DATA_DIR", filepath.Join(root, "data"))
-			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			der, err := x509.MarshalPKCS8PrivateKey(key)
-			if err != nil {
-				t.Fatal(err)
-			}
 			keyPath := filepath.Join(root, "private.pem")
 			if hint != "missing_key" {
-				if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600); err != nil {
-					t.Fatal(err)
-				}
+				writeTestSigningKey(t, keyPath)
 			}
 			app := core.AppConfig{Name: "keyless", AppId: "cli_keyless", Brand: core.BrandFeishu,
 				AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair,

@@ -9,18 +9,33 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/keychain"
 )
 
 var _ DefaultTokenResolver = (*DefaultTokenProvider)(nil)
 var _ DefaultAccountResolver = (*DefaultAccountProvider)(nil)
+
+type tatWaiterContext struct {
+	context.Context
+	waiting chan<- struct{}
+}
+
+func (c tatWaiterContext) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
 
 func TestDefaultTokenProviderSharesRefreshAndCachesDefensiveCopies(t *testing.T) {
 	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
@@ -41,14 +56,19 @@ func TestDefaultTokenProviderSharesRefreshAndCachesDefensiveCopies(t *testing.T)
 	type requestContextKey struct{}
 	const requestContextValue = "exec-123"
 	var calls atomic.Int32
+	var lookups atomic.Int32
 	started, release := make(chan any, 1), make(chan struct{})
 	client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == auth.PathDeviceFlowConfiguration {
+			lookups.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"client_assertion_config_list":[]}`)), Request: req}, nil
+		}
 		call := calls.Add(1)
 		if call == 1 {
 			started <- req.Context().Value(requestContextKey{})
 			<-release
 		}
-		body := fmt.Sprintf(`{"code":0,"access_token":"token-%d","token_type":"Bearer","expires_in":3600}`, call)
+		body := fmt.Sprintf(`{"code":0,"access_token":"token-%d","token_type":"Bearer","expires_in":120}`, call)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     make(http.Header),
@@ -87,13 +107,26 @@ func TestDefaultTokenProviderSharesRefreshAndCachesDefensiveCopies(t *testing.T)
 	case <-time.After(5 * time.Second):
 		t.Fatal("initial token request did not start")
 	}
+	waiting := make(chan struct{}, 1)
+	follower := make(chan tokenResult, 1)
+	go func() {
+		ctx := tatWaiterContext{Context: context.Background(), waiting: waiting}
+		token, err := provider.ResolveToken(ctx, TokenSpec{Type: TokenTypeTAT})
+		follower <- tokenResult{token: token, err: err}
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second caller did not join the refresh")
+	}
 	cancelLeader()
 	if result := <-leader; result.token != nil || !errors.Is(result.err, context.Canceled) {
 		t.Fatalf("canceled leader = (%+v, %v)", result.token, result.err)
 	}
 	close(release)
 	released = true
-	initial, err := provider.ResolveToken(context.Background(), TokenSpec{Type: TokenTypeTAT})
+	resolved := <-follower
+	initial, err := resolved.token, resolved.err
 	if err != nil || initial == nil || initial.Token != "token-1" {
 		t.Fatalf("initial token = (%+v, %v)", initial, err)
 	}
@@ -102,10 +135,33 @@ func TestDefaultTokenProviderSharesRefreshAndCachesDefensiveCopies(t *testing.T)
 	if err != nil || cached == nil || cached.Token != "token-1" || calls.Load() != 1 {
 		t.Fatalf("cached token = (%+v, %v), calls=%d", cached, err, calls.Load())
 	}
-	now = now.Add(time.Hour)
+	now = now.Add(121 * time.Second)
 	refreshed, err := provider.ResolveToken(context.Background(), TokenSpec{Type: TokenTypeTAT})
 	if err != nil || refreshed == nil || refreshed.Token != "token-2" || calls.Load() != 2 {
 		t.Fatalf("refreshed token = (%+v, %v), calls=%d", refreshed, err, calls.Load())
+	}
+	if lookups.Load() != 2 {
+		t.Fatalf("Terminal queries = %d, want one per issuance", lookups.Load())
+	}
+	credentials := NewCredentialProvider(nil, account, provider, nil)
+	challenge := &url.Error{
+		URL: core.ResolveOpenBaseURL(core.BrandFeishu) + "/open-apis/test",
+		Err: errs.NewSecurityPolicyError(errs.SubtypeChallengeRequired, "blocked").WithCode(99991684),
+	}
+	// Another request has already refreshed the challenged token.
+	next, err := credentials.RecoverResourceToken(context.Background(), cached, challenge)
+	if err != nil || next == nil || next.Token != refreshed.Token || calls.Load() != 2 || lookups.Load() != 2 {
+		t.Fatalf("stale challenge = (%+v, %v), grants=%d, Terminal queries=%d", next, err, calls.Load(), lookups.Load())
+	}
+	for range 2 {
+		next, err := credentials.RecoverResourceToken(context.Background(), refreshed, challenge)
+		if err != nil || next == nil || next.Token != "token-3" || calls.Load() != 3 || lookups.Load() != 3 {
+			t.Fatalf("challenge result = (%+v, %v), grants=%d, Terminal queries=%d", next, err, calls.Load(), lookups.Load())
+		}
+	}
+	external := &TokenResult{Token: "external-token", Source: core.CredentialSourceEnv}
+	if next, err := credentials.RecoverResourceToken(context.Background(), external, challenge); err != nil || next != nil || calls.Load() != 3 {
+		t.Fatalf("external grant reissued: (%+v, %v), grants=%d", next, err, calls.Load())
 	}
 }
 

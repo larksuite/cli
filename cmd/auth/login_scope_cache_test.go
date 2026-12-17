@@ -4,10 +4,12 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"testing"
 
+	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/vfs"
 )
 
@@ -15,20 +17,32 @@ func TestLoginRequestedScopeCache_RoundTrip(t *testing.T) {
 	setupLoginConfigDir(t)
 
 	deviceCode := "device/code:123"
-	requestedScope := "im:message:send im:message:reply"
+	want := loginScopeCacheRecord{
+		RequestedScope:     "im:message:send im:message:reply",
+		ProofProvider:      dpop.AuthHelperProviderName,
+		AuthHelperEndpoint: "/var/larksuite-auth-helper/rpc.sock",
+	}
 
-	if err := saveLoginRequestedScope(deviceCode, requestedScope); err != nil {
-		t.Fatalf("saveLoginRequestedScope() error = %v", err)
+	if err := saveLoginScopeCache(deviceCode, want); err != nil {
+		t.Fatalf("saveLoginScopeCache() error = %v", err)
 	}
-	got, err := loadLoginRequestedScope(deviceCode)
+	got, err := loadLoginScopeCache(deviceCode)
 	if err != nil {
-		t.Fatalf("loadLoginRequestedScope() error = %v", err)
+		t.Fatalf("loadLoginScopeCache() error = %v", err)
 	}
-	if got != requestedScope {
-		t.Fatalf("requestedScope = %q, want %q", got, requestedScope)
+	if got != want {
+		t.Fatalf("record = %+v, want %+v", got, want)
 	}
-	if _, err := vfs.Stat(loginScopeCachePath(deviceCode)); err != nil {
-		t.Fatalf("Stat(cachePath) error = %v", err)
+	data, err := vfs.ReadFile(loginScopeCachePath(deviceCode))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]string
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved["auth_helper_endpoint"] != want.AuthHelperEndpoint {
+		t.Fatalf("saved helper endpoint fields = %s", data)
 	}
 	if err := removeLoginRequestedScope(deviceCode); err != nil {
 		t.Fatalf("removeLoginRequestedScope() error = %v", err)
@@ -41,11 +55,11 @@ func TestLoginRequestedScopeCache_RoundTrip(t *testing.T) {
 func TestLoadLoginRequestedScope_MissingReturnsEmpty(t *testing.T) {
 	setupLoginConfigDir(t)
 
-	got, err := loadLoginRequestedScope("missing-device-code")
+	got, err := loadLoginScopeCache("missing-device-code")
 	if err != nil {
-		t.Fatalf("loadLoginRequestedScope() error = %v", err)
+		t.Fatalf("loadLoginScopeCache() error = %v", err)
 	}
-	if got != "" {
+	if got != (loginScopeCacheRecord{}) {
 		t.Fatalf("requestedScope = %q, want empty", got)
 	}
 }

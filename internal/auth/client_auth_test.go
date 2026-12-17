@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/auth/jwt"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/keychain"
@@ -60,9 +61,9 @@ func TestClientAuthRestoresSoftwareSigner(t *testing.T) {
 		t.Fatal(err)
 	}
 	form := url.Values{}
-	used, err := ClientAuthFromConfig(cfg, reopened).ApplyClientAssertion(ctx, form, "https://example.com/token")
-	if err != nil || !used || form.Get("client_assertion_type") != jwt.ClientAssertionType || form.Has("client_secret") {
-		t.Fatalf("software client assertion: used=%v, error=%v", used, err)
+	paired, err := ClientAuthFromConfig(cfg, reopened).ApplyTokenAuth(ctx, form, "https://example.com/token", extcred.TokenTypeUAT, nil)
+	if err != nil || paired || form.Get("client_assertion_type") != jwt.ClientAssertionType || form.Has("client_secret") {
+		t.Fatalf("software client assertion: paired=%v, error=%v", paired, err)
 	}
 	parts := strings.Split(form.Get("client_assertion"), ".")
 	if len(parts) != 3 {
@@ -166,16 +167,19 @@ func checkPrivateKeyJWTLocalKeyPairRequest(t *testing.T, assertion, proof, appID
 
 func TestClientAuthSigningKeyMissing(t *testing.T) {
 	policyErr := errs.NewSecurityPolicyError(errs.SubtypeAccessDenied, "signing denied").WithCause(keysigner.ErrKeyNotFound)
+	canceledUnavailable := errors.Join(context.Canceled, keysigner.ErrUnavailable)
 	for _, tc := range []struct {
-		name    string
-		cause   error
-		missing bool
+		name        string
+		cause       error
+		missing     bool
+		unavailable bool
 	}{
-		{"missing", fmt.Errorf("backend: %w", keysigner.ErrKeyNotFound), true},
-		{"locked", keysigner.ErrUnlockRequired, false},
-		{"unavailable", keysigner.ErrUnavailable, false},
-		{"corrupt", keysigner.ErrCorrupt, false},
-		{"typed policy", policyErr, false},
+		{"missing", fmt.Errorf("backend: %w", keysigner.ErrKeyNotFound), true, false},
+		{"locked", keysigner.ErrUnlockRequired, false, true},
+		{"unavailable", keysigner.ErrUnavailable, false, true},
+		{"canceled unavailable", canceledUnavailable, false, false},
+		{"corrupt", keysigner.ErrCorrupt, false, false},
+		{"typed policy", policyErr, false, false},
 	} {
 		for _, stage := range []string{"public key", "sign"} {
 			t.Run(tc.name+"/"+stage, func(t *testing.T) {
@@ -185,28 +189,39 @@ func TestClientAuthSigningKeyMissing(t *testing.T) {
 				} else {
 					signer.signErr = tc.cause
 				}
-				ca := ClientAuth{AppID: "cli_missing_key", AppSecret: "must-not-send", AuthMethod: core.AuthMethodPrivateKeyJWTLocalKeyPair, Signer: signer, KeyLabel: "lost-key"}
+				ca := ClientAuth{AppID: "cli_missing_key", AppSecret: "must-not-send", AssertionProvider: &LocalAssertionProvider{Signer: signer, KeyLabel: "lost-key"}}
 				calls := 0
 				client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 					calls++
 					return nil, errors.New("unexpected HTTP request")
 				})}
-				result, err := RequestDeviceAuthorization(context.Background(), client, ca, core.BrandFeishu, "", nil)
+				flow := DeviceFlow{
+					HTTPClient: client,
+					ClientAuth: ca,
+					Brand:      core.BrandFeishu,
+				}
+				result, err := flow.Authorize(context.Background(), "")
 				if result != nil || !errors.Is(err, tc.cause) || calls != 0 || signer.ensureCalls != 0 {
 					t.Fatalf("result=%v err=%v HTTP calls=%d key creations=%d", result, err, calls, signer.ensureCalls)
 				}
 				problem, typed := errs.ProblemOf(err)
-				if tc.missing {
+				switch {
+				case tc.missing:
 					if !typed || problem.Category != errs.CategoryAuthentication || problem.Subtype != errs.SubtypeSigningKeyMissing || problem.Retryable ||
 						!strings.Contains(problem.Hint, "re-register") || !strings.Contains(problem.Hint, "lark-cli config init --private-key-jwt") ||
 						!strings.Contains(problem.Hint, "in a terminal") || !strings.Contains(problem.Hint, "existing-app") || !strings.Contains(problem.Hint, ca.AppID) || strings.Contains(problem.Hint, "--new") {
 						t.Fatalf("missing key error lacks authentication classification or registration hint: %v", err)
 					}
-				} else if tc.cause == policyErr {
+				case tc.unavailable:
+					if !typed || problem.Category != errs.CategoryAuthentication || problem.Subtype != errs.SubtypeClientAssertionFailed || problem.Retryable ||
+						!strings.Contains(problem.Hint, "outside the sandbox") || strings.Contains(problem.Hint, "re-register") {
+						t.Fatalf("unavailable key error = %+v, want authentication/client_assertion_failed with sandbox hint", problem)
+					}
+				case tc.cause == policyErr:
 					if !typed || problem.Category != errs.CategoryPolicy || problem.Subtype != errs.SubtypeAccessDenied || problem.Hint != "" {
 						t.Fatalf("typed policy error changed: %v", err)
 					}
-				} else if typed {
+				case typed:
 					t.Fatalf("non-missing error reclassified: %v", err)
 				}
 			})

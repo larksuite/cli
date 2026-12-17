@@ -13,28 +13,19 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gofrs/flock"
 	"github.com/larksuite/cli/internal/keychain"
 	"github.com/larksuite/cli/internal/keysigner"
 	"github.com/larksuite/cli/internal/vfs"
 )
 
 // AcquireUnlockLock serializes initialization at the domain's resolved secret scope.
-func AcquireUnlockLock(ctx context.Context, lockDirectory string) (*flock.Flock, error) {
+func AcquireUnlockLock(ctx context.Context, lockDirectory string) (*FileLock, error) {
 	if err := vfs.MkdirAll(lockDirectory, 0700); err != nil {
 		return nil, err
 	}
-	lock := flock.New(filepath.Join(lockDirectory, "unlock.lock"))
 	lockCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	locked, err := lock.TryLockContext(lockCtx, 10*time.Millisecond)
-	if err != nil {
-		return nil, err
-	}
-	if !locked {
-		return nil, lockCtx.Err()
-	}
-	return lock, nil
+	return acquireFileLock(lockCtx, filepath.Join(lockDirectory, "unlock.lock"), 10*time.Millisecond)
 }
 
 // SecretPolicy specifies the domain's unlock account and recovery error.

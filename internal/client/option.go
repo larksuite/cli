@@ -4,8 +4,17 @@
 package client
 
 import (
+	"context"
 	"net/http"
 	"time"
+
+	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
+
+	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/credential"
+	"github.com/larksuite/cli/internal/dpop"
+	"github.com/larksuite/cli/internal/transport"
 )
 
 // Option configures API request behavior for DoStream (and future DoSDKRequest).
@@ -52,4 +61,47 @@ func buildConfig(opts []Option) requestConfig {
 		o(&cfg)
 	}
 	return cfg
+}
+
+// WebSocketAuth belongs to one SDK client. Its serialized bootstrap requests
+// need the binding paired with the token returned by RetrieveToken.
+type WebSocketAuth struct {
+	Config     *core.CliConfig
+	Credential *credential.CredentialProvider
+	Err        error
+	token      *credential.TokenResult
+}
+
+func (a *WebSocketAuth) Configure(cli *larkws.Client) {
+	if a.Config.AuthMethod != core.AuthMethodPrivateKeyJWTLocalKeyPair && credential.HasRealAppSecret(a.Config.AppSecret) {
+		larkws.WithHttpClient(transport.SDKBootstrapHTTPClient())(cli)
+		return
+	}
+	larkws.WithTenantAccessTokenProvider(a)(cli)
+	larkws.WithHttpClient(a)(cli)
+}
+
+func (a *WebSocketAuth) RetrieveToken(ctx context.Context) (string, error) {
+	api := APIClient{Config: a.Config, Credential: a.Credential}
+	a.token, a.Err = api.resolveAccessToken(ctx, core.AsBot)
+	if a.Err != nil {
+		// Only ClientError stops SDK retries. Callers retain the typed cause in Err.
+		return "", larkws.NewClientError(http.StatusUnauthorized, "tenant access token unavailable")
+	}
+	return a.token.Token, nil
+}
+
+func (a *WebSocketAuth) Do(req *http.Request) (*http.Response, error) {
+	token := a.token
+	a.token = nil
+	endpoint := core.ResolveOpenBaseURL(a.Config.Brand) + larkws.GenEndpointByTenantAccessTokenUri
+	if req.URL.String() != endpoint || token == nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		a.Err = errs.NewInternalError(errs.SubtypeSDKError, "unexpected WebSocket tenant token request")
+		return nil, larkws.NewClientError(http.StatusBadRequest, a.Err.Error())
+	}
+	ctx := core.WithCredentialSource(req.Context(), token.Source)
+	return transport.SDKBootstrapHTTPClient().Do(req.WithContext(dpop.WithBinding(ctx, token.DPoP)))
 }

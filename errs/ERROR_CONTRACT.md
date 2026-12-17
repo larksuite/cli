@@ -127,9 +127,91 @@ key was lost locally. The CLI stops private-key JWT authentication and includes
 instructions in `hint` to re-register the signing key for the existing app via
 interactive config init; it does not create a new app, fall back to
 `client_secret`, or recreate the key during authentication. This is distinct from
-`dpop_key_missing`, which concerns the key bound to a DPoP token. Locked,
-unavailable, or corrupt signers retain their
-existing errors rather than being treated as lost keys.
+`dpop_key_missing`, which concerns the key bound to a DPoP token. During token
+authentication, locked or unavailable signers and permission failures opening
+the software key or `unlock.lock` return `authentication/client_assertion_failed`.
+The error preserves the cause and provides access guidance. Terminal discovery
+omits this guidance from its fallback reason. Corrupt signers retain their existing errors.
+
+Device authorization sends only the ASI from a Helper pair. A token grant uses
+the ASI and DPoP proof from the same Helper response. An incompatible provider selection returns `config/invalid_config`
+before the OAuth request. Failure to prepare the pair returns
+`authentication/client_assertion_failed` and preserves the underlying cause.
+
+Each Helper proof request is preceded by a valid `running` heartbeat over its local IPC HTTP `/rpc` endpoint.
+If the first proof connection fails to open after a successful heartbeat, the Helper is locally unavailable. A failed retry connection after a Helper operation has already reached IPC does not trigger a provider switch.
+Once `heartbeat` confirms local IPC reachability, any Helper operation failure where IPC dialing succeeded is retried once within the single request timeout budget. If the retry also fails, the CLI reports Helper business errors (preserving optional `code`, `stage`, `reason`, `message`, and `retryable` fields without rejecting partial error objects), malformed replies, and transport failures immediately; `retryable: true` from a Helper business error is surfaced on the CLI's typed error.
+When a local enterprise proof provider is unavailable before the grant is sent (such as an unreachable Helper IPC endpoint, a missing platform endpoint, or an unavailable device certificate), the CLI moves to the next configured enterprise candidate in Terminal priority order.
+If an alternate enterprise provider succeeds, the CLI writes one warning to stderr identifying the unavailable provider and the selected provider.
+When every configured enterprise candidate is unavailable locally, the CLI warns and tries ordinary application authentication once on first setup and subsequent calls.
+When Terminal discovery fails for any reason (except caller cancellation), the CLI warns and continues once with ordinary application authentication during `config init`, `auth login` including `--device-code` resumption, tenant token issuance, UAT refresh, and OpenAPI challenge recovery.
+If either fallback fails with a `policy` error, the CLI preserves the upstream policy fields and appends the local provider or Terminal lookup failure reason to `hint`. This reason also accompanies a later `21001`, `21002`, or `99991684` rejection during device login polling, the subsequent `user_info` check, or the setup probe.
+
+`config init` saves the profile before Terminal discovery, token acquisition, and the resource probe. A timeout, transport failure, transient server failure, or local software key permission failure during verification produces a warning on stderr and exits successfully. Other classified token errors (including HTTP 429) and explicit policy rejections keep their structured error and exit code. The saved profile is retained in either case.
+
+`auth status --verify` and online `doctor` share the same identity checks. For local credentials they use normal TAT acquisition and UAT refresh. An OpenAPI `21002` or `99991684` challenge allows one recovery attempt for the same identity.
+
+Daily user API calls with a valid stored UAT restore its persisted binding
+directly without querying Terminal. The CLI queries Terminal for user tokens
+when verifying a local user identity online, refreshing a token, reissuing after an OpenAPI
+`21002` or `99991684` challenge, or restoring an enterprise token whose stored record
+lacks binding parameters. When a consulted Terminal policy requires a new grant
+or lists a higher-priority enterprise candidate ahead of a refreshable stored
+UAT (such as `[auth-helper, device-cert]` for a `device-cert` UAT, or upgrading
+an existing Bearer UAT), the CLI tries the higher-priority candidate first and,
+if unavailable, falls back to the next allowed enterprise candidate (preserving
+a still-valid `device-cert` UAT without rotating it when `auth-helper` is
+unreachable); when all enterprise candidates are unavailable locally, it warns
+and falls back once to ordinary authentication, and a mandatory binding change
+without a refresh token requires user authorization.
+
+When the CLI confirms that both the access token and refresh token have expired, it removes that grant and returns `authentication/token_missing` with the `need_user_authorization` marker even if Terminal changed providers. A stale DPoP clock alone cannot justify removing the grant.
+
+When a selected Helper is unreachable or a device certificate is locally
+unavailable during OpenAPI resource signing, the CLI warns on stderr before
+each request it forwards without a DPoP proof. The warning includes the
+provider, cause and recovery guidance. The request retains its `DPoP`
+authorization scheme. The warning alone does not indicate whether the
+operation succeeded. Check the command result before retrying.
+
+During token
+issuance, UAT refresh, or reissuance after an OpenAPI challenge, an unreachable Helper before the
+grant is sent falls back through the Terminal candidate order to `device-cert`
+or ordinary application authentication. A Token Endpoint `21001` stops the flow
+and preserves the server's code and guidance.
+
+A device certificate that cannot be found or used returns
+`authentication/dpop_key_missing` with certificate guidance and lets the next enterprise
+candidate be tried.
+
+A pending device login and a Helper-bound UAT record the selected Helper IPC
+endpoint (plus Helper timeouts on the UAT), and a device-certificate UAT
+records one issuer CN / SAN selector. That selector can match multiple local
+certificates. Without a Terminal lookup, the CLI restores the binding from
+these recorded parameters. When consulted, Terminal supplies the current Helper
+timeouts or certificate selector. A Helper-bound login or UAT requires a
+candidate matching that exact endpoint
+(Unix socket paths match byte-for-byte; Windows named pipes match
+case-insensitively); an empty or missing endpoint fails closed with
+`authentication/dpop_proof_failed` and never falls back to the first configured
+Helper for the platform.
+
+OpenAPI code `21000` maps to `policy/challenge_required` and `21001` maps
+to `policy/access_denied`. Service code `21002` and gateway code `99991684`
+share the same recovery rules. The CLI preserves the original code, server
+guidance, and any explicit `challenge_required` or `access_denied` subtype.
+A missing or unrecognized subtype defaults to `challenge_required`. The challenge
+URL is optional for either subtype.
+
+For either code and subtype, the CLI can reissue a local grant for the same
+identity and retry the resource request once. If the retry returns either code,
+the CLI reports that second error even if the code changed. An externally
+supplied token or a streaming request body that cannot be read again returns
+the first policy error.
+
+`authentication/device_cert_unavailable` means the CLI could not restore a
+device-certificate binding because its issuer CN or SAN selection policy is
+missing or invalid.
 
 Client Assertion public-key rejections use the following classifications in
 registration and the shared API classifier (also used by tenant-token requests).

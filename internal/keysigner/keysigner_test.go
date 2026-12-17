@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewSignerSelectsOnlyRequestedBackend(t *testing.T) {
@@ -594,5 +595,15 @@ func assertCleared(t *testing.T, value []byte) {
 	t.Helper()
 	if !bytes.Equal(value, make([]byte, len(value))) {
 		t.Fatal("sensitive buffer was retained")
+	}
+}
+
+func TestNewestDeviceCertificate(t *testing.T) {
+	now := time.Now()
+	old := &x509.Certificate{NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
+	newest := &x509.Certificate{NotBefore: now, NotAfter: now.Add(time.Minute), KeyUsage: x509.KeyUsageKeyEncipherment}
+	tied := &x509.Certificate{NotBefore: now, NotAfter: old.NotAfter}
+	if got := newestDeviceCertificate([]*x509.Certificate{old, newest, tied}); got != newest {
+		t.Fatal("expected the first leaf with the latest NotBefore regardless of key usage or expiry")
 	}
 }

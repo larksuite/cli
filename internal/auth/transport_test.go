@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/errclass"
 )
 
 // TestTryHandleMCPResponse_RecognisesDataCode pins the parser's primary path:
@@ -117,7 +118,7 @@ func TestTryHandleOAPIResponse_TokenPolicyWithoutData(t *testing.T) {
 	t.Parallel()
 
 	const message = "TAT issuance denied by policy"
-	got := (&SecurityPolicyTransport{}).tryHandleOAPIResponse(map[string]interface{}{
+	got := errclass.BuildPolicyError(map[string]interface{}{
 		"code":                21001,
 		"msg":                 message,
 		"tenant_access_token": "t-issued-but-denied",

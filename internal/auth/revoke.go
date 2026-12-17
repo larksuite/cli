@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/core"
 )
 
@@ -22,12 +23,8 @@ func RevokeToken(ctx context.Context, httpClient *http.Client, ca ClientAuth, br
 
 	form := url.Values{}
 	form.Set("client_id", ca.AppID)
-	usedAssertion, err := ca.ApplyClientAssertion(ctx, form, core.ClientAssertionAudience(brand))
-	if err != nil {
+	if _, err := ca.ApplyTokenAuth(ctx, form, core.ClientAssertionAudience(brand), extcred.TokenTypeUAT, nil); err != nil {
 		return err
-	}
-	if !usedAssertion {
-		form.Set("client_secret", ca.AppSecret)
 	}
 	form.Set("token", token)
 	if tokenTypeHint != "" {

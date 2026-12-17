@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/client"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/event"
@@ -47,10 +48,9 @@ func NewCmdBus(f *cmdutil.Factory, snap *catalog.Snapshot) *cobra.Command {
 
 			tr := transport.New()
 			ingress := &websocket.FeishuSource{
-				AppID:     cfg.AppID,
-				AppSecret: cfg.AppSecret,
-				Domain:    domain,
-				Logger:    logger,
+				Auth:   client.WebSocketAuth{Config: cfg, Credential: f.Credential},
+				Domain: domain,
+				Logger: logger,
 			}
 			b := bus.NewBus(cfg.AppID, cfg.AppSecret, domain, tr, logger, snap, ingress)
 

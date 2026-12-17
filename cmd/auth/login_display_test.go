@@ -85,8 +85,8 @@ func TestAuthLoginRun_DeviceCodeUsesCachedRequestedScopes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no-wait authLoginRun() error = %v", err)
 	}
-	if got, err := loadLoginRequestedScope("device-code"); err != nil || got != "im:message:send" {
-		t.Fatalf("loadLoginRequestedScope() = (%q, %v), want requested scope", got, err)
+	if got, err := loadLoginScopeCache("device-code"); err != nil || got.RequestedScope != "im:message:send" {
+		t.Fatalf("loadLoginScopeCache() = (%q, %v), want requested scope", got, err)
 	}
 
 	stdout.Reset()
@@ -114,8 +114,8 @@ func TestAuthLoginRun_DeviceCodeUsesCachedRequestedScopes(t *testing.T) {
 			t.Fatalf("stderr should not contain %q, got:\n%s", unwanted, got)
 		}
 	}
-	if got, err := loadLoginRequestedScope("device-code"); err != nil || got != "" {
-		t.Fatalf("loadLoginRequestedScope() after cleanup = (%q, %v), want empty", got, err)
+	if got, err := loadLoginScopeCache("device-code"); err != nil || got.RequestedScope != "" {
+		t.Fatalf("loadLoginScopeCache() after cleanup = (%q, %v), want empty", got, err)
 	}
 }
 
