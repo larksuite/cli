@@ -246,7 +246,7 @@ func refreshWithLock(ctx context.Context, httpClient *http.Client, opts *UATCall
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		freshStored, _, err := readStoredToken(opts.AppId, opts.UserOpenId)
+		freshStored, _, err := readStoredToken(opts.AppId, opts.UserOpenId, accountKeyV2(opts.AppId, opts.UserOpenId))
 		if err != nil {
 			return err
 		}

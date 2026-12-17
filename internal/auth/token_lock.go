@@ -79,7 +79,7 @@ func WithTATIssuanceLock(ctx context.Context, appID string, fn func() error) err
 
 // withTokenStorageLock runs fn while holding both the process-local and
 // cross-process locks for one account. The lock is not reentrant: fn must not
-// call SetStoredToken, RemoveStoredToken, refreshWithLock, or any
+// call GetStoredToken, SetStoredToken, RemoveStoredToken, refreshWithLock, or any
 // other path that reacquires the same account lock. Inside fn, use
 // readStoredToken, writeStoredToken, deleteStoredToken,
 // compareAndSwapStoredToken, or compareAndDeleteStoredToken.

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -67,6 +68,9 @@ func TestGetStoredTokenDistinguishesMissingFromCorrupt(t *testing.T) {
 	stored, err := GetStoredToken(appID, userOpenID)
 	if err != nil || stored != nil {
 		t.Fatalf("missing token = (%#v, %v), want (nil, nil)", stored, err)
+	}
+	if _, err := vfs.Stat(tokenStorageLockPath(appID, userOpenID)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing token should not create a lock file: %v", err)
 	}
 
 	malformed := `{"accessToken":"` + secret + `",`
@@ -135,6 +139,12 @@ func TestGetStoredTokenRejectsSemanticallyCorruptJSON(t *testing.T) {
 			if !strings.Contains(storageErr.Hint, "auth login") {
 				t.Fatalf("GetStoredToken() hint = %q, want re-authorization guidance", storageErr.Hint)
 			}
+			if raw, err := keychain.Get(keychain.LarkCliService, account); err != nil || raw != tc.data {
+				t.Fatalf("invalid legacy entry changed: %v", err)
+			}
+			if raw, err := keychain.Get(keychain.LarkCliService, accountKeyV2(appID, userOpenID)); err != nil || raw != "" {
+				t.Fatalf("invalid legacy entry migrated: %v", err)
+			}
 		})
 	}
 }
@@ -182,9 +192,6 @@ func TestStoredTokenGenerationGuard(t *testing.T) {
 	legacy.AccessToken, legacy.RefreshToken = "legacy-access", "legacy-refresh"
 	legacy.TokenType = StoredTokenTypeBearer
 	seedLegacyToken(t, &legacy)
-	if err := SetStoredToken(generation0); err != nil {
-		t.Fatalf("SetStoredToken(generation 0) error = %v", err)
-	}
 	withLock := func(fn func() error) {
 		t.Helper()
 		if err := withTokenStorageLock(generation0.AppId, generation0.UserOpenId, fn); err != nil {
@@ -192,6 +199,17 @@ func TestStoredTokenGenerationGuard(t *testing.T) {
 		}
 	}
 
+	// A stale refresh must not pick up an independent login from an older CLI.
+	withLock(func() error {
+		current, swapped, err := compareAndSwapStoredToken(generation0.AppId, generation0.UserOpenId, generation0, &generation1)
+		if swapped || current != nil {
+			t.Fatal("v2 refresh picked up a legacy session")
+		}
+		return err
+	})
+	if err := SetStoredToken(generation0); err != nil {
+		t.Fatalf("SetStoredToken(generation 0) error = %v", err)
+	}
 	withLock(func() error {
 		current, swapped, err := compareAndSwapStoredToken(
 			generation0.AppId, generation0.UserOpenId, generation0, &generation1,
@@ -201,7 +219,7 @@ func TestStoredTokenGenerationGuard(t *testing.T) {
 		}
 		return err
 	})
-	if got, err := readStoredTokenAt(legacy.AppId, legacy.UserOpenId, accountKey(legacy.AppId, legacy.UserOpenId)); err != nil || !reflect.DeepEqual(got, &legacy) {
+	if got, _, err := readStoredToken(legacy.AppId, legacy.UserOpenId, accountKey(legacy.AppId, legacy.UserOpenId)); err != nil || !reflect.DeepEqual(got, &legacy) {
 		t.Fatalf("v2 refresh changed the legacy entry: %v", err)
 	}
 	if err := SetStoredToken(&generation2); err != nil {
@@ -377,6 +395,18 @@ func seedLegacyToken(t *testing.T, token *StoredUAToken) {
 	}
 }
 
+func requireMigratedToken(t *testing.T, token *StoredUAToken) *StoredUAToken {
+	t.Helper()
+	if raw, err := keychain.Get(keychain.LarkCliService, accountKey(token.AppId, token.UserOpenId)); err != nil || raw != "" {
+		t.Fatalf("legacy entry was not removed: %v", err)
+	}
+	current, _, err := readStoredToken(token.AppId, token.UserOpenId, accountKeyV2(token.AppId, token.UserOpenId))
+	if err != nil || current == nil {
+		t.Fatalf("missing migrated token: %v", err)
+	}
+	return current
+}
+
 func newPersistedDPoPToken(t *testing.T) (*dpop.KeyStore, *StoredUAToken) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -424,13 +454,14 @@ func TestStoredTokenCompatibility(t *testing.T) {
 			if tokenType == StoredTokenTypeDPoP {
 				_, token = newPersistedDPoPToken(t)
 			}
+			v1 := accountKey(token.AppId, token.UserOpenId)
+			v2 := accountKeyV2(token.AppId, token.UserOpenId)
 			seedLegacyToken(t, token)
-			legacy, err := keychain.Get(keychain.LarkCliService, accountKey(token.AppId, token.UserOpenId))
+			legacy, err := keychain.Get(keychain.LarkCliService, v1)
 			if err != nil {
 				t.Fatal(err)
 			}
 			token.TokenType = tokenType
-			v2 := accountKeyV2(token.AppId, token.UserOpenId)
 			for _, raw := range []string{"", "null"} {
 				if raw != "" {
 					if err := keychain.Set(keychain.LarkCliService, v2, raw); err != nil {
@@ -439,10 +470,17 @@ func TestStoredTokenCompatibility(t *testing.T) {
 				}
 				got, err := GetStoredToken(token.AppId, token.UserOpenId)
 				if err != nil || !reflect.DeepEqual(got, token) {
-					t.Fatalf("legacy fallback = (%+v, %v)", got, err)
+					t.Fatalf("migrated token differs from legacy token: %v", err)
 				}
-				if after, err := keychain.Get(keychain.LarkCliService, v2); err != nil || after != raw {
-					t.Fatalf("reading changed v2: %v", err)
+				if after, err := keychain.Get(keychain.LarkCliService, v2); err != nil || after != legacy {
+					t.Fatalf("v2 did not preserve the legacy record: %v", err)
+				}
+				if after, err := keychain.Get(keychain.LarkCliService, v1); err != nil || after != "" {
+					t.Fatalf("migration retained v1: %v", err)
+				}
+				// Simulate an older CLI writing its own session again.
+				if err := keychain.Set(keychain.LarkCliService, v1, legacy); err != nil {
+					t.Fatal(err)
 				}
 			}
 			token.AccessToken, token.RefreshToken = "v2-access", "v2-refresh"
@@ -452,13 +490,13 @@ func TestStoredTokenCompatibility(t *testing.T) {
 			if got := mustGetStoredToken(t, token.AppId, token.UserOpenId); !reflect.DeepEqual(got, token) {
 				t.Fatal("new v2 login did not take precedence")
 			}
-			if got, err := keychain.Get(keychain.LarkCliService, accountKey(token.AppId, token.UserOpenId)); err != nil || got != legacy {
+			if got, err := keychain.Get(keychain.LarkCliService, v1); err != nil || got != legacy {
 				t.Fatalf("new login changed the legacy entry: %v", err)
 			}
 			if err := RemoveStoredToken(token.AppId, token.UserOpenId); err != nil {
 				t.Fatal(err)
 			}
-			for _, account := range []string{accountKey(token.AppId, token.UserOpenId), v2} {
+			for _, account := range []string{v1, v2} {
 				if raw, err := keychain.Get(keychain.LarkCliService, account); err != nil || raw != "" {
 					t.Fatalf("logout retained a credential or marker: %v", err)
 				}

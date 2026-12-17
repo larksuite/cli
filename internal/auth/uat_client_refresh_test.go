@@ -230,15 +230,12 @@ func TestGetValidAccessTokenRetriesAndStoresSuccessfulRefresh(t *testing.T) {
 	if token == nil || token.AccessToken != "access-new" || calls.Load() != 2 {
 		t.Fatalf("refresh result = (%+v, %d calls), want access-new after one retry", token, calls.Load())
 	}
-	current := mustGetStoredToken(t, stored.AppId, stored.UserOpenId)
+	current := requireMigratedToken(t, stored)
 	if current == nil || current.RefreshToken != "refresh-new" || current.Scope != stored.Scope || current.GrantedAt != stored.GrantedAt {
 		t.Fatalf("stored token = %#v, want refreshed generation with stable metadata", current)
 	}
 	if token.ClientAssertionProvider != "" || current.ClientAssertionProvider != "" {
 		t.Fatal("client-secret refresh retained the previous grant's assertion signer")
-	}
-	if raw, err := keychain.Get(keychain.LarkCliService, accountKeyV2(stored.AppId, stored.UserOpenId)); err != nil || raw != "" {
-		t.Fatalf("legacy Bearer refresh wrote v2: %v", err)
 	}
 	if got := errOut.String(); !strings.Contains(got, "Some requested scopes were silently trimmed") {
 		t.Fatalf("stderr = %q, want status_message", got)
@@ -304,9 +301,7 @@ func TestRefreshDPoPTokenRecoversClockAndKeepsBinding(t *testing.T) {
 	var proofs []string
 	serverTime := now.Add(2 * time.Minute).UTC()
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if raw, err := keychain.Get(keychain.LarkCliService, accountKeyV2(stored.AppId, stored.UserOpenId)); err != nil || raw != "" {
-			t.Fatalf("legacy DPoP clock synchronization wrote v2: %v", err)
-		}
+		requireMigratedToken(t, stored)
 		switch req.URL.Path {
 		case dpop.HeartbeatPath:
 			heartbeatCalls++
@@ -341,13 +336,10 @@ func TestRefreshDPoPTokenRecoversClockAndKeepsBinding(t *testing.T) {
 	if heartbeatCalls != 1 || tokenCalls != 2 || len(proofs) != 2 || proofs[0] == proofs[1] {
 		t.Fatalf("requests = heartbeat:%d token:%d proofs:%d", heartbeatCalls, tokenCalls, len(proofs))
 	}
-	current := mustGetStoredToken(t, stored.AppId, stored.UserOpenId)
+	current := requireMigratedToken(t, stored)
 	if current == nil || current.TokenType != StoredTokenTypeDPoP || current.DPoPKeyID != key.ID() ||
 		current.DPoPJKT != jkt || current.RefreshToken != "refresh-new" || current.ClockSyncedAtMs == 0 {
 		t.Fatalf("stored refreshed binding = %#v", current)
-	}
-	if raw, err := keychain.Get(keychain.LarkCliService, accountKeyV2(stored.AppId, stored.UserOpenId)); err != nil || raw != "" {
-		t.Fatalf("legacy DPoP refresh wrote v2: %v", err)
 	}
 
 	otherKey, err := store.Ensure(context.Background(), "other-user-key")
@@ -666,7 +658,7 @@ func TestRefreshDoesNotOverwriteNewerGeneration(t *testing.T) {
 						// Simulate another process deleting the Bearer entry during refresh.
 						return keychain.Remove(keychain.LarkCliService, accountKeyV2(stored.AppId, stored.UserOpenId))
 					}
-					return writeStoredToken(stored.AppId, stored.UserOpenId, accountKeyV2(stored.AppId, stored.UserOpenId), &newGeneration)
+					return writeStoredToken(stored.AppId, stored.UserOpenId, &newGeneration)
 				},
 			}}, &calls)
 
@@ -1075,7 +1067,7 @@ func TestDPoPUATClockSyncTTL(t *testing.T) {
 			t.Fatalf("GetValidAccessToken() = (%+v, %v)", result, err)
 		}
 	}
-	current := mustGetStoredToken(t, stored.AppId, stored.UserOpenId)
+	current := requireMigratedToken(t, stored)
 	if calls != 1 || current.ClockSyncedAtMs < now.UnixMilli() || current.ClockOffsetMs < 58_000 || current.ClockOffsetMs > 61_000 {
 		t.Fatalf("clock was not calibrated once and reused: calls=%d token=%+v", calls, current)
 	}
@@ -1083,9 +1075,6 @@ func TestDPoPUATClockSyncTTL(t *testing.T) {
 	want.ClockOffsetMs, want.ClockSyncedAtMs = current.ClockOffsetMs, current.ClockSyncedAtMs
 	if !reflect.DeepEqual(current, &want) {
 		t.Fatal("calibration changed credentials")
-	}
-	if raw, err := keychain.Get(keychain.LarkCliService, accountKeyV2(stored.AppId, stored.UserOpenId)); err != nil || raw != "" {
-		t.Fatalf("legacy clock synchronization wrote v2: %v", err)
 	}
 }
 

@@ -73,46 +73,67 @@ func MaskToken(token string) string {
 	return "****" + token[len(token)-4:]
 }
 
-// GetStoredToken reads the stored UAT and preserves storage and decode errors.
-func GetStoredToken(appId, userOpenId string) (*StoredUAToken, error) {
-	token, _, err := readStoredToken(appId, userOpenId)
-	return token, err
-}
-
-func readStoredToken(appID, userOpenID string) (*StoredUAToken, string, error) {
-	account := accountKeyV2(appID, userOpenID)
-	token, err := readStoredTokenAt(appID, userOpenID, account)
+// GetStoredToken migrates a legacy UAT on first read if v2 is absent.
+func GetStoredToken(appID, userOpenID string) (*StoredUAToken, error) {
+	v2 := accountKeyV2(appID, userOpenID)
+	token, _, err := readStoredToken(appID, userOpenID, v2)
 	if err != nil || token != nil {
-		return token, account, err
+		return token, err
 	}
-	account = accountKey(appID, userOpenID)
-	token, err = readStoredTokenAt(appID, userOpenID, account)
-	return token, account, err
-}
-
-func readStoredTokenAt(appID, userOpenID, account string) (*StoredUAToken, error) {
-	raw, err := keychain.Get(keychain.LarkCliService, account)
+	v1 := accountKey(appID, userOpenID)
+	legacy, err := keychain.Get(keychain.LarkCliService, v1)
 	if err != nil {
 		return nil, err
 	}
-	if raw == "" {
-		return nil, nil
+	if legacy == "" {
+		// Another process may have moved v1 to v2 between the two reads.
+		token, _, err = readStoredToken(appID, userOpenID, v2)
+		return token, err
+	}
+
+	// Recheck both entries under the account lock before moving the record.
+	err = withTokenStorageLock(appID, userOpenID, func() error {
+		var err error
+		token, _, err = readStoredToken(appID, userOpenID, v2)
+		if err != nil || token != nil {
+			return err
+		}
+		token, legacy, err = readStoredToken(appID, userOpenID, v1)
+		if err != nil || token == nil {
+			return err
+		}
+		if err := keychain.Set(keychain.LarkCliService, v2, legacy); err != nil {
+			return err
+		}
+		return keychain.Remove(keychain.LarkCliService, v1)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return token, nil
+}
+
+// readStoredToken reads one entry and retains the original JSON for migration.
+func readStoredToken(appID, userOpenID, account string) (*StoredUAToken, string, error) {
+	raw, err := keychain.Get(keychain.LarkCliService, account)
+	if err != nil || raw == "" {
+		return nil, "", err
 	}
 	var token *StoredUAToken
 	if err := json.Unmarshal([]byte(raw), &token); err != nil {
-		return nil, withCorruptTokenRecovery(errs.NewInternalError(errs.SubtypeStorage,
+		return nil, "", withCorruptTokenRecovery(errs.NewInternalError(errs.SubtypeStorage,
 			"failed to decode stored token: %v", err).
 			WithCause(errors.Join(ErrStoredTokenCorrupt, err)))
 	}
 	if token != nil || account == accountKey(appID, userOpenID) {
 		if err := validateStoredToken(token, appID, userOpenID); err != nil {
-			return nil, withCorruptTokenRecovery(err)
+			return nil, "", withCorruptTokenRecovery(err)
 		}
 		if token.TokenType == "" {
 			token.TokenType = StoredTokenTypeBearer
 		}
 	}
-	return token, nil
+	return token, raw, nil
 }
 
 // withCorruptTokenRecovery attaches re-authorization guidance to a read-side
@@ -196,13 +217,12 @@ func SetStoredToken(token *StoredUAToken) error {
 			"cannot store a nil token")
 	}
 	return withTokenStorageLock(token.AppId, token.UserOpenId, func() error {
-		return writeStoredToken(token.AppId, token.UserOpenId, accountKeyV2(token.AppId, token.UserOpenId), token)
+		return writeStoredToken(token.AppId, token.UserOpenId, token)
 	})
 }
 
-// writeStoredToken persists token at account. The caller must hold the account's
-// token storage lock.
-func writeStoredToken(appID, userOpenID, account string, token *StoredUAToken) error {
+// writeStoredToken persists token in v2. The caller must hold the account lock.
+func writeStoredToken(appID, userOpenID string, token *StoredUAToken) error {
 	if token == nil {
 		return errs.NewInternalError(errs.SubtypeStorage,
 			"cannot store a nil token")
@@ -211,7 +231,8 @@ func writeStoredToken(appID, userOpenID, account string, token *StoredUAToken) e
 		return err
 	}
 	// A new authorization can replace an unreadable credential at its destination.
-	previous, _ := readStoredTokenAt(appID, userOpenID, account)
+	account := accountKeyV2(appID, userOpenID)
+	previous, _, _ := readStoredToken(appID, userOpenID, account)
 	data, err := json.Marshal(token)
 	if err != nil {
 		return errs.NewInternalError(errs.SubtypeStorage, "failed to encode stored token").WithCause(err)
@@ -256,8 +277,8 @@ func RemoveStoredToken(appId, userOpenId string) error {
 
 // deleteStoredToken clears both entries. The caller must hold the account lock.
 func deleteStoredToken(appID, userOpenID string) error {
-	current, _ := readStoredTokenAt(appID, userOpenID, accountKeyV2(appID, userOpenID))
-	legacy, _ := readStoredTokenAt(appID, userOpenID, accountKey(appID, userOpenID))
+	current, _, _ := readStoredToken(appID, userOpenID, accountKeyV2(appID, userOpenID))
+	legacy, _, _ := readStoredToken(appID, userOpenID, accountKey(appID, userOpenID))
 	// Remove the fallback first so a partial failure cannot revive it through v2.
 	if err := keychain.Remove(keychain.LarkCliService, accountKey(appID, userOpenID)); err != nil {
 		return err
@@ -358,7 +379,7 @@ func (token *StoredUAToken) syncDeviceCertSelector(ctx context.Context, binding 
 		return nil
 	}
 	return withTokenStorageLockContext(ctx, token.AppId, token.UserOpenId, func() error {
-		current, account, err := readStoredToken(token.AppId, token.UserOpenId)
+		current, _, err := readStoredToken(token.AppId, token.UserOpenId, accountKeyV2(token.AppId, token.UserOpenId))
 		if err != nil {
 			return err
 		}
@@ -369,7 +390,7 @@ func (token *StoredUAToken) syncDeviceCertSelector(ctx context.Context, binding 
 			}
 			if sameDeviceCertSelector(current.DeviceCertSelector, token.DeviceCertSelector) {
 				current.DeviceCertSelector = next
-				return writeStoredToken(token.AppId, token.UserOpenId, account, current)
+				return writeStoredToken(token.AppId, token.UserOpenId, current)
 			}
 		}
 		return errs.NewInternalError(errs.SubtypeStorage, "stored token changed during certificate policy update").
@@ -396,7 +417,7 @@ func cleanupStoredTokenKey(token *StoredUAToken) {
 	}
 	// A retained legacy session may still own the key being replaced in v2.
 	for _, account := range []string{accountKeyV2(token.AppId, token.UserOpenId), accountKey(token.AppId, token.UserOpenId)} {
-		current, err := readStoredTokenAt(token.AppId, token.UserOpenId, account)
+		current, _, err := readStoredToken(token.AppId, token.UserOpenId, account)
 		if err != nil {
 			keychain.LogAuthError("dpop", "cleanup-token-key", err)
 			return
@@ -430,7 +451,7 @@ func isSameStoredTokenGeneration(current, expected *StoredUAToken) bool {
 	return current.AccessToken == expected.AccessToken
 }
 
-// compareAndSwapStoredToken replaces expected with updated in the same entry
+// compareAndSwapStoredToken replaces expected with updated in v2
 // when the stored token generation still matches expected. The caller must
 // hold the storage lock for appID and userOpenID.
 func compareAndSwapStoredToken(appID, userOpenID string, expected, updated *StoredUAToken) (*StoredUAToken, bool, error) {
@@ -444,14 +465,14 @@ func compareAndSwapStoredToken(appID, userOpenID string, expected, updated *Stor
 			"cannot compare and swap stored tokens for different accounts")
 	}
 
-	current, account, err := readStoredToken(appID, userOpenID)
+	current, _, err := readStoredToken(appID, userOpenID, accountKeyV2(appID, userOpenID))
 	if err != nil {
 		return nil, false, err
 	}
 	if !isSameStoredTokenGeneration(current, expected) {
 		return current, false, nil
 	}
-	if err := writeStoredToken(appID, userOpenID, account, updated); err != nil {
+	if err := writeStoredToken(appID, userOpenID, updated); err != nil {
 		return current, false, err
 	}
 	return updated, true, nil
@@ -470,7 +491,7 @@ func compareAndDeleteStoredToken(appID, userOpenID string, expected *StoredUATok
 			"cannot compare and delete a stored token for a different account")
 	}
 
-	current, _, err := readStoredToken(appID, userOpenID)
+	current, _, err := readStoredToken(appID, userOpenID, accountKeyV2(appID, userOpenID))
 	if err != nil {
 		return nil, false, err
 	}
