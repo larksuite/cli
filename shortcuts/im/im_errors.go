@@ -71,7 +71,8 @@ const (
 	imExternalChatUserHint = "the target is an external (cross-tenant) chat; sending to external chats with user identity through the API is not supported, whatever scopes are granted, so re-authorizing will not help; send the message from the Lark client instead"
 	imExternalChatBotHint  = "the target is an external (cross-tenant) chat; a bot can operate in external chats only after the app's external sharing capability (对外共享) is enabled in the developer console, and some brands (e.g. Lark international) do not support this operation in external chats at all; adding scopes or re-authorizing will not help"
 
-	imMaybeExternalTargetHint = "the target may be an external (cross-tenant) chat or user, which the API does not allow sending to; re-authorizing will not fix that, so if the required scopes are already granted, send the message from the Lark client instead"
+	imMaybeExternalTargetHint    = "the target may be an external (cross-tenant) chat or user, which the API does not allow sending to; re-authorizing will not fix that, so if the required scopes are already granted, send the message from the Lark client instead"
+	imMaybeExternalTargetBotHint = "the target may be an external (cross-tenant) chat or user; a bot can operate in external chats only after the app's external sharing capability (对外共享) is enabled in the developer console, and cross-tenant one-to-one chats cannot be sent to at all; adding scopes will not fix that"
 )
 
 // explainIMSendError replaces the generic recovery hint on IM send/reply
@@ -106,13 +107,12 @@ func explainIMSendError(rt *common.RuntimeContext, err error, chatID string, use
 			}
 			return recovery.Attach(err, recovery.Join("", recovery.Text(imExternalChatUserHint)))
 		}
-		identity := "user"
-		scopes := userScopes
+		identity, scopes, lead := "user", userScopes, imMaybeExternalTargetHint
 		if bot {
-			identity, scopes = "bot", nil
+			identity, scopes, lead = "bot", nil, imMaybeExternalTargetBotHint
 		}
 		return recovery.Attach(err, recovery.JoinHints("; ",
-			recovery.Join("", recovery.Text(imMaybeExternalTargetHint)),
+			recovery.Join("", recovery.Text(lead)),
 			errclass.PermissionRecovery(scopes, identity, errs.SubtypeUserUnauthorized, ""),
 		))
 	}

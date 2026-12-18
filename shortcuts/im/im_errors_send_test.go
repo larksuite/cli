@@ -4,6 +4,7 @@
 package im
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -75,6 +76,12 @@ func chatResp(external bool) map[string]any {
 
 func runSend(t *testing.T, bot bool, stub *imSendStub, flags map[string]string) error {
 	t.Helper()
+	err, _ := runSendRT(t, bot, stub, flags)
+	return err
+}
+
+func runSendRT(t *testing.T, bot bool, stub *imSendStub, flags map[string]string) (error, *common.RuntimeContext) {
+	t.Helper()
 	var rt *common.RuntimeContext
 	if bot {
 		rt = newBotShortcutRuntime(t, shortcutRoundTripFunc(stub.roundTrip))
@@ -82,7 +89,7 @@ func runSend(t *testing.T, bot bool, stub *imSendStub, flags map[string]string) 
 		rt = newUserShortcutRuntime(t, shortcutRoundTripFunc(stub.roundTrip))
 	}
 	attachShortcutCmd(t, rt, ImMessagesSend, flags)
-	return ImMessagesSend.Execute(context.Background(), rt)
+	return ImMessagesSend.Execute(context.Background(), rt), rt
 }
 
 // present runs err through the root presenter the way the CLI does before
@@ -173,8 +180,11 @@ func TestMessagesSend_230027NotKnownExternal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := &imSendStub{sendResp: resp230027, chatResp: tc.chatResp}
-			err := runSend(t, false, stub, map[string]string{"chat-id": "oc_xxx", "text": "hi"})
+			err, rt := runSendRT(t, false, stub, map[string]string{"chat-id": "oc_xxx", "text": "hi"})
 			requirePermission230027(t, err)
+			if errOut := rt.Factory.IOStreams.ErrOut.(*bytes.Buffer).String(); errOut != "" {
+				t.Fatalf("best-effort lookup must stay silent, stderr = %q", errOut)
+			}
 
 			got := present(t, err, core.AsUser, nil).Hint
 			if !strings.HasPrefix(got, imMaybeExternalTargetHint+"; ") {
@@ -211,8 +221,8 @@ func TestMessagesSend_230027BotNotKnownExternal(t *testing.T) {
 	err := runSend(t, true, stub, map[string]string{"chat-id": "oc_xxx", "text": "hi"})
 	requirePermission230027(t, err)
 	got := present(t, err, core.AsBot, nil).Hint
-	if !strings.HasPrefix(got, imMaybeExternalTargetHint+"; ") || !strings.Contains(got, "bot permissions") {
-		t.Fatalf("hint = %q, want external note plus bot recovery", got)
+	if !strings.HasPrefix(got, imMaybeExternalTargetBotHint+"; ") || !strings.Contains(got, "bot permissions") {
+		t.Fatalf("hint = %q, want bot external note plus bot recovery", got)
 	}
 	if strings.Contains(got, "auth login") {
 		t.Fatalf("bot hint must not suggest user auth login: %q", got)
@@ -232,21 +242,30 @@ func TestMessagesSend_SuccessMakesNoLookup(t *testing.T) {
 func TestMessagesReply_ExternalTargetHints(t *testing.T) {
 	for _, tc := range []struct {
 		name string
+		bot  bool
 		resp map[string]any
 		want func(string) bool
 	}{
-		{"230038", resp230038, func(h string) bool { return h == imCrossTenantP2PHint }},
-		{"230027", resp230027, func(h string) bool { return strings.HasPrefix(h, imMaybeExternalTargetHint+"; ") }},
+		{"230038", false, resp230038, func(h string) bool { return h == imCrossTenantP2PHint }},
+		{"230027 user", false, resp230027, func(h string) bool { return strings.HasPrefix(h, imMaybeExternalTargetHint+"; ") }},
+		{"230027 bot", true, resp230027, func(h string) bool {
+			return strings.HasPrefix(h, imMaybeExternalTargetBotHint+"; ") && !strings.Contains(h, "auth login")
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := &imSendStub{sendResp: tc.resp}
 			rt := newUserShortcutRuntime(t, shortcutRoundTripFunc(stub.roundTrip))
+			identity := core.AsUser
+			if tc.bot {
+				rt = newBotShortcutRuntime(t, shortcutRoundTripFunc(stub.roundTrip))
+				identity = core.AsBot
+			}
 			attachShortcutCmd(t, rt, ImMessagesReply, map[string]string{"message-id": "om_xxx", "text": "hi"})
 			err := ImMessagesReply.Execute(context.Background(), rt)
 			if p, ok := errs.ProblemOf(err); !ok || p.Code != tc.resp["code"] {
 				t.Fatalf("err = %v, want code %v", err, tc.resp["code"])
 			}
-			if got := present(t, err, core.AsUser, nil).Hint; !tc.want(got) {
+			if got := present(t, err, identity, nil).Hint; !tc.want(got) {
 				t.Fatalf("hint = %q", got)
 			}
 			if len(stub.paths) != 1 {
