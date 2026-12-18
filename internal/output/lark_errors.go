@@ -69,6 +69,10 @@ const (
 	// IM resource ownership mismatch.
 	LarkErrOwnershipMismatch = 231205
 
+	// IM send: cross-tenant one-to-one chats cannot be sent to through the
+	// message API ("cross tenant p2p chat operate forbid").
+	LarkErrCrossTenantP2PForbidden = 230038
+
 	// Mail send: account / mailbox-level failures returned by
 	// POST /open-apis/mail/v1/user_mailboxes/:user_mailbox_id/drafts/:draft_id/send.
 	// Mail v1 uses service-scoped 123xxxx codes; keep the full upstream code
