@@ -20,6 +20,8 @@ When using `--as bot`, the message is sent in the app's name, so make sure the a
 
 When using `--as user`, the message is sent as the authorized end user and requires the `im:message.send_as_user` and `im:message` scopes.
 
+**External (cross-tenant) targets:** the API cannot send to a cross-tenant user's one-to-one chat (error `230038`), with any identity or scope. If the target is an external group and the scopes are already granted, error `230027` means the same thing: user identity cannot send there, and a bot needs the app's external sharing capability (对外共享) enabled. Re-authorizing or adding scopes does not fix either case, so do not loop on `auth login`. Ask the user to send the message from the Lark client instead.
+
 ## Choose The Right Content Flag
 
 ### Default Selection Rule For Agents
