@@ -103,7 +103,14 @@ func explainIMSendError(rt *common.RuntimeContext, err error, chatID string, use
 		bot := rt.IsBot()
 		if chatID != "" && imChatIsExternal(rt, chatID) {
 			if bot {
-				return recovery.Attach(err, recovery.Join("", recovery.Text(imExternalChatBotHint)))
+				// External is confirmed, but a bot's 230027 can still stem from
+				// missing bot permissions, the app not being installed/available
+				// to the tenant, or no access to the resource, so keep that
+				// recovery alongside the external-sharing (对外共享) lead.
+				return recovery.Attach(err, recovery.JoinHints("; ",
+					recovery.Join("", recovery.Text(imExternalChatBotHint)),
+					errclass.PermissionRecovery(nil, "bot", errs.SubtypeUserUnauthorized, ""),
+				))
 			}
 			return recovery.Attach(err, recovery.Join("", recovery.Text(imExternalChatUserHint)))
 		}

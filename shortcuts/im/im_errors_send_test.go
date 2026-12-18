@@ -143,20 +143,27 @@ func TestMessagesSend_CrossTenantP2P230038(t *testing.T) {
 
 func TestMessagesSend_230027ExternalChat(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		bot      bool
-		identity core.Identity
-		want     string
+		name         string
+		bot          bool
+		identity     core.Identity
+		want         string
+		wantRecovery bool
 	}{
-		{"user", false, core.AsUser, imExternalChatUserHint},
-		{"bot", true, core.AsBot, imExternalChatBotHint},
+		{"user", false, core.AsUser, imExternalChatUserHint, false},
+		{"bot", true, core.AsBot, imExternalChatBotHint, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := &imSendStub{sendResp: resp230027, chatResp: chatResp(true)}
 			err := runSend(t, tc.bot, stub, map[string]string{"chat-id": "oc_xxx", "text": "hi"})
 			requirePermission230027(t, err)
 			got := present(t, err, tc.identity, nil).Hint
-			if got != tc.want {
+			if tc.wantRecovery {
+				// External is confirmed, but the bot recovery (permissions /
+				// install / resource access) must stay available after the lead.
+				if !strings.HasPrefix(got, tc.want+"; ") || !strings.Contains(got, "bot permissions") {
+					t.Fatalf("hint = %q, want external bot note plus bot recovery", got)
+				}
+			} else if got != tc.want {
 				t.Fatalf("hint = %q, want %q", got, tc.want)
 			}
 			if strings.Contains(got, "auth login") {
