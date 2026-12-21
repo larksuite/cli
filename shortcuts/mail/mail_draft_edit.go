@@ -108,10 +108,11 @@ var MailDraftEdit = common.Shortcut{
 		// Pre-process ops that need snapshot context: resolve signature using
 		// the draft's From address, and build ICS for set_calendar using the
 		// draft's From/To/Cc so organizer and attendee addresses are correct.
-		var draftFromEmail string
+		var draftFrom Mailbox
 		if len(snapshot.From) > 0 {
-			draftFromEmail = snapshot.From[0].Address
+			draftFrom = Mailbox{Name: snapshot.From[0].Name, Email: snapshot.From[0].Address}
 		}
+		draftFromEmail := draftFrom.Email
 		if err := requireSenderForRequestReceipt(runtime, draftFromEmail); err != nil {
 			return err
 		}
@@ -134,7 +135,7 @@ var MailDraftEdit = common.Shortcut{
 		for i := range patch.Ops {
 			switch patch.Ops[i].Op {
 			case "insert_signature":
-				sigResult, sigErr := resolveSignature(ctx, runtime, mailboxID, patch.Ops[i].SignatureID, draftFromEmail, true, true)
+				sigResult, sigErr := resolveSignature(ctx, runtime, mailboxID, patch.Ops[i].SignatureID, draftFrom, true, true)
 				if sigErr != nil {
 					return sigErr
 				}

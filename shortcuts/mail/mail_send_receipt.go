@@ -86,26 +86,23 @@ var MailSendReceipt = common.Shortcut{
 	Flags: []common.Flag{
 		{Name: "message-id", Desc: "Required. Message ID of the incoming mail that requested a read receipt.", Required: true},
 		{Name: "mailbox", Desc: "Mailbox email address that owns the receipt reply (default: me)."},
-		{Name: "from", Desc: "Sender email address for the From header. Defaults to the mailbox's primary address."},
+		{Name: "from", Desc: "Sender email address for the From header. Display-name format (e.g. 'Alice <alice@example.com>') is supported; when omitted or bare, the display name is resolved from the mailbox's send_as settings. Defaults to the mailbox's primary address."},
 	},
 	DryRun: func(ctx context.Context, runtime *common.RuntimeContext) *common.DryRunAPI {
 		messageID := runtime.Str("message-id")
 		mailboxID := resolveComposeMailboxID(runtime)
-		return common.NewDryRunAPI().
+		api := common.NewDryRunAPI().
 			Desc("Send read receipt: fetch the original message → verify the READ_RECEIPT_REQUEST label is present → build a reply with subject \"已读回执：<original>\" (zh) or \"Read receipt: <original>\" (en) picked by CJK detection on the original subject, In-Reply-To / References threading, and X-Lark-Read-Receipt-Mail: 1 → create draft and send. The backend extracts the private header, sets BodyExtra.IsReadReceiptMail, and DraftSend applies the READ_RECEIPT_SENT label to the outgoing message.").
 			GET(mailboxPath(mailboxID, "messages", messageID)).
-			Params(map[string]interface{}{"format": messageGetFormat(false)}).
-			GET(mailboxPath(mailboxID, "profile")).
+			Params(map[string]interface{}{"format": messageGetFormat(false)})
+		return appendComposeSenderDryRunSteps(api, runtime, mailboxID).
 			POST(mailboxPath(mailboxID, "drafts")).
 			Body(map[string]interface{}{"raw": "<base64url-EML>"}).
 			POST(mailboxPath(mailboxID, "drafts", "<draft_id>", "send"))
 	},
-	// No Validate: +send-receipt takes no user-provided content (subject /
-	// body / recipients are all derived from the original message). The
-	// :send scope is declared in static Scopes above and pre-checked by
-	// runner.checkShortcutScopes before Execute runs, so dynamic scope
-	// validation here would be redundant. Mirrors +send, which also keeps
-	// :send in static Scopes and skips validateConfirmSendScope.
+	Validate: func(ctx context.Context, runtime *common.RuntimeContext) error {
+		return validateComposeFromFlag(runtime)
+	},
 	Execute: func(ctx context.Context, runtime *common.RuntimeContext) error {
 		messageID := runtime.Str("message-id")
 
@@ -130,7 +127,8 @@ var MailSendReceipt = common.Shortcut{
 			return mailFailedPreconditionError("original message %s has no sender address; cannot address receipt", messageID)
 		}
 
-		senderEmail := resolveComposeSenderEmail(runtime)
+		sender := resolveComposeSender(runtime, mailboxID)
+		senderEmail := sender.Email
 		if senderEmail == "" {
 			return mailValidationParamError("--from", "unable to determine sender email; please specify --from explicitly")
 		}
@@ -142,7 +140,7 @@ var MailSendReceipt = common.Shortcut{
 
 		bld := emlbuilder.New().WithFileIO(runtime.FileIO()).
 			Subject(buildReceiptSubject(origSubject)).
-			From("", senderEmail).
+			From(sender.Name, senderEmail).
 			To("", origFromEmail).
 			TextBody([]byte(textBody)).
 			HTMLBody([]byte(htmlBody)).

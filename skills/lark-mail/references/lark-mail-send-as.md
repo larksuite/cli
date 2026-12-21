@@ -7,7 +7,7 @@
 ## 参数含义
 
 - `--mailbox` 指定邮件归属邮箱（如 `shared@example.com` 或 `me`），可通过 `accessible_mailboxes` 查询可用值。
-- `--from` 指定 EML From 头里的发件人地址（别名、邮件组等），可通过 `send_as` 查询可用值。
+- `--from` 指定 EML From 头里的发件人地址（别名、邮件组等），支持 `Display Name <email@example.com>` 显示名格式；未传显示名时自动从 `send_as` 返回的 `name` 补全，可通过 `send_as` 查询可用值。
 - 不使用公共邮箱或别名时无需指定 `--mailbox`，行为与默认发信一致。
 
 ## 查询可用邮箱和发信地址

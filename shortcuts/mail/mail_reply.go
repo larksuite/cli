@@ -28,7 +28,7 @@ var MailReply = common.Shortcut{
 		{Name: "message-id", Desc: "Required. Message ID to reply to", Required: true},
 		{Name: "body", Desc: "Reply body. Prefer HTML for rich formatting; plain text is also supported. Body type is auto-detected from the reply body and the original message. Use --plain-text to force plain-text mode. Mutually exclusive with --body-file. Required unless --template-id supplies a non-empty body."},
 		bodyFileFlag,
-		{Name: "from", Desc: "Sender email address for the From header. When using an alias (send_as) address, set this to the alias and use --mailbox for the owning mailbox. Defaults to the mailbox's primary address."},
+		{Name: "from", Desc: "Sender email address for the From header. Display-name format (e.g. 'Alice <alice@example.com>') is supported; when omitted or bare, the display name is resolved from the mailbox's send_as settings. When using an alias (send_as) address, set this to the alias and use --mailbox for the owning mailbox. Defaults to the mailbox's primary address."},
 		{Name: "mailbox", Desc: "Mailbox email address that owns the draft (default: falls back to --from, then me). Use this when the sender (--from) differs from the mailbox, e.g. sending via an alias or send_as address."},
 		{Name: "to", Type: "string_array", Desc: "Additional To address. Repeat --to once per recipient; quote each value; appended to the original sender's address."},
 		{Name: "cc", Type: "string_array", Desc: "Additional CC email address. Repeat --cc once per recipient; quote each value."},
@@ -59,8 +59,7 @@ var MailReply = common.Shortcut{
 			api = api.GET(templateMailboxPath(mailboxID, tid)).
 				Desc("Fetch template to merge with reply-derived recipients / body.")
 		}
-		api = api.GET(mailboxPath(mailboxID, "messages", messageId)).
-			GET(mailboxPath(mailboxID, "profile")).
+		api = appendComposeSenderDryRunSteps(api.GET(mailboxPath(mailboxID, "messages", messageId)), runtime, mailboxID).
 			POST(mailboxPath(mailboxID, "drafts")).
 			Body(map[string]interface{}{"raw": "<base64url-EML>"})
 		if confirmSend {
@@ -72,6 +71,9 @@ var MailReply = common.Shortcut{
 		attach := normalizeCommaFlagValues(runtime.StrArray("attach"))
 		inline, err := normalizeInlineFlagValues(runtime.StrArray("inline"))
 		if err != nil {
+			return err
+		}
+		if err := validateComposeFromFlag(runtime); err != nil {
 			return err
 		}
 		if err := validateTemplateID(runtime.Str("template-id")); err != nil {
@@ -146,19 +148,23 @@ var MailReply = common.Shortcut{
 		orig := sourceMsg.Original
 		stripLargeAttachmentCard(&orig)
 
-		resolvedSender := resolveComposeSenderEmail(runtime)
+		resolvedSender := resolveComposeSenderBase(runtime)
 		// Check --request-receipt BEFORE the orig.headTo fallback below:
 		// the receipt's Disposition-Notification-To must point to an address
 		// the caller explicitly controls, not to a fallback picked from the
 		// original mail's headers (which may belong to someone else when the
 		// mailbox is only on CC or in a shared-mailbox scenario).
-		if err := requireSenderForRequestReceipt(runtime, resolvedSender); err != nil {
+		if err := requireSenderForRequestReceipt(runtime, resolvedSender.Email); err != nil {
 			return err
 		}
-		senderEmail := resolvedSender
-		if senderEmail == "" {
-			senderEmail = orig.headTo
+		sender := resolvedSender
+		if sender.Email == "" {
+			sender.Email = orig.headTo
 		}
+		if sender.Email != "" && sender.Name == "" {
+			sender.Name = lookupSendAsDisplayName(fetchSendAsAddresses(runtime, mailboxID), sender.Email)
+		}
+		senderEmail := sender.Email
 
 		// Signature ID is resolved here (after senderEmail is finalised) so DefaultReplyID
 		// matches the correct usage. The actual image download in resolveSignature is deferred
@@ -227,7 +233,7 @@ var MailReply = common.Shortcut{
 		// Resolve signature after template processing so plainText reflects any IsPlainTextMode
 		// override from the template. This avoids downloading HTML signature images when the
 		// template forces plain-text mode, which could cause CDN 403/5xx or timeout errors.
-		sigResult, sigErr := resolveSignature(ctx, runtime, mailboxID, signatureID, senderEmail,
+		sigResult, sigErr := resolveSignature(ctx, runtime, mailboxID, signatureID, sender,
 			runtime.Str("signature-id") != "", !plainText)
 		if sigErr != nil {
 			return sigErr
@@ -258,7 +264,7 @@ var MailReply = common.Shortcut{
 			Subject(subjectLine).
 			ToAddrs(parseNetAddrs(replyTo))
 		if senderEmail != "" {
-			bld = bld.From("", senderEmail)
+			bld = bld.From(sender.Name, senderEmail)
 		}
 		// Note: requireSenderForRequestReceipt already ran above against
 		// resolvedSender (pre-fallback). When --request-receipt is set we

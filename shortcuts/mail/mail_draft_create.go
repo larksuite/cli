@@ -46,7 +46,7 @@ var MailDraftCreate = common.Shortcut{
 		{Name: "subject", Desc: "Final draft subject. Pass the full subject you want to appear in the draft. Required unless --template-id supplies a non-empty subject."},
 		{Name: "body", Desc: "Full email body. Prefer HTML for rich formatting (bold, lists, links); plain text is also supported. Body type is auto-detected. Use --plain-text to force plain-text mode. Mutually exclusive with --body-file. Required unless --template-id supplies a non-empty body."},
 		bodyFileFlag,
-		{Name: "from", Desc: "Optional. Sender email address for the From header. When using an alias (send_as) address, set this to the alias and use --mailbox for the owning mailbox. If omitted, the mailbox's primary address is used."},
+		{Name: "from", Desc: "Optional. Sender email address for the From header. Display-name format (e.g. 'Alice <alice@example.com>') is supported; when omitted or bare, the display name is resolved from the mailbox's send_as settings. When using an alias (send_as) address, set this to the alias and use --mailbox for the owning mailbox. If omitted, the mailbox's primary address is used."},
 		{Name: "mailbox", Desc: "Optional. Mailbox email address that owns the draft (default: falls back to --from, then me). Use this when the sender (--from) differs from the mailbox, e.g. sending via an alias or send_as address."},
 		{Name: "cc", Type: "string_array", Desc: "Optional. Cc recipient email address. Repeat --cc once per recipient; quote each value. Display-name format is supported."},
 		{Name: "bcc", Type: "string_array", Desc: "Optional. Bcc recipient email address. Repeat --bcc once per recipient; quote each value. Display-name format is supported."},
@@ -69,7 +69,7 @@ var MailDraftCreate = common.Shortcut{
 			api = api.GET(templateMailboxPath(mailboxID, tid)).
 				Desc("Fetch template to merge with compose flags (subject/body/to/cc/bcc/attachments).")
 		}
-		api = api.GET(mailboxPath(mailboxID, "profile")).
+		api = appendComposeSenderDryRunSteps(api, runtime, mailboxID).
 			POST(mailboxPath(mailboxID, "drafts")).
 			Body(map[string]interface{}{
 				"raw": "<base64url-EML>",
@@ -84,6 +84,9 @@ var MailDraftCreate = common.Shortcut{
 		attach := normalizeCommaFlagValues(runtime.StrArray("attach"))
 		inline, err := normalizeInlineFlagValues(runtime.StrArray("inline"))
 		if err != nil {
+			return err
+		}
+		if err := validateComposeFromFlag(runtime); err != nil {
 			return err
 		}
 		if err := validateTemplateID(runtime.Str("template-id")); err != nil {
@@ -191,20 +194,23 @@ var MailDraftCreate = common.Shortcut{
 		}
 		signatureID := runtime.Str("signature-id")
 		noSignature := runtime.Bool("no-signature")
-		senderEmail := resolveComposeSenderEmail(runtime)
+		sender := resolveComposeSender(runtime, mailboxID)
+		if sender.Email == "" {
+			return mailValidationParamError("--from", "unable to determine sender email; please specify --from explicitly")
+		}
 		// Auto-resolve default signature when neither --no-signature nor --signature-id is set.
 		if noSignature {
 			signatureID = ""
 		} else if signatureID == "" {
-			signatureID = autoResolveSignatureID(runtime, mailboxID, senderEmail, false)
+			signatureID = autoResolveSignatureID(runtime, mailboxID, sender.Email, false)
 		}
-		sigResult, err := resolveSignature(ctx, runtime, mailboxID, signatureID, senderEmail,
+		sigResult, err := resolveSignature(ctx, runtime, mailboxID, signatureID, sender,
 			runtime.Str("signature-id") != "", !input.PlainText)
 		if err != nil {
 			return err
 		}
 		rawEML, lintApplied, lintBlocked, err := buildRawEMLForDraftCreate(ctx, runtime, input, sigResult, priority,
-			templateLargeAttachmentIDs, mailboxID, templateID, templateInlineAttachments, templateSmallAttachments, senderEmail)
+			templateLargeAttachmentIDs, mailboxID, templateID, templateInlineAttachments, templateSmallAttachments, sender)
 		if err != nil {
 			return err
 		}
@@ -242,10 +248,10 @@ var MailDraftCreate = common.Shortcut{
 // validates recipient counts, applies signature templates, resolves local
 // image paths to CID-referenced inline parts, enforces attachment limits,
 // applies priority headers, and optionally adds the Disposition-Notification-
-// To header when --request-receipt is set. senderEmail is required; empty
-// senderEmail returns an error early. The returned string is ready to POST
-// to the drafts endpoint. ctx is plumbed through for large-attachment
-// processing.
+// To header when --request-receipt is set. senderHint.Email (or resolved
+// sender email) is required; empty sender email returns an error early. The
+// returned string is ready to POST to the drafts endpoint. ctx is plumbed
+// through for large-attachment processing.
 //
 // Returns the rawEML, the writing-path lint findings (lint_applied /
 // original_blocked — never nil; the arrays must always be present), and
@@ -260,19 +266,20 @@ func buildRawEMLForDraftCreate(
 	mailboxID, templateID string,
 	templateInlineAttachments []templateInlineRef,
 	templateSmallAttachments []templateAttachmentRef,
-	senderEmailHint string,
+	senderHint Mailbox,
 ) (rawEMLOut string, lintApplied, lintBlocked []lint.Finding, err error) {
 	// Initialise lint findings as empty (non-nil) slices so callers can
 	// surface them through the envelope unconditionally even on the
 	// plain-text branch.
 	lintApplied, lintBlocked = emptyLintFindings()
 
-	// Use the pre-resolved senderEmail when available (avoids a duplicate
-	// profile API call when Execute already fetched it for auto-resolve).
-	senderEmail := senderEmailHint
-	if senderEmail == "" {
-		senderEmail = resolveComposeSenderEmail(runtime)
+	// Use the pre-resolved sender when available (avoids duplicate profile /
+	// send_as API calls when Execute already resolved it).
+	sender := senderHint
+	if sender.Email == "" {
+		sender = resolveComposeSender(runtime, mailboxID)
 	}
+	senderEmail := sender.Email
 	if senderEmail == "" {
 		return "", lintApplied, lintBlocked, mailValidationParamError("--from", "unable to determine sender email; please specify --from explicitly")
 	}
@@ -288,7 +295,7 @@ func buildRawEMLForDraftCreate(
 		bld = bld.ToAddrs(parseNetAddrs(input.To))
 	}
 	if senderEmail != "" {
-		bld = bld.From("", senderEmail)
+		bld = bld.From(sender.Name, senderEmail)
 	}
 	// senderEmail non-emptiness is already enforced above (L140); the flag-
 	// driven guard here only exists to make the relationship explicit to

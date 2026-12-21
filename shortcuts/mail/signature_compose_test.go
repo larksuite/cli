@@ -306,7 +306,7 @@ func TestAutoResolveSignatureID_ReturnsReplyID(t *testing.T) {
 
 func TestResolveSignature_EmptyIDReturnsNil(t *testing.T) {
 	rt, _ := newSigTestRuntime(t)
-	result, err := resolveSignature(context.Background(), rt, "mbx-empty", "", "user@example.com", false, false)
+	result, err := resolveSignature(context.Background(), rt, "mbx-empty", "", Mailbox{Email: "user@example.com"}, false, false)
 	if err != nil {
 		t.Fatalf("unexpected error for empty signatureID: %v", err)
 	}
@@ -319,7 +319,7 @@ func TestResolveSignature_StaleIDAutoDegradesGracefully(t *testing.T) {
 	rt, reg := newSigTestRuntime(t)
 	// API returns an empty list — stale ID not found → ValidationError in Get.
 	stubSigListResponse(reg, "mbx-stale-auto", nil, nil)
-	result, err := resolveSignature(context.Background(), rt, "mbx-stale-auto", "sig-stale", "user@example.com", false, false)
+	result, err := resolveSignature(context.Background(), rt, "mbx-stale-auto", "sig-stale", Mailbox{Email: "user@example.com"}, false, false)
 	if err != nil {
 		t.Fatalf("expected graceful degradation (nil error), got: %v", err)
 	}
@@ -331,7 +331,7 @@ func TestResolveSignature_StaleIDAutoDegradesGracefully(t *testing.T) {
 func TestResolveSignature_StaleIDUserExplicitFails(t *testing.T) {
 	rt, reg := newSigTestRuntime(t)
 	stubSigListResponse(reg, "mbx-stale-explicit", nil, nil)
-	_, err := resolveSignature(context.Background(), rt, "mbx-stale-explicit", "sig-stale", "user@example.com", true, false)
+	_, err := resolveSignature(context.Background(), rt, "mbx-stale-explicit", "sig-stale", Mailbox{Email: "user@example.com"}, true, false)
 	if err == nil {
 		t.Fatal("expected error for stale ID with userExplicit=true, got nil")
 	}
