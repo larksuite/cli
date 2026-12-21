@@ -299,7 +299,7 @@ func parseSingleMailbox(raw string) (Mailbox, error) {
 	}
 	return Mailbox{
 		Name:  strings.TrimSpace(sanitizeControlChars(addr.Name)),
-		Email: strings.TrimSpace(sanitizeControlChars(addr.Address)),
+		Email: sanitizeControlChars(addr.Address),
 	}, nil
 }
 

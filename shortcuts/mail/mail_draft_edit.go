@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	netmail "net/mail"
 	"strings"
 
 	"github.com/larksuite/cli/shortcuts/common"
@@ -646,22 +647,26 @@ func buildDraftEditPatchTemplate() map[string]interface{} {
 // effectiveFromBeforeOp returns the effective From Mailbox after applying any
 // preceding set_header / remove_header operations on "From" in ops. Used by
 // the insert_signature pre-processor so template variables reflect earlier
-// From edits within the same patch.
+// From edits within the same patch, matching draft/patch.go header-name
+// equality and draft/parse.go's ParseAddressList first-address policy.
 func effectiveFromBeforeOp(snapshot *draftpkg.DraftSnapshot, ops []draftpkg.PatchOp) Mailbox {
 	var from Mailbox
 	if len(snapshot.From) > 0 {
 		from = Mailbox{Name: snapshot.From[0].Name, Email: snapshot.From[0].Address}
 	}
 	for _, op := range ops {
-		if !strings.EqualFold(strings.TrimSpace(op.Name), "From") {
+		if !strings.EqualFold(op.Name, "From") {
 			continue
 		}
 		switch op.Op {
 		case "set_header":
-			if mb, err := parseSingleMailbox(op.Value); err == nil && mb.Email != "" {
-				from = mb
+			if addrs, err := netmail.ParseAddressList(strings.TrimSpace(op.Value)); err == nil && len(addrs) > 0 {
+				from = Mailbox{
+					Name:  strings.TrimSpace(sanitizeControlChars(addrs[0].Name)),
+					Email: sanitizeControlChars(addrs[0].Address),
+				}
 			} else {
-				from = ParseMailbox(op.Value)
+				from = Mailbox{}
 			}
 		case "remove_header":
 			from = Mailbox{}

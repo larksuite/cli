@@ -202,6 +202,13 @@ func TestParseComposeFromFlag_DecodesRFCDisplayNamesAndRejectsLists(t *testing.T
 		}
 	})
 
+	t.Run("quoted local-part preserves spaces", func(t *testing.T) {
+		got := parseComposeFromFlag(newRuntimeWithFrom(`" alice "@example.com`))
+		if got.Email != " alice @example.com" {
+			t.Fatalf("parseComposeFromFlag() Email = %q, want %q", got.Email, " alice @example.com")
+		}
+	})
+
 	t.Run("legacy bare mailbox token preserved", func(t *testing.T) {
 		got := parseComposeFromFlag(newRuntimeWithFrom("me"))
 		if got.Name != "" || got.Email != "me" {
@@ -229,6 +236,26 @@ func TestEffectiveFromBeforeOp(t *testing.T) {
 		got := effectiveFromBeforeOp(snap, ops)
 		if got.Name != `Bob "B"` || got.Email != "b@example.com" {
 			t.Fatalf("effectiveFromBeforeOp() = %+v, want Bob \"B\" <b@example.com>", got)
+		}
+	})
+
+	t.Run("ignores untrimmed header name that patch applier treats as separate header", func(t *testing.T) {
+		ops := []draftpkg.PatchOp{
+			{Op: "set_header", Name: " From", Value: "Bob <b@example.com>"},
+		}
+		got := effectiveFromBeforeOp(snap, ops)
+		if got.Name != "Alice" || got.Email != "a@example.com" {
+			t.Fatalf("effectiveFromBeforeOp() = %+v, want unchanged Alice <a@example.com>", got)
+		}
+	})
+
+	t.Run("selects first address from multi-address From header like draft parser", func(t *testing.T) {
+		ops := []draftpkg.PatchOp{
+			{Op: "set_header", Name: "From", Value: "Carol <carol@example.com>, Bob <bob@example.com>"},
+		}
+		got := effectiveFromBeforeOp(snap, ops)
+		if got.Name != "Carol" || got.Email != "carol@example.com" {
+			t.Fatalf("effectiveFromBeforeOp() = %+v, want Carol <carol@example.com>", got)
 		}
 	})
 
