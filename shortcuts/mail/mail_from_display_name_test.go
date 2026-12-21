@@ -6,6 +6,7 @@ package mail
 import (
 	"encoding/base64"
 	"errors"
+	"io"
 	netmail "net/mail"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/httpmock"
 	"github.com/larksuite/cli/shortcuts/common"
+	draftpkg "github.com/larksuite/cli/shortcuts/mail/draft"
 )
 
 func parseCapturedFromHeader(t *testing.T, eml string) *netmail.Address {
@@ -133,6 +135,8 @@ func TestValidateComposeFromFlag(t *testing.T) {
 		"Me <me@example.com>",
 		`"Me Example" <me@example.com>`,
 		`"Doe, Jane" <jane@example.com>`,
+		`"Alice \"Ace\"" <alice@example.com>`,
+		"=?utf-8?q?=E5=BC=A0=E4=B8=89?= <zhangsan@example.com>",
 		"张三 <zhangsan@example.com>",
 		"<me@example.com>",
 	}
@@ -153,8 +157,10 @@ func TestValidateComposeFromFlag(t *testing.T) {
 		{"unclosed angle bracket", "Me <me@example.com"},
 		{"trailing text after angle bracket", "Me <me@example.com> extra"},
 		{"space without angle brackets", "Me me@example.com"},
-		{"multiple comma-separated addresses", "a@example.com, b@example.com"},
+		{"multiple comma-separated bare addresses", "a@example.com, b@example.com"},
+		{"multiple display-name addresses", "Alice <alice@example.com>, Bob <bob@example.com>"},
 		{"header injection CRLF", "Me\r\nBcc: evil@example.com <me@example.com>"},
+		{"encoded-word CRLF injection", "=?utf-8?q?Me=0d=0aEvil?= <me@example.com>"},
 		{"bidi override character", "Me \u202e <me@example.com>"},
 	}
 	for _, tc := range invalidCases {
@@ -172,6 +178,69 @@ func TestValidateComposeFromFlag(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseComposeFromFlag_DecodesRFCDisplayNamesAndRejectsLists(t *testing.T) {
+	t.Run("quoted pair display name", func(t *testing.T) {
+		got := parseComposeFromFlag(newRuntimeWithFrom(`"Alice \"Ace\"" <alice@example.com>`))
+		if got.Name != `Alice "Ace"` || got.Email != "alice@example.com" {
+			t.Fatalf("parseComposeFromFlag() = %+v, want Name=%q Email=%q", got, `Alice "Ace"`, "alice@example.com")
+		}
+	})
+
+	t.Run("rfc2047 encoded-word display name", func(t *testing.T) {
+		got := parseComposeFromFlag(newRuntimeWithFrom("=?utf-8?q?=E5=BC=A0=E4=B8=89?= <zhangsan@example.com>"))
+		if got.Name != "张三" || got.Email != "zhangsan@example.com" {
+			t.Fatalf("parseComposeFromFlag() = %+v, want Name=%q Email=%q", got, "张三", "zhangsan@example.com")
+		}
+	})
+
+	t.Run("multi-address list does not silently select last address", func(t *testing.T) {
+		got := parseComposeFromFlag(newRuntimeWithFrom("Alice <alice@example.com>, Bob <bob@example.com>"))
+		if got != (Mailbox{}) {
+			t.Fatalf("parseComposeFromFlag(multi-address) = %+v, want zero Mailbox", got)
+		}
+	})
+
+	t.Run("legacy bare mailbox token preserved", func(t *testing.T) {
+		got := parseComposeFromFlag(newRuntimeWithFrom("me"))
+		if got.Name != "" || got.Email != "me" {
+			t.Fatalf("parseComposeFromFlag(me) = %+v, want Email=%q", got, "me")
+		}
+	})
+}
+
+func TestEffectiveFromBeforeOp(t *testing.T) {
+	snap := &draftpkg.DraftSnapshot{
+		From: []draftpkg.Address{{Name: "Alice", Address: "a@example.com"}},
+	}
+
+	t.Run("uses snapshot From when no preceding From ops", func(t *testing.T) {
+		got := effectiveFromBeforeOp(snap, nil)
+		if got.Name != "Alice" || got.Email != "a@example.com" {
+			t.Fatalf("effectiveFromBeforeOp() = %+v, want Alice <a@example.com>", got)
+		}
+	})
+
+	t.Run("applies preceding set_header From edit", func(t *testing.T) {
+		ops := []draftpkg.PatchOp{
+			{Op: "set_header", Name: "From", Value: `"Bob \"B\"" <b@example.com>`},
+		}
+		got := effectiveFromBeforeOp(snap, ops)
+		if got.Name != `Bob "B"` || got.Email != "b@example.com" {
+			t.Fatalf("effectiveFromBeforeOp() = %+v, want Bob \"B\" <b@example.com>", got)
+		}
+	})
+
+	t.Run("clears From after remove_header", func(t *testing.T) {
+		ops := []draftpkg.PatchOp{
+			{Op: "remove_header", Name: "from"},
+		}
+		got := effectiveFromBeforeOp(snap, ops)
+		if got != (Mailbox{}) {
+			t.Fatalf("effectiveFromBeforeOp() = %+v, want zero Mailbox", got)
+		}
+	})
 }
 
 func TestLookupSendAsDisplayName(t *testing.T) {
@@ -419,10 +488,11 @@ func TestMailSend_SendAsCalledOnceWithTenantSignature(t *testing.T) {
 	sendAsStub.Reusable = true
 	stubSigListResponse(reg, mbx, []map[string]interface{}{
 		{
-			"id":             "sig_tenant_1",
-			"name":           "Corp",
-			"signature_type": "TENANT",
-			"content":        `<p>-- <span data-variable-meta-props='{"id":"B-NAME","type":"text"}'>placeholder</span></p>`,
+			"id":                 "sig_tenant_1",
+			"name":               "Corp",
+			"signature_type":     "TENANT",
+			"template_json_keys": []string{"B-NAME"},
+			"content":            `<p>-- <span data-variable-meta-props='{"id":"B-NAME","type":"text"}'>placeholder</span></p>`,
 		},
 	}, []map[string]interface{}{
 		{"email_address": mbx, "send_mail_signature_id": "sig_tenant_1"},
@@ -447,8 +517,20 @@ func TestMailSend_SendAsCalledOnceWithTenantSignature(t *testing.T) {
 	if from.Name != "Alice Smith" || from.Address != mbx {
 		t.Fatalf("From = %+v, want Name=%q Address=%q", from, "Alice Smith", mbx)
 	}
-	if !strings.Contains(eml, "Alice Smith") {
-		t.Errorf("expected interpolated sender name in signature EML body, got:\n%s", eml)
+	msg, err := netmail.ReadMessage(strings.NewReader(eml))
+	if err != nil {
+		t.Fatalf("net/mail.ReadMessage() error = %v", err)
+	}
+	bodyBytes, err := io.ReadAll(msg.Body)
+	if err != nil {
+		t.Fatalf("io.ReadAll(msg.Body) error = %v", err)
+	}
+	body := string(bodyBytes)
+	if !strings.Contains(body, "Alice Smith") {
+		t.Errorf("expected interpolated sender name in signature MIME body, got:\n%s", body)
+	}
+	if strings.Contains(body, "placeholder") {
+		t.Errorf("expected template placeholder to be replaced in signature MIME body, got:\n%s", body)
 	}
 }
 

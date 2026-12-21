@@ -148,21 +148,31 @@ func TestMail_ComposeDryRunExtractsBareEmailFromDisplayNameFrom(t *testing.T) {
 func TestMail_ComposeDryRunRejectsMalformedFrom(t *testing.T) {
 	setMailComposeFromDryRunEnv(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	t.Cleanup(cancel)
+	for _, tc := range []struct {
+		name string
+		from string
+	}{
+		{name: "empty angle brackets", from: "Me <>"},
+		{name: "multiple addresses", from: "Alice <alice@example.com>, Bob <bob@example.com>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			t.Cleanup(cancel)
 
-	result, err := clie2e.RunCmd(ctx, clie2e.Request{
-		Args: []string{
-			"mail", "+send",
-			"--from", "Me <>",
-			"--to", "bob@example.com",
-			"--subject", "Hello",
-			"--body", "World",
-			"--dry-run",
-		},
-		DefaultAs: "user",
-	})
-	require.NoError(t, err)
-	result.AssertExitCode(t, 2)
-	require.Contains(t, result.Stderr, "--from")
+			result, err := clie2e.RunCmd(ctx, clie2e.Request{
+				Args: []string{
+					"mail", "+send",
+					"--from", tc.from,
+					"--to", "bob@example.com",
+					"--subject", "Hello",
+					"--body", "World",
+					"--dry-run",
+				},
+				DefaultAs: "user",
+			})
+			require.NoError(t, err)
+			result.AssertExitCode(t, 2)
+			require.Contains(t, result.Stderr, "--from")
+		})
+	}
 }

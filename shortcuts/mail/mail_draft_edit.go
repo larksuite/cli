@@ -108,11 +108,10 @@ var MailDraftEdit = common.Shortcut{
 		// Pre-process ops that need snapshot context: resolve signature using
 		// the draft's From address, and build ICS for set_calendar using the
 		// draft's From/To/Cc so organizer and attendee addresses are correct.
-		var draftFrom Mailbox
+		var draftFromEmail string
 		if len(snapshot.From) > 0 {
-			draftFrom = Mailbox{Name: snapshot.From[0].Name, Email: snapshot.From[0].Address}
+			draftFromEmail = snapshot.From[0].Address
 		}
-		draftFromEmail := draftFrom.Email
 		if err := requireSenderForRequestReceipt(runtime, draftFromEmail); err != nil {
 			return err
 		}
@@ -135,7 +134,7 @@ var MailDraftEdit = common.Shortcut{
 		for i := range patch.Ops {
 			switch patch.Ops[i].Op {
 			case "insert_signature":
-				sigResult, sigErr := resolveSignature(ctx, runtime, mailboxID, patch.Ops[i].SignatureID, draftFrom, true, true)
+				sigResult, sigErr := resolveSignature(ctx, runtime, mailboxID, patch.Ops[i].SignatureID, effectiveFromBeforeOp(snapshot, patch.Ops[:i]), true, true)
 				if sigErr != nil {
 					return sigErr
 				}
@@ -642,6 +641,33 @@ func buildDraftEditPatchTemplate() map[string]interface{} {
 		"command_example":    "lark-cli mail +draft-edit --print-patch-template",
 		"patch_file_example": "lark-cli mail +draft-edit --draft-id d_xxx --patch-file ./patch.json",
 	}
+}
+
+// effectiveFromBeforeOp returns the effective From Mailbox after applying any
+// preceding set_header / remove_header operations on "From" in ops. Used by
+// the insert_signature pre-processor so template variables reflect earlier
+// From edits within the same patch.
+func effectiveFromBeforeOp(snapshot *draftpkg.DraftSnapshot, ops []draftpkg.PatchOp) Mailbox {
+	var from Mailbox
+	if len(snapshot.From) > 0 {
+		from = Mailbox{Name: snapshot.From[0].Name, Email: snapshot.From[0].Address}
+	}
+	for _, op := range ops {
+		if !strings.EqualFold(strings.TrimSpace(op.Name), "From") {
+			continue
+		}
+		switch op.Op {
+		case "set_header":
+			if mb, err := parseSingleMailbox(op.Value); err == nil && mb.Email != "" {
+				from = mb
+			} else {
+				from = ParseMailbox(op.Value)
+			}
+		case "remove_header":
+			from = Mailbox{}
+		}
+	}
+	return from
 }
 
 // effectiveRecipients returns the To and Cc address slices that will result

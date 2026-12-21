@@ -289,8 +289,27 @@ func resolveMailboxID(runtime *common.RuntimeContext) string {
 	return id
 }
 
+// parseSingleMailbox parses a single RFC 5322 address using net/mail.ParseAddress,
+// decoding quoted-pairs (e.g. "Alice \"Ace\"") and RFC 2047 encoded words while
+// rejecting multi-address lists.
+func parseSingleMailbox(raw string) (Mailbox, error) {
+	addr, err := netmail.ParseAddress(raw)
+	if err != nil {
+		return Mailbox{}, err
+	}
+	return Mailbox{
+		Name:  strings.TrimSpace(sanitizeControlChars(addr.Name)),
+		Email: strings.TrimSpace(sanitizeControlChars(addr.Address)),
+	}, nil
+}
+
 // parseComposeFromFlag parses the --from flag into a Mailbox (optional display
 // name + bare email address). Returns the zero Mailbox when --from is empty.
+// RFC 5322 addresses are parsed via net/mail.ParseAddress so quoted-pairs and
+// RFC 2047 encoded words are decoded and multi-address lists are not silently
+// accepted. Non-RFC legacy bare tokens (such as "me" on shortcuts where --from
+// defaults to "me") are preserved only when the value is a single bare token
+// without whitespace, commas, or angle brackets.
 func parseComposeFromFlag(runtime *common.RuntimeContext) Mailbox {
 	if runtime == nil {
 		return Mailbox{}
@@ -299,14 +318,20 @@ func parseComposeFromFlag(runtime *common.RuntimeContext) Mailbox {
 	if raw == "" {
 		return Mailbox{}
 	}
-	return ParseMailbox(raw)
+	if mb, err := parseSingleMailbox(raw); err == nil && mb.Email != "" {
+		return mb
+	}
+	if len(splitAddressList(raw)) == 1 && !strings.ContainsAny(raw, " \t\r\n<>,") {
+		return Mailbox{Email: sanitizeControlChars(raw)}
+	}
+	return Mailbox{}
 }
 
 // validateComposeFromFlag validates --from on outgoing mail compose shortcuts.
 // Empty --from is allowed (falls back to --mailbox or mailbox profile).
-// Non-empty values may be a bare email address or display-name format
-// ("Display Name <email@example.com>"), and must contain a well-formed,
-// header-safe address without unclosed angle brackets or whitespace.
+// Non-empty values must be a single valid RFC 5322 address — either a bare
+// email address or display-name format ("Display Name <email@example.com>") —
+// with no control characters or dangerous Unicode before or after decoding.
 func validateComposeFromFlag(runtime *common.RuntimeContext) error {
 	if runtime == nil {
 		return nil
@@ -318,15 +343,15 @@ func validateComposeFromFlag(runtime *common.RuntimeContext) error {
 	if err := validateHeaderAddress(raw); err != nil {
 		return mailValidationParamError("--from", "invalid --from value: %v", err).WithCause(err)
 	}
-	if lt := strings.LastIndex(raw, "<"); lt >= 0 {
-		gt := strings.Index(raw[lt:], ">")
-		if gt < 0 || strings.TrimSpace(raw[lt+gt+1:]) != "" {
-			return mailValidationParamError("--from", "--from must be an email address or 'Display Name <email@example.com>'")
-		}
+	addr, err := netmail.ParseAddress(raw)
+	if err != nil || strings.TrimSpace(addr.Address) == "" {
+		return mailValidationParamError("--from", "--from must be a single email address or 'Display Name <email@example.com>'")
 	}
-	mb := ParseMailbox(raw)
-	if mb.Email == "" || strings.ContainsAny(mb.Email, " \t\r\n<>,") {
-		return mailValidationParamError("--from", "--from must be an email address or 'Display Name <email@example.com>'")
+	if err := validateHeaderAddress(addr.Address); err != nil {
+		return mailValidationParamError("--from", "invalid --from address: %v", err).WithCause(err)
+	}
+	if err := validateHeaderAddress(addr.Name); err != nil {
+		return mailValidationParamError("--from", "invalid --from display name: %v", err).WithCause(err)
 	}
 	return nil
 }
