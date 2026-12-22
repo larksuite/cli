@@ -89,10 +89,11 @@ func TestImMessagesSearchExecuteAutoPaginationBatches(t *testing.T) {
 					},
 				}), nil
 			case "tok_p2":
+				// Page two repeats the last ID of the first mget batch.
 				return shortcutJSONResponse(200, map[string]interface{}{
 					"code": 0,
 					"data": map[string]interface{}{
-						"items":      buildSearchResultItems(51, 55),
+						"items":      buildSearchResultItems(50, 55),
 						"has_more":   true,
 						"page_token": "tok_p3",
 					},

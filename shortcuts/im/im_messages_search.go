@@ -98,7 +98,7 @@ var ImMessagesSearch = common.Shortcut{
 		if !autoPaginate {
 			limit = 1
 		}
-		var result messagesSearchResult
+		result := messagesSearchResult{seen: make(map[string]bool)}
 		pagination, err := common.PaginateIntoWithLimit(runtime, common.PageRequest{
 			Method: http.MethodPost,
 			Path:   "/open-apis/im/v1/messages/search",
@@ -410,14 +410,17 @@ type messagesSearchPage struct {
 
 type messagesSearchResult struct {
 	messageIDs []string
+	seen       map[string]bool
 	notice     string
 	hasMore    bool
 	pageToken  string
 }
 
 func (r *messagesSearchResult) AddPage(page messagesSearchPage) error {
+	// A new cursor can still return IDs from earlier pages.
 	for _, item := range page.Items {
-		if id := item.MetaData.MessageID; id != "" {
+		if id := item.MetaData.MessageID; id != "" && !r.seen[id] {
+			r.seen[id] = true
 			r.messageIDs = append(r.messageIDs, id)
 		}
 	}
