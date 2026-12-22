@@ -339,6 +339,10 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts UATCallOp
 			if saveErr != nil {
 				return nil, saveErr
 			}
+			if proofKey != nil && !strings.EqualFold(result.response.TokenType, dpop.TokenType) {
+				fmt.Fprintf(errOut,
+					"[lark-cli] [WARN] uat-client: Token Endpoint returned a Bearer token for a DPoP refresh; saved it as a Bearer credential\n")
+			}
 			if result.response.StatusMessage != "" {
 				fmt.Fprintf(errOut, "[lark-cli] uat-client: %s\n", result.response.StatusMessage)
 			}
@@ -636,7 +640,11 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 				WithRetryable(),
 		}
 	}
-	if proofKey != nil && !strings.EqualFold(parsed.TokenType, dpop.TokenType) {
+	// The refresh token has already been rotated by the time a 200 arrives, so
+	// discarding a Bearer response would strand the account on a consumed
+	// refresh token. Like Device Flow, only DPoP-required profiles reject it.
+	if proofKey != nil && !strings.EqualFold(parsed.TokenType, dpop.TokenType) &&
+		(opts.DPoPMode.Required() || !strings.EqualFold(parsed.TokenType, StoredTokenTypeBearer)) {
 		hint := recovery.Join("", recovery.Command(
 			recovery.TargetAuthLogin,
 			"run `lark-cli config set dpop disabled`, then `lark-cli auth login` to replace the DPoP credential with a Bearer credential",
@@ -711,6 +719,10 @@ func saveRefreshResponse(opts UATCallOptions, stored *StoredUAToken, response re
 		TokenType:        StoredTokenTypeBearer,
 	}
 	if proofKey != nil {
+		// ExpiresAt uses the proof clock, so TokenStatus must use it too.
+		applyClockState(updated, proofKey.Clock())
+	}
+	if proofKey != nil && strings.EqualFold(response.TokenType, dpop.TokenType) {
 		if stored.TokenType != StoredTokenTypeDPoP || proofKey.ID() != stored.DPoPKeyID {
 			return nil, recovery.Attach(errs.NewAuthenticationError(errs.SubtypeDPoPBindingMismatch,
 				"refresh cannot replace the DPoP key bound to the stored access token"),
@@ -725,7 +737,6 @@ func saveRefreshResponse(opts UATCallOptions, stored *StoredUAToken, response re
 		updated.DPoPKeyID = binding.KeyID
 		updated.DPoPJKT = binding.JKT
 		updated.DPoPKeySecurityLevel = string(binding.KeyStoreSecureLevel)
-		applyClockState(updated, proofKey.Clock())
 	}
 	current, swapped, err := compareAndSwapStoredToken(opts.AppId, opts.UserOpenId, stored, updated)
 	if err != nil {
