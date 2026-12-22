@@ -493,7 +493,8 @@ func permissionRecoveryHint(missing []string, identity string, subtype errs.Subt
 			recovery.Join("", recovery.Text(
 				"check the app's user scopes in the developer console. Ask the app developer to enable any required scopes missing there. "+
 					"If only some chats fail, check external-chat or admin policy for those chats. "+
-					"Only if a required scope is enabled but missing from the user's grant in `lark-cli auth status` for this profile,")),
+					"Only if a required scope is enabled but missing from the user's grant in "),
+				recovery.AuthStatus(), recovery.Text(" for this profile,")),
 			recovery.UserAuthorization(missing...),
 		)
 	case errs.SubtypeAppUnavailable:

@@ -123,6 +123,14 @@ func TestRootErrorPresenterUsesDeclaredScopesForCanonicalPermissionRecovery(t *t
 		t.Fatalf("presenter mutated producer: %+v", sourcePermission)
 	}
 
+	projector := recovery.NewProjectorWithContext(nil, recovery.RenderContext{Profile: "team-beta"})
+	profiled := presentRootError(f, source, projector).(*errs.PermissionError)
+	for _, command := range []string{"auth status", "auth login"} {
+		if !strings.Contains(profiled.Hint, "lark-cli "+command+" --profile='team-beta'") {
+			t.Fatalf("missing profile for %s in %q", command, profiled.Hint)
+		}
+	}
+
 	const serverScope = "calendar:calendar.event:read:server"
 	serverSource := errclass.BuildAPIError(
 		map[string]any{

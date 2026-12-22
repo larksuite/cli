@@ -98,6 +98,13 @@ func (h Hint) WithFallback(text string) Hint {
 	return h
 }
 
+// AuthStatus references the current invocation's profile even when login is concealed.
+func AuthStatus() Part {
+	return Part{renderText: func(context RenderContext) string {
+		return inlineCode(context.withProfile("lark-cli auth status"))
+	}}
+}
+
 // UserAuthorization returns canonical structured user-login recovery for
 // producers that opt into this helper. Producers provide only the scopes they
 // require; the command target, standard wording, and reduced-distribution
