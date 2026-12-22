@@ -21,6 +21,7 @@ import (
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/errclass"
+	"github.com/larksuite/cli/internal/ratelimit"
 	"github.com/larksuite/cli/internal/recovery"
 )
 
@@ -201,10 +202,13 @@ func refreshWithLock(ctx context.Context, httpClient *http.Client, opts UATCallO
 }
 
 const (
-	refreshMaxAttempts  = 2
-	uatRefreshTimeout   = 60 * time.Second
-	uatClockSyncTTL     = 5 * time.Minute
-	uatClockSyncTimeout = 5 * time.Second
+	refreshMaxAttempts     = 2
+	refreshDefaultCooldown = 15 * time.Second
+	refreshMaxCooldown     = 5 * time.Minute
+	refreshAccessMargin    = 30 * time.Second
+	uatRefreshTimeout      = 60 * time.Second
+	uatClockSyncTTL        = 5 * time.Minute
+	uatClockSyncTimeout    = 5 * time.Second
 )
 
 type refreshRequest struct {
@@ -235,6 +239,8 @@ type refreshAction uint8
 const (
 	// refreshSaveResponse saves a successful response.
 	refreshSaveResponse refreshAction = iota
+	// refreshRateLimited defers the next attempt without sleeping under the storage lock.
+	refreshRateLimited
 	// refreshRetryAndPreserve retries, preserving the stored token if retry fails.
 	refreshRetryAndPreserve
 	// refreshRetryAndClear retries, clearing the stored token if retry fails.
@@ -250,9 +256,34 @@ const (
 )
 
 type refreshResult struct {
-	action   refreshAction
-	response refreshResponse
-	err      error
+	action     refreshAction
+	retryAfter time.Duration
+	response   refreshResponse
+	err        error
+}
+
+func refreshCooldown(stored *StoredUAToken) time.Duration {
+	remaining := time.Until(time.UnixMilli(stored.RefreshRetryAtMs))
+	// Ignore a stale deadline after a local clock rollback.
+	if remaining > refreshMaxCooldown {
+		return 0
+	}
+	return max(remaining, 0)
+}
+
+func refreshRateLimitError(delay time.Duration) error {
+	seconds := ratelimit.Info{RetryAfter: delay}.RetryAfterSeconds()
+	return errs.NewAPIError(errs.SubtypeRateLimit, "token refresh rate limited (HTTP 429)").
+		WithCode(http.StatusTooManyRequests).WithRetryable().WithRetryAfterSeconds(seconds)
+}
+
+// Only an early refresh can use the current access token. Never extend
+// its expiry or rely on a clock that failed to synchronize.
+func rateLimitedAccess(stored *StoredUAToken, clockSyncFailed bool, delay time.Duration) (*StoredUAToken, error) {
+	if !clockSyncFailed && stored.ExpiresAt > tokenNow(stored).Add(refreshAccessMargin).UnixMilli() {
+		return stored, nil
+	}
+	return nil, refreshRateLimitError(delay)
 }
 
 // doRefreshToken calibrates DPoP time, then refreshes only if still needed.
@@ -278,8 +309,11 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts UATCallOp
 		}
 		proofKey = binding.Key()
 	}
+	// Reuse a recent calibration during cooldown only. An apparent
+	// refresh-token expiry still needs the usual clock check.
+	reuseClock := refreshCooldown(stored) > 0 && !needsDPoPClockSync(stored) && TokenStatus(stored) == "needs_refresh"
 	clockSyncFailed := false
-	if proofKey != nil {
+	if proofKey != nil && !reuseClock {
 		if err := synchronizeStoredTokenClock(ctx, httpClient, opts, stored, proofKey); err != nil {
 			problem, ok := errs.ProblemOf(err)
 			if ctx.Err() != nil || !ok || problem.Subtype != errs.SubtypeDPoPClockSyncFailed {
@@ -312,6 +346,9 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts UATCallOp
 	}
 	if stored.RefreshToken == "" {
 		return nil, newExpiredWithoutRefreshTokenError(opts)
+	}
+	if remaining := refreshCooldown(stored); remaining > 0 {
+		return rateLimitedAccess(stored, clockSyncFailed, remaining)
 	}
 	if proofKey != nil {
 		if err := opts.DPoPKeyStore.RequireKeyWritableContext(ctx, proofKey); err != nil {
@@ -352,6 +389,30 @@ func doRefreshToken(ctx context.Context, httpClient *http.Client, opts UATCallOp
 		}
 
 		switch result.action {
+		case refreshRateLimited:
+			// A 429 says nothing about whether an earlier attempt rotated the token.
+			// In that case do not serve the old access token or change the record.
+			if uncertain {
+				return nil, refreshRateLimitError(result.retryAfter)
+			}
+			delay := min(result.retryAfter, refreshMaxCooldown)
+			if delay <= 0 {
+				delay = refreshDefaultCooldown
+			}
+			updated := *stored
+			updated.RefreshRetryAtMs = time.Now().Add(delay).UnixMilli()
+			if clockSyncFailed {
+				// A failed heartbeat supersedes any earlier calibration within the TTL.
+				updated.ClockSyncedAtMs = 0
+			}
+			current, swapped, saveErr := compareAndSwapStoredToken(opts.AppId, opts.UserOpenId, stored, &updated)
+			if saveErr != nil {
+				return nil, saveErr
+			}
+			if !swapped {
+				return resolveStoredTokenGenerationConflict(current, opts.UserOpenId)
+			}
+			return rateLimitedAccess(&updated, clockSyncFailed, delay)
 		case refreshRetryAndPreserve, refreshRetryAndClear:
 			ordinaryAttempts++
 			if result.action == refreshRetryAndClear {
@@ -513,6 +574,13 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 	}
 	defer resp.Body.Close()
 	logHTTPResponse(resp)
+
+	// Gateways can return plain text or unrelated JSON for a rejected request.
+	// Classify the HTTP status before applying OAuth token disposition rules.
+	if resp.StatusCode == http.StatusTooManyRequests {
+		rate := ratelimit.ParseHeaders(resp.Header, localReceiveTime)
+		return refreshResult{action: refreshRateLimited, retryAfter: rate.RetryAfter}
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
