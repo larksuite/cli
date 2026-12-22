@@ -92,53 +92,61 @@ var ImMessagesSearch = common.Shortcut{
 			return err
 		}
 
-		rawItems, hasMore, nextPageToken, truncatedByLimit, pageLimit, notice, err := searchMessages(runtime, req)
+		// Unlike other IM lists, an explicit --page-limit enables pagination
+		// by itself, and --page-all without a limit fetches up to 40 pages.
+		autoPaginate, limit := messagesSearchPaginationConfig(runtime)
+		if !autoPaginate {
+			limit = 1
+		}
+		var result messagesSearchResult
+		pagination, err := common.PaginateIntoWithLimit(runtime, common.PageRequest{
+			Method: http.MethodPost,
+			Path:   "/open-apis/im/v1/messages/search",
+			Params: messageListPageParams(req.params),
+			Body:   req.body,
+		}, &result, limit)
 		if err != nil {
 			return err
 		}
 
-		if len(rawItems) == 0 {
-			outData := map[string]interface{}{
-				"messages":   []interface{}{},
-				"total":      0,
-				"has_more":   hasMore,
-				"page_token": nextPageToken,
+		// CSV and NDJSON already emit a structured pagination diagnostic on stderr.
+		format, _ := output.ParseFormat(runtime.Format)
+		if autoPaginate && !pagination.Complete && format != output.FormatCSV && format != output.FormatNDJSON {
+			// A jq projection can discard both copies of the cursor from stdout.
+			token := ""
+			if runtime.JqExpr != "" {
+				token = fmt.Sprintf(" %q", pagination.NextToken)
 			}
-			if notice != "" {
-				outData["notice"] = notice
-			}
-			runtime.OutFormat(outData, nil, func(w io.Writer) {
+			fmt.Fprintf(runtime.IO().ErrOut, "[pagination] reached page limit (%d) while has_more=true; result is incomplete. Resume with --page-token%s.\n", limit, token)
+		}
+
+		meta := &output.Meta{Pagination: pagination}
+		outData := map[string]interface{}{
+			"has_more":   result.hasMore,
+			"page_token": result.pageToken,
+		}
+		if result.notice != "" {
+			outData["notice"] = result.notice
+		}
+		messageIds := result.messageIDs
+		if len(messageIds) == 0 {
+			outData["messages"] = []interface{}{}
+			outData["total"] = 0
+			runtime.OutFormat(outData, meta, func(w io.Writer) {
 				fmt.Fprintln(w, "No matching messages found.")
 			})
 			return nil
-		}
-
-		messageIds := make([]string, 0, len(rawItems))
-		for _, item := range rawItems {
-			if itemMap, ok := item.(map[string]interface{}); ok {
-				if metaData, ok := itemMap["meta_data"].(map[string]interface{}); ok {
-					if id, ok := metaData["message_id"].(string); ok && id != "" {
-						messageIds = append(messageIds, id)
-					}
-				}
-			}
 		}
 
 		// ── Step 2: Batch fetch message details (mget) ──
 		msgItems, err := batchMGetMessages(runtime, messageIds)
 		if err != nil {
 			// Fallback when mget fails: return ID list only
-			outData := map[string]interface{}{
-				"message_ids": messageIds,
-				"total":       len(messageIds),
-				"has_more":    hasMore,
-				"page_token":  nextPageToken,
-				"note":        "failed to fetch message details, returning ID list only",
-			}
-			if notice != "" {
-				outData["notice"] = notice
-			}
-			runtime.OutFormat(outData, nil, func(w io.Writer) {
+			pagination.Items = len(messageIds)
+			outData["message_ids"] = messageIds
+			outData["total"] = len(messageIds)
+			outData["note"] = "failed to fetch message details, returning ID list only"
+			runtime.OutFormat(outData, meta, func(w io.Writer) {
 				fmt.Fprintf(w, "Found %d messages (failed to fetch details):\n", len(messageIds))
 				for _, id := range messageIds {
 					fmt.Fprintln(w, " ", id)
@@ -208,16 +216,10 @@ var ImMessagesSearch = common.Shortcut{
 			convertlib.EnrichReactions(runtime, enriched)
 		}
 
-		outData := map[string]interface{}{
-			"messages":   enriched,
-			"total":      len(enriched),
-			"has_more":   hasMore,
-			"page_token": nextPageToken,
-		}
-		if notice != "" {
-			outData["notice"] = notice
-		}
-		runtime.OutFormat(outData, nil, func(w io.Writer) {
+		pagination.Items = len(enriched)
+		outData["messages"] = enriched
+		outData["total"] = len(enriched)
+		runtime.OutFormat(outData, meta, func(w io.Writer) {
 			if len(enriched) == 0 {
 				fmt.Fprintln(w, "No matching messages found.")
 				return
@@ -246,14 +248,7 @@ var ImMessagesSearch = common.Shortcut{
 				rows = append(rows, row)
 			}
 			output.PrintTable(w, rows)
-			moreHint := ""
-			if hasMore {
-				moreHint = " (more available, use --page-token to fetch next page)"
-			}
-			fmt.Fprintf(w, "\n%d search result(s)%s\n", len(enriched), moreHint)
-			if truncatedByLimit {
-				fmt.Fprintf(w, "warning: stopped after fetching %d page(s); use --page-limit, --page-all, or --page-token to continue\n", pageLimit)
-			}
+			fmt.Fprintf(w, "\n%d search result(s)\n", len(enriched))
 		})
 		return nil
 	},
@@ -401,61 +396,40 @@ func messagesSearchPaginationConfig(runtime *common.RuntimeContext) (autoPaginat
 	return autoPaginate, pageLimit
 }
 
-// searchMessages fetches message search pages and returns the first server notice.
-func searchMessages(runtime *common.RuntimeContext, req *messagesSearchRequest) ([]interface{}, bool, string, bool, int, string, error) {
-	autoPaginate, pageLimit := messagesSearchPaginationConfig(runtime)
-	pageToken := ""
-	if tokens := req.params["page_token"]; len(tokens) > 0 {
-		pageToken = tokens[0]
+type messagesSearchPage struct {
+	Items []struct {
+		MetaData struct {
+			MessageID string `json:"message_id"`
+		} `json:"meta_data"`
+	} `json:"items"`
+	Notice        string `json:"notice"`
+	HasMore       bool   `json:"has_more"`
+	PageToken     string `json:"page_token"`
+	NextPageToken string `json:"next_page_token"`
+}
+
+type messagesSearchResult struct {
+	messageIDs []string
+	notice     string
+	hasMore    bool
+	pageToken  string
+}
+
+func (r *messagesSearchResult) AddPage(page messagesSearchPage) error {
+	for _, item := range page.Items {
+		if id := item.MetaData.MessageID; id != "" {
+			r.messageIDs = append(r.messageIDs, id)
+		}
 	}
-
-	pageSize := strconv.Itoa(messagesSearchDefaultPageSize)
-	if sizes := req.params["page_size"]; len(sizes) > 0 {
-		pageSize = sizes[0]
+	if r.notice == "" {
+		r.notice = page.Notice
 	}
-
-	var (
-		allItems         []interface{}
-		lastHasMore      bool
-		lastPageToken    string
-		truncatedByLimit bool
-		pageCount        int
-		notice           string
-	)
-
-	for {
-		pageCount++
-		params := larkcore.QueryParams{
-			"page_size": []string{pageSize},
-		}
-		if pageToken != "" {
-			params["page_token"] = []string{pageToken}
-		}
-
-		searchData, err := runtime.DoAPIJSONTyped(http.MethodPost, "/open-apis/im/v1/messages/search", params, req.body)
-		if err != nil {
-			return nil, false, "", false, pageLimit, "", err
-		}
-
-		if notice == "" {
-			notice, _ = searchData["notice"].(string)
-		}
-		items, _ := searchData["items"].([]interface{})
-		allItems = append(allItems, items...)
-		lastHasMore, lastPageToken = common.PaginationMeta(searchData)
-
-		if !autoPaginate || !lastHasMore || lastPageToken == "" {
-			break
-		}
-		if pageCount >= pageLimit {
-			truncatedByLimit = true
-			break
-		}
-
-		pageToken = lastPageToken
+	r.hasMore = page.HasMore
+	r.pageToken = page.PageToken
+	if r.pageToken == "" {
+		r.pageToken = page.NextPageToken
 	}
-
-	return allItems, lastHasMore, lastPageToken, truncatedByLimit, pageLimit, notice, nil
+	return nil
 }
 
 // batchMGetMessages fetches message details in API-sized batches.

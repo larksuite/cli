@@ -55,11 +55,21 @@ func PaginateInto[T any](runtime *RuntimeContext, request PageRequest, dst PageA
 type pageDelayWaiter func(context.Context, time.Duration) error
 
 func paginateInto[T any](runtime *RuntimeContext, request PageRequest, dst PageAccumulator[T], wait pageDelayWaiter) (*output.PaginationMeta, error) {
-	meta := &output.PaginationMeta{}
 	policy, err := resolvePaginationPolicy(runtime)
 	if err != nil {
-		return meta, err
+		return &output.PaginationMeta{}, err
 	}
+	return paginateWithPolicy(runtime, request, dst, policy, wait)
+}
+
+// PaginateIntoWithLimit uses the shared walk for commands that already resolve
+// their own page budget and have no inter-page delay flag.
+func PaginateIntoWithLimit[T any](runtime *RuntimeContext, request PageRequest, dst PageAccumulator[T], maxPages int) (*output.PaginationMeta, error) {
+	return paginateWithPolicy(runtime, request, dst, paginationPolicy{maxPages: maxPages}, waitPageDelay)
+}
+
+func paginateWithPolicy[T any](runtime *RuntimeContext, request PageRequest, dst PageAccumulator[T], policy paginationPolicy, wait pageDelayWaiter) (*output.PaginationMeta, error) {
+	meta := &output.PaginationMeta{}
 	ctx := runtime.Ctx()
 	if ctx == nil {
 		ctx = context.Background()
