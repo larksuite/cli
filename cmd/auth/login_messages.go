@@ -72,7 +72,7 @@ var loginMsgEn = &loginMsg{
 
 func renderAgentTimeoutHintZh(context recovery.RenderContext) string {
 	profileInstruction := ""
-	if context.Profile != "" {
+	if context.HasProfile() {
 		profileInstruction = "，并使用 " + context.InlineAuthLoginCommand("") + " 保留显式 --profile"
 	}
 	return "[AI agent] 此命令最长阻塞约 10 分钟，等待用户在浏览器内完成授权。请确保 runner 的 timeout >= 600s。若你的 harness 或 agent 工具只会把最终回复发给用户，请沿用原请求的 --scope、--domain 或 --recommend 选择以及任何 --exclude 值" +

@@ -14,8 +14,13 @@ type RenderContext struct {
 	ProfileFromFlag bool
 }
 
+// HasProfile reports whether a recovery command must preserve a profile selection.
+func (c RenderContext) HasProfile() bool {
+	return c.Profile != "" || c.ProfileFromFlag
+}
+
 func (c RenderContext) withProfile(command string) string {
-	if c.Profile != "" || c.ProfileFromFlag {
+	if c.HasProfile() {
 		// The equals form keeps a leading-dash profile value attached to its flag;
 		// single-quote escaping prevents shell expansion or argument splitting.
 		command += " --profile=" + shellQuote(c.Profile)
