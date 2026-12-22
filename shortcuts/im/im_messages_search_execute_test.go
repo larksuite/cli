@@ -65,6 +65,7 @@ func TestImMessagesSearchExecuteAutoPaginationBatches(t *testing.T) {
 	var (
 		searchPageTokens []string
 		mgetBatchSizes   []int
+		mgetIDs          []string
 		chatBatchSizes   []int
 	)
 
@@ -104,6 +105,7 @@ func TestImMessagesSearchExecuteAutoPaginationBatches(t *testing.T) {
 		case strings.Contains(req.URL.Path, "/open-apis/im/v1/messages/mget"):
 			ids := req.URL.Query()["message_ids"]
 			mgetBatchSizes = append(mgetBatchSizes, len(ids))
+			mgetIDs = append(mgetIDs, ids...)
 			return shortcutJSONResponse(200, map[string]interface{}{
 				"code": 0,
 				"data": map[string]interface{}{
@@ -142,6 +144,11 @@ func TestImMessagesSearchExecuteAutoPaginationBatches(t *testing.T) {
 	}
 	if !reflect.DeepEqual(mgetBatchSizes, []int{50, 5}) {
 		t.Fatalf("mget batch sizes = %#v, want %#v", mgetBatchSizes, []int{50, 5})
+	}
+	for i, id := range mgetIDs {
+		if want := fmt.Sprintf("om_%03d", i+1); id != want {
+			t.Fatalf("mget ID at index %d = %q, want %q", i, id, want)
+		}
 	}
 	if !reflect.DeepEqual(chatBatchSizes, []int{50, 5}) {
 		t.Fatalf("chat batch sizes = %#v, want %#v", chatBatchSizes, []int{50, 5})
