@@ -16,6 +16,7 @@ type CommandID string
 // notices, diagnostics, and flag projection on the same exact-path vocabulary.
 const (
 	CommandAuthLogin               CommandID = "auth/login"
+	CommandAuthStatus              CommandID = "auth/status"
 	CommandConfig                  CommandID = "config"
 	CommandConfigInit              CommandID = "config/init"
 	CommandConfigBind              CommandID = "config/bind"

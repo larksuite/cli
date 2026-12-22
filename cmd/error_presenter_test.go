@@ -131,6 +131,12 @@ func TestRootErrorPresenterUsesDeclaredScopesForCanonicalPermissionRecovery(t *t
 		}
 	}
 
+	hiddenStatus := surface.NewPlan(map[surface.CommandID]surface.CommandState{surface.CommandAuthStatus: surface.CommandConcealed})
+	withoutStatus := presentRootError(f, source, recovery.NewProjector(func() *surface.Plan { return hiddenStatus })).(*errs.PermissionError)
+	if !strings.Contains(withoutStatus.Hint, "missing from the user's grant for this profile, run `lark-cli auth login") {
+		t.Fatalf("unexpected recovery with auth status concealed: %q", withoutStatus.Hint)
+	}
+
 	const serverScope = "calendar:calendar.event:read:server"
 	serverSource := errclass.BuildAPIError(
 		map[string]any{

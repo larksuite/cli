@@ -24,7 +24,6 @@ import (
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/i18n"
 	"github.com/larksuite/cli/internal/output"
-	"github.com/larksuite/cli/internal/recovery"
 	"github.com/larksuite/cli/internal/registry"
 	"github.com/larksuite/cli/shortcuts"
 	"github.com/larksuite/cli/shortcuts/common"
@@ -164,7 +163,7 @@ func authLoginRun(opts *LoginOptions, resolver domainResolver) error {
 		}
 	}
 	msg := getLoginMsg(lang)
-	renderContext := recovery.RenderContext{Profile: f.Invocation.Profile}
+	renderContext := f.Invocation.RecoveryContext()
 
 	log := func(format string, a ...interface{}) {
 		if !opts.JSON {
@@ -533,7 +532,7 @@ func authLoginPollDeviceCode(opts *LoginOptions, config *core.CliConfig, msg *lo
 	// when running on an interactive terminal — the agent-oriented
 	// instructions only matter for piped / harness environments.
 	if !opts.JSON && f.IOStreams != nil && !f.IOStreams.IsTerminal {
-		fmt.Fprintln(f.IOStreams.ErrOut, msg.AgentTimeoutHint(recovery.RenderContext{Profile: f.Invocation.Profile}))
+		fmt.Fprintln(f.IOStreams.ErrOut, msg.AgentTimeoutHint(f.Invocation.RecoveryContext()))
 	}
 	log(msg.WaitingAuth)
 	result, err := pollLoginDeviceToken(opts.Ctx, httpClient, config, clientAuth, opts.DeviceCode, 5, 600, f.IOStreams.ErrOut)

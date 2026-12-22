@@ -9,13 +9,13 @@ import "strings"
 // rendering. It belongs to one command-tree build; business error producers do
 // not receive it and therefore remain independent of CLI invocation details.
 type RenderContext struct {
-	// Profile is the explicit --profile override from this invocation. An empty
-	// value means recovery commands retain their historical profile-free form.
 	Profile string
+	// An explicit --profile= suppresses the environment's profile selection.
+	ProfileFromFlag bool
 }
 
 func (c RenderContext) withProfile(command string) string {
-	if c.Profile != "" {
+	if c.Profile != "" || c.ProfileFromFlag {
 		// The equals form keeps a leading-dash profile value attached to its flag;
 		// single-quote escaping prevents shell expansion or argument splitting.
 		command += " --profile=" + shellQuote(c.Profile)
