@@ -133,6 +133,23 @@ lark-cli auth login --recommend
 lark-cli auth status
 ```
 
+<details>
+<summary>检查云端 Agent 的登录状态并预演文档写入</summary>
+
+请在 Agent 实际执行命令的环境中检查。云端工作区的 CLI 安装和登录状态可能与本机不同。
+
+```bash
+# 在线验证当前登录状态（需要联网）
+lark-cli auth status --verify
+
+# 以用户身份预览文档创建请求，不会创建文档
+lark-cli docs +create --as user --doc-format markdown --content '# 会议纪要' --dry-run
+```
+
+预演会显示即将发送的请求。预演成功并不代表已获得写入权限。
+
+</details>
+
 
 ## Agent Skills
 
