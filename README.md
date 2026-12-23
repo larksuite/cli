@@ -141,10 +141,13 @@ Run these checks where the agent runs its commands. A cloud workspace may have a
 ```bash
 # Check the current login with the server (requires network access)
 lark-cli auth status --verify
-# Continue only if identities.user.verified is true.
-# Otherwise, check identities.user.status and identities.user.hint.
+```
 
-# Preview a document request as the user without creating a document
+Check `identities.user.verified` in the output. The top-level `verified` field can refer to a bot. If the user field is missing or false, stop and check `identities.user.status` and `identities.user.hint` (if present).
+
+Only when `identities.user.verified` is `true`, preview the request without creating a document.
+
+```bash
 lark-cli docs +create --as user --doc-format markdown --content '# Meeting notes' --dry-run
 ```
 
