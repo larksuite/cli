@@ -133,6 +133,23 @@ lark-cli auth login --recommend
 lark-cli auth status
 ```
 
+<details>
+<summary>Check a cloud agent’s login and preview a document request</summary>
+
+Run these checks where the agent runs its commands. A cloud workspace may have a different CLI installation and login from your local machine.
+
+```bash
+# Check the current login with the server (requires network access)
+lark-cli auth status --verify
+
+# Preview a document request as the user without creating a document
+lark-cli docs +create --as user --doc-format markdown --content '# Meeting notes' --dry-run
+```
+
+The dry run shows the request that would be sent. A successful preview does not confirm write access.
+
+</details>
+
 ## Agent Skills
 
 | Skill                           | Description                                                                                                    |
