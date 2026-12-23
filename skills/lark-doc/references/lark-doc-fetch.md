@@ -128,7 +128,7 @@ lark-cli docs +fetch --doc Z1Fj...tnAc --scope section --start-block-id blkTitle
 |`<sheet>`、`<cite file-type="sheets">`|提取 `token` 和 `sheet-id`，转到 [`lark-sheets`](../../lark-sheets/SKILL.md)|
 |`<bitable>`、`<cite file-type="bitable">`|提取 `token` 和 `table-id`，转到 [`lark-base`](../../lark-base/SKILL.md)|
 |`<vc-transcribe-tab>`|提取 `vc-node-id`，使用 [`lark-meeting`](../../lark-meeting/SKILL.md) 的 `note +detail`|
-|`<synced_reference>`|提取 `src-token` 和 `src-block-id`，读取源文档并定位 block|
+|`<synced_reference>`|提取 `src-token` 和 `src-block-id`，读取源文档并定位 block；需更新内容时按 [`+update`](lark-doc-update.md#更新同步块synced_source--synced_reference) 原位修改源块子内容，勿直接改写引用块|
 
 ## 参考
 
