@@ -34,11 +34,16 @@ type prescription struct {
 const (
 	colsResizeForm = `column width is +cols-resize: --range A:E --width 120 for one uniform width, or --widths '{"A":80,"C:E":120}' for many columns in one call (values are pixels, not Excel character units)`
 	rowsResizeForm = `row height is +rows-resize: --range 2:10 --height 40 for one uniform height, or --heights '{"1":50,"2:20":30}' for many rows in one call (values are pixels, not points)`
+	filterForm     = `create a sheet-level auto-filter with +filter-create --range A1:F100 (omit --properties for an empty header auto-filter, or pass --properties '{"rules":[...]}' to filter rows)`
 )
 
 // unknownSubcommandHints maps a name callers reach for onto the command it
 // meant. A rare spelling stays with the ranker rather than growing this table.
 var unknownSubcommandHints = map[string]prescription{
+	"+freeze":        {Command: "+dim-freeze", Hint: `freeze the first N rows with +dim-freeze --rows N (add --cols M to hold columns too — one call states the whole freeze state)`},
+	"+freeze-header": {Command: "+dim-freeze", Hint: `freeze the header row with +dim-freeze --rows 1 (add --cols M to hold columns too — one call states the whole freeze state)`},
+	"+filter":        {Command: "+filter-create", Hint: filterForm},
+	"+auto-filter":   {Command: "+filter-create", Hint: filterForm},
 	"+sheet-add": {
 		Command: "+sheet-create",
 		Hint:    `create a sub-sheet with +sheet-create --title "…" — this domain spells the verb create, never add; --url / --spreadsheet-token carry over unchanged`,

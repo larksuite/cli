@@ -5,12 +5,15 @@ package base
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/extension/fileio"
 	"github.com/larksuite/cli/internal/vfs/localfileio"
 )
 
@@ -494,5 +497,41 @@ func TestCanonicalSelectAndCompareHelpers(t *testing.T) {
 	}
 	if _, err := resolveTableRef([]map[string]interface{}{{"id": "tbl_1", "name": "Orders"}}, "Missing"); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestLoadJSONInput_PathValidationAttributesFlagAndHint(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	defer func() { _ = os.Chdir(cwd) }()
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+
+	for _, tc := range []struct{ raw, wantHint string }{
+		{"@/not-an-allowed-root/records.json", `cd "/not-an-allowed-root" && ... --json @./records.json`},
+		{"@../outside/records.json", `cd "../outside" && ... --json @./records.json`},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			_, err := loadJSONInput(testPC, tc.raw, "json")
+			if !errors.Is(err, fileio.ErrPathValidation) {
+				t.Fatalf("expected ErrPathValidation, got %v", err)
+			}
+			var verr *errs.ValidationError
+			if !errors.As(err, &verr) {
+				t.Fatalf("expected *errs.ValidationError, got %T", err)
+			}
+			if verr.Param != "--json" || len(verr.Params) != 1 || verr.Params[0].Name != "--json" {
+				t.Errorf("Param=%q Params=%+v, want only --json", verr.Param, verr.Params)
+			}
+			if strings.Contains(verr.Message, "--file") || strings.Contains(verr.Message, "stdin") || strings.Contains(verr.Hint, "stdin") {
+				t.Errorf("unexpected --file/stdin leak: msg=%q hint=%q", verr.Message, verr.Hint)
+			}
+			if !strings.Contains(verr.Hint, tc.wantHint) {
+				t.Errorf("Hint = %q, want substring %q", verr.Hint, tc.wantHint)
+			}
+		})
 	}
 }

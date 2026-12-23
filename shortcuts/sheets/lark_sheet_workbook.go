@@ -739,6 +739,7 @@ var WorkbookCreate = common.Shortcut{
 	Tips: []string{
 		"--values is an optional untyped fill (one JSON 2D array). It writes through the same batched set_cell_range path as --sheets; pair it with --styles to set number formats, colors, merges, and row/col sizes. Partial failure leaves the spreadsheet created but empty.",
 		"--sheets writes typed, type-faithful data (dates → real dates, numbers keep precision) in one step — the create + typed write that +table-put can't do on its own. Mutually exclusive with --values; the new workbook's default sheet becomes the first sheet (no empty Sheet1 left behind).",
+		`To freeze the header row on creation, pass --styles '{"styles":[{"name":"Sheet1","freeze":{"rows":1}}]}'; add a header auto-filter afterward with +filter-create --range A1:F100.`,
 	},
 }
 
