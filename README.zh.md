@@ -141,6 +141,8 @@ lark-cli auth status
 ```bash
 # 在线验证当前登录状态（需要联网）
 lark-cli auth status --verify
+# 仅当 identities.user.verified 为 true 时继续。
+# 否则，请检查 identities.user.status 和 identities.user.hint。
 
 # 以用户身份预览文档创建请求，不会创建文档
 lark-cli docs +create --as user --doc-format markdown --content '# 会议纪要' --dry-run
