@@ -41,14 +41,14 @@ func TestTryNotify_Classify(t *testing.T) {
 		},
 		{
 			name:       "reconnecting with attempt 1",
-			msg:        "trying to reconnect: 1 [conn_id=abc]",
+			msg:        "websocket reconnecting: attempt 1/5",
 			wantState:  protocol.SourceStateReconnecting,
 			wantDetail: "attempt 1",
 			wantCalled: true,
 		},
 		{
 			name:       "reconnecting with attempt 12",
-			msg:        "trying to reconnect: 12",
+			msg:        "websocket reconnecting: attempt 12",
 			wantState:  protocol.SourceStateReconnecting,
 			wantDetail: "attempt 12",
 			wantCalled: true,
@@ -109,5 +109,5 @@ func TestTryNotify_NilNotifySafe(t *testing.T) {
 	lg := &sdkLogger{notify: nil}
 	lg.tryNotify("disconnected to wss://example.com", "")
 	lg.tryNotify("connected to wss://example.com", "")
-	lg.tryNotify("trying to reconnect: 1", "")
+	lg.tryNotify("websocket reconnecting: attempt 1", "")
 }

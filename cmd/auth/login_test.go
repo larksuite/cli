@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -669,21 +668,9 @@ func TestGenericUserAuthorizationStartCommandPassesLoginValidation(t *testing.T)
 	reg.Verify(t)
 }
 
-// TestAuthLoginRun_JSONAbort_StdoutEventOnly_StderrEmpty pins the
-// contract that when --json is set and pollDeviceToken returns OK=false,
-// stdout carries the structured authorization_failed event and stderr is
-// NOT polluted with a typed envelope. The returned error is a bare
-// BareError with ExitAuth so the dispatcher only propagates the exit code
-// without emitting a second envelope on top of the JSON event.
 func TestAuthLoginRun_JSONAbort_StdoutEventOnly_StderrEmpty(t *testing.T) {
 	keyring.MockInit()
 	setupLoginConfigDir(t)
-
-	original := pollDeviceToken
-	t.Cleanup(func() { pollDeviceToken = original })
-	pollDeviceToken = func(ctx context.Context, httpClient *http.Client, ca larkauth.ClientAuth, brand core.LarkBrand, deviceCode string, interval, expiresIn int, errOut io.Writer) (*larkauth.DeviceFlowResult, error) {
-		return &larkauth.DeviceFlowResult{OK: false, Message: "user denied"}, nil
-	}
 
 	f, stdout, stderr, reg := cmdutil.TestFactory(t, &core.CliConfig{
 		ProfileName: "default",
@@ -701,8 +688,15 @@ func TestAuthLoginRun_JSONAbort_StdoutEventOnly_StderrEmpty(t *testing.T) {
 			"verification_uri":          "https://example.com/verify",
 			"verification_uri_complete": "https://example.com/verify?code=123",
 			"expires_in":                240,
-			"interval":                  0,
+			"interval":                  1,
 		},
+	})
+
+	reg.Register(&httpmock.Stub{
+		Method: http.MethodPost,
+		URL:    core.OAuthTokenV3Path,
+		Status: http.StatusBadRequest,
+		Body:   map[string]string{"error": "access_denied", "error_description": "user denied"},
 	})
 
 	err := authLoginRun(&LoginOptions{

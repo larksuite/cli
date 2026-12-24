@@ -31,7 +31,12 @@ type heartbeatResponse struct {
 // request. The calibrated clock is kept on the key; callers decide when the
 // corresponding key metadata becomes part of their token transaction.
 func SynchronizeClock(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, key *Key) error {
-	if key == nil || key.Clock() == nil {
+	return key.Clock().Synchronize(ctx, httpClient, brand)
+}
+
+// Synchronize calibrates the clock even when a replacement grant needs no key.
+func (clock *AdjustableClock) Synchronize(ctx context.Context, httpClient *http.Client, brand core.LarkBrand) error {
+	if clock == nil {
 		return clockSyncError(errors.New("DPoP key clock is unavailable"))
 	}
 	if httpClient == nil {
@@ -63,7 +68,7 @@ func SynchronizeClock(ctx context.Context, httpClient *http.Client, brand core.L
 	if err != nil || serverUnix <= 0 {
 		return clockSyncError(fmt.Errorf("heartbeat returned invalid server time %q", result.Data.Now))
 	}
-	key.Clock().SetServerTime(time.Unix(serverUnix, 0), localReceiveTime)
+	clock.SetServerTime(time.Unix(serverUnix, 0), localReceiveTime)
 	return nil
 }
 

@@ -192,7 +192,7 @@ func TestRootErrorPresenterUsesDeclaredScopesForCanonicalPermissionRecovery(t *t
 }
 
 func TestRootErrorPresenterPreservesPermissionGuidanceWhenAuthLoginIsConcealed(t *testing.T) {
-	const authorizationFallback = "obtain or refresh a user credential through this distribution's supported authorization flow, have the user complete authorization, then retry\ncurrent command requires scope(s): im:message"
+	const authorizationFallback = "obtain or refresh a user credential through supported authorization flow, have the user complete authorization, then retry\ncurrent command requires scope(s): im:message"
 	tests := []struct {
 		name     string
 		subtype  errs.Subtype

@@ -23,7 +23,7 @@ func TestNewUATCallOptions(t *testing.T) {
 	errOut := &bytes.Buffer{}
 
 	signer := newFakeAuthSigner(t)
-	opts := NewUATCallOptions(cfg, errOut, signer)
+	opts := NewUATCallOptions(cfg, errOut, signer, NewTerminalPolicy())
 
 	if opts.AppId != "app123" {
 		t.Errorf("AppId = %q, want app123", opts.AppId)
@@ -40,7 +40,7 @@ func TestNewUATCallOptions(t *testing.T) {
 	if opts.ErrOut != errOut {
 		t.Error("ErrOut not set correctly")
 	}
-	if opts.AuthMethod != cfg.AuthMethod || opts.KeyLabel != cfg.KeyLabel || opts.Signer != signer {
+	if local, ok := opts.AssertionProvider.(*LocalAssertionProvider); !ok || local.KeyLabel != cfg.KeyLabel || local.Signer != signer {
 		t.Fatal("lost signing-key configuration")
 	}
 	if opts.DPoPMode != cfg.DPoPMode || opts.DPoPKeyStore == nil {

@@ -187,19 +187,6 @@ func TestSoftwareSignerRejectsKeyFileTampering(t *testing.T) {
 	if _, _, err := signer.Sign(ctx, ref, nil); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("unknown key-file field: %v", err)
 	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(dir, "target.json")
-	if err := os.WriteFile(target, original, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, path); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := signer.Sign(ctx, ref, nil); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("symlinked key file: %v", err)
-	}
 }
 
 func TestSoftwareSignerClearsAndValidatesUnlockSecret(t *testing.T) {

@@ -23,7 +23,7 @@ type transportPolicyBuilder func(http.RoundTripper) http.RoundTripper
 type sdkBootstrapRedirectContextKey struct{}
 
 var (
-	// larkws pins this client during package initialization.
+	// Pin the client before any host replacement of http.DefaultClient.
 	sdkBootstrapHTTPClient = http.DefaultClient
 	installDefaultClientMu sync.Mutex
 )
@@ -215,7 +215,10 @@ func isFollowedRedirect(status int) bool {
 	}
 }
 
-// InstallSDKTransportBridge wraps larkws's captured HTTP bootstrap client. All
+// SDKBootstrapHTTPClient supplies the bridged client to larkws.WithHttpClient.
+func SDKBootstrapHTTPClient() *http.Client { return sdkBootstrapHTTPClient }
+
+// InstallSDKTransportBridge wraps the CLI's HTTP bootstrap client. All
 // requests through that client hit the bridge, but only matched bootstrap
 // traffic uses platform policy. The SDK owns the subsequent WebSocket dial,
 // which does not use this net/http transport.
@@ -233,7 +236,7 @@ func isSDKWebSocketBootstrapRequest(req *http.Request) bool {
 	return req != nil &&
 		req.Method == http.MethodPost &&
 		core.IsPlatformEndpointURL(req.URL) &&
-		req.URL.Path == larkws.GenEndpointUri
+		(req.URL.Path == larkws.GenEndpointUri || req.URL.Path == larkws.GenEndpointByTenantAccessTokenUri)
 }
 
 func installSDKTransportBridge(

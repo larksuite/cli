@@ -268,6 +268,9 @@ func GetConfigPath() string {
 // message text.
 var ErrMalformedConfig = errors.New("malformed config")
 
+// ErrEmptyAppList identifies the empty workspace written by config remove.
+var ErrEmptyAppList = fmt.Errorf("invalid config format: no apps: %w", ErrMalformedConfig)
+
 // LoadMultiAppConfig loads multi-app config from disk.
 func LoadMultiAppConfig() (*MultiAppConfig, error) {
 	data, err := vfs.ReadFile(GetConfigPath())
@@ -280,6 +283,9 @@ func LoadMultiAppConfig() (*MultiAppConfig, error) {
 		return nil, fmt.Errorf("invalid config format: %w: %w", ErrMalformedConfig, err)
 	}
 	if len(multi.Apps) == 0 {
+		if multi.Apps != nil {
+			return nil, ErrEmptyAppList
+		}
 		return nil, fmt.Errorf("invalid config format: no apps: %w", ErrMalformedConfig)
 	}
 	return &multi, nil

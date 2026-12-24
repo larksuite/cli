@@ -17,16 +17,16 @@ import (
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
+	"github.com/larksuite/cli/internal/client"
 	"github.com/larksuite/cli/internal/event"
 )
 
 const maxEventBodyBytes = 1 << 20 // bound per-subscriber sendCh memory under runaway payloads
 
 type FeishuSource struct {
-	AppID     string
-	AppSecret string
-	Domain    string
-	Logger    *log.Logger
+	Auth   client.WebSocketAuth
+	Domain string
+	Logger *log.Logger
 }
 
 func (s *FeishuSource) Name() string { return "feishu-websocket" }
@@ -40,7 +40,8 @@ func (s *FeishuSource) Start(ctx context.Context, eventTypes []string, emit func
 		d.OnCustomizedEvent(et, rawHandler)
 	}
 
-	opts := []larkws.ClientOption{larkws.WithEventHandler(d)}
+	auth := s.Auth
+	opts := []larkws.ClientOption{auth.Configure, larkws.WithEventHandler(d)}
 	if s.Domain != "" {
 		opts = append(opts, larkws.WithDomain(s.Domain))
 	}
@@ -52,7 +53,7 @@ func (s *FeishuSource) Start(ctx context.Context, eventTypes []string, emit func
 	if notify != nil {
 		notify(sourceStateConnecting, "")
 	}
-	cli := larkws.NewClient(s.AppID, s.AppSecret, opts...)
+	cli := larkws.NewClient(auth.Config.AppID, auth.Config.AppSecret, opts...)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- cli.Start(ctx) }()
@@ -61,6 +62,9 @@ func (s *FeishuSource) Start(ctx context.Context, eventTypes []string, emit func
 	case <-ctx.Done():
 		return ctx.Err()
 	case err := <-errCh:
+		if auth.Err != nil {
+			return auth.Err
+		}
 		return err
 	}
 }
@@ -143,7 +147,7 @@ func (a *sdkLogger) Error(_ context.Context, args ...interface{}) {
 	a.tryNotify(msg, msg)
 }
 
-var reconnectAttemptRe = regexp.MustCompile(`reconnect:?\s*(\d+)`)
+var reconnectAttemptRe = regexp.MustCompile(`attempt (\d+)`)
 
 // tryNotify uses HasPrefix (not Contains): "connected to" matches inside "disconnected to" otherwise.
 func (a *sdkLogger) tryNotify(msg, errDetail string) {

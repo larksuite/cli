@@ -27,7 +27,7 @@ const (
 	//   - AppSecret: "appsecret:<appId>"
 	//   - Stored TAT: "tat:v1:<sha256(appId)>"
 	//   - UAT (Bearer/DPoP): "uat:v2:<appId>:<userOpenId>"
-	//   - Legacy UAT: "<appId>:<userOpenId>" (read fallback)
+	//   - Legacy UAT: "<appId>:<userOpenId>" (migrated on read when v2 is absent)
 	LarkCliService = "lark-cli"
 )
 

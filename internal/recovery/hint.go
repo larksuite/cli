@@ -104,7 +104,7 @@ func (h Hint) WithFallback(text string) Hint {
 // fallback stay centralized.
 func UserAuthorization(scopes ...string) Hint {
 	scopes = append([]string(nil), scopes...)
-	fallback := "obtain or refresh a user credential through this distribution's supported authorization flow, have the user complete authorization, then retry"
+	fallback := "obtain or refresh a user credential through supported authorization flow, have the user complete authorization, then retry"
 	if len(scopes) > 0 {
 		fallback += "\ncurrent command requires scope(s): " + strings.Join(scopes, ", ")
 	}

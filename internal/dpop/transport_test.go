@@ -54,7 +54,7 @@ func transportTestBinding(t *testing.T) (*Binding, *transportTestSigner) {
 		t.Fatal(err)
 	}
 	signer := &transportTestSigner{Signer: newTestStoreSigner("injected", keysigner.SecurityLevelL3), key: private}
-	key := newKey("transport-test-key", &private.PublicKey, signer, NewClock(nil))
+	key := newLocalKey(nil, "transport-test-key", &private.PublicKey, signer, NewClock(nil))
 	binding, err := NewBinding("fixture-token", key)
 	if err != nil {
 		t.Fatal(err)
