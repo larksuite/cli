@@ -73,3 +73,51 @@ func TestDryRun_DegradedEnvironmentStaysHonestAndSideEffectFree(t *testing.T) {
 		t.Error("dry-run created the output directory; the preview performed a side effect")
 	}
 }
+
+func TestDryRun_CardActionFetchCardContentParam(t *testing.T) {
+	snap := compileCatalog()
+
+	runDry := func(args ...string) (map[string]string, error) {
+		f, stdout, _, _ := cmdutil.TestFactory(t, &core.CliConfig{AppID: "cli_test"})
+		cmd := NewCmdConsume(f, snap)
+		cmd.SetArgs(append([]string{"card.action.trigger", "--as", "bot", "--dry-run"}, args...))
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		if err := cmd.Execute(); err != nil {
+			return nil, err
+		}
+		var env struct {
+			Data struct {
+				Decision struct {
+					Params map[string]string `json:"params"`
+				} `json:"decision"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal dry-run output: %v\n%s", err, stdout.String())
+		}
+		return env.Data.Decision.Params, nil
+	}
+
+	gotDefault, err := runDry()
+	if err != nil {
+		t.Fatalf("default dry-run failed: %v", err)
+	}
+	if gotDefault["fetch_card_content"] != "true" {
+		t.Errorf("default fetch_card_content = %q, want true", gotDefault["fetch_card_content"])
+	}
+
+	gotSkipped, err := runDry("--param", "fetch_card_content=false")
+	if err != nil {
+		t.Fatalf("opt-out dry-run failed: %v", err)
+	}
+	if gotSkipped["fetch_card_content"] != "false" {
+		t.Errorf("opt-out fetch_card_content = %q, want false", gotSkipped["fetch_card_content"])
+	}
+
+	_, err = runDry("--param", "fetch_card_content=invalid")
+	if err == nil {
+		t.Fatal("invalid boolean value must fail validation")
+	}
+	assertInvalidArgumentParam(t, err, "--param")
+}

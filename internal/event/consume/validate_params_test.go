@@ -62,3 +62,57 @@ func TestValidateParams_DefaultAppliedAndValidPasses(t *testing.T) {
 		t.Errorf("default not applied, params=%v", params)
 	}
 }
+
+func TestValidateParams_BoolValid(t *testing.T) {
+	def := &event.KeyDefinition{
+		Key: "x.test",
+		Params: []event.ParamDef{
+			{Name: "fetch_card_content", Type: event.ParamBool, Default: "true"},
+		},
+	}
+	for _, val := range []string{"true", "false", "TRUE", " False "} {
+		params := map[string]string{"fetch_card_content": val}
+		if err := validateParams(def, params); err != nil {
+			t.Errorf("value %q should be valid bool, got: %v", val, err)
+		}
+	}
+	params := map[string]string{}
+	if err := validateParams(def, params); err != nil {
+		t.Fatalf("default bool param should pass, got: %v", err)
+	}
+	if params["fetch_card_content"] != "true" {
+		t.Errorf("default not applied, params=%v", params)
+	}
+}
+
+func TestValidateParams_BoolInvalid(t *testing.T) {
+	def := &event.KeyDefinition{
+		Key: "x.test",
+		Params: []event.ParamDef{
+			{Name: "fetch_card_content", Type: event.ParamBool, Default: "true"},
+		},
+	}
+	for _, val := range []string{"", "yes", "1", "flase"} {
+		requireParamValidationError(t, validateParams(def, map[string]string{"fetch_card_content": val}))
+	}
+}
+
+func TestValidateParams_NilMapWithDefault(t *testing.T) {
+	optionalDef := &event.KeyDefinition{
+		Key: "x.test",
+		Params: []event.ParamDef{
+			{Name: "fetch_card_content", Type: event.ParamBool, Default: "true"},
+		},
+	}
+	if err := validateParams(optionalDef, nil); err != nil {
+		t.Fatalf("nil params with optional default should not fail or panic, got: %v", err)
+	}
+
+	requiredDef := &event.KeyDefinition{
+		Key: "x.test",
+		Params: []event.ParamDef{
+			{Name: "mode", Required: true, Default: "x"},
+		},
+	}
+	requireParamValidationError(t, validateParams(requiredDef, nil))
+}

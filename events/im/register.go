@@ -30,9 +30,17 @@ func Keys() []event.KeyDefinition {
 		{
 			Key:              "card.action.trigger",
 			DisplayName:      "Card action",
-			Description:      "Triggered when a user interacts with an interactive card (button click, form submit, dropdown select, etc.). Output includes: token (valid 30 min, max 2 updates), action details (tag, value, name, form_value), and card_content (original card in userDSL text format, auto-fetched at consume time). To update the card: parse card_content to understand the current state, construct the new card JSON, then call `lark-cli api POST /open-apis/interactive/v1/card/update` with the token (see lark-im-card-action-reply.md).",
+			Description:      "Triggered when a user interacts with an interactive card (button click, form submit, dropdown select, etc.). Output includes: token (valid 30 min, max 2 updates), action details (tag, value, name, form_value), and card_content (original card in userDSL text format, auto-fetched at consume time unless --param fetch_card_content=false). To update the card: parse card_content to understand the current state, construct the new card JSON, then call `lark-cli api POST /open-apis/interactive/v1/card/update` with the token (see lark-im-card-action-reply.md).",
 			EventType:        "card.action.trigger",
 			SubscriptionType: event.SubTypeCallback,
+			Params: []event.ParamDef{
+				{
+					Name:        paramFetchCardContent,
+					Type:        event.ParamBool,
+					Default:     "true",
+					Description: "Auto-fetch original card JSON into card_content via message get API. Set to false to skip the fetch and reduce callback latency.",
+				},
+			},
 			Schema: event.SchemaDef{
 				Custom: &event.SchemaSpec{Type: reflect.TypeOf(CardActionTriggerOutput{})},
 			},

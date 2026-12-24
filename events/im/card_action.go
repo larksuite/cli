@@ -12,6 +12,8 @@ import (
 	"github.com/larksuite/cli/internal/event/processing"
 )
 
+const paramFetchCardContent = "fetch_card_content"
+
 // CardActionTriggerOutput is the flattened shape for card.action.trigger.
 type CardActionTriggerOutput struct {
 	Type        string `json:"type"                    desc:"Event type; always card.action.trigger"`
@@ -31,10 +33,10 @@ type CardActionTriggerOutput struct {
 	Options     string `json:"options,omitempty"       desc:"Selected options, comma-separated (for multi-select)"`
 	Checked     bool   `json:"checked"                 desc:"Checkbox state (for checkbox elements)"`
 	Timezone    string `json:"timezone,omitempty"      desc:"User timezone for date/time picker interactions"`
-	CardContent string `json:"card_content,omitempty"  desc:"Original card JSON content (body.content) auto-fetched via message get API at consume time using message_id; empty if message_id absent or fetch fails"`
+	CardContent string `json:"card_content,omitempty"  desc:"Original card JSON content (body.content) auto-fetched via message get API at consume time using message_id; empty if message_id absent, fetch fails, or fetch_card_content=false"`
 }
 
-func processCardAction(ctx context.Context, rt event.APIClient, raw *event.RawEvent, _ map[string]string) (json.RawMessage, error) {
+func processCardAction(ctx context.Context, rt event.APIClient, raw *event.RawEvent, params map[string]string) (json.RawMessage, error) {
 	var envelope struct {
 		Event struct {
 			Operator struct {
@@ -87,11 +89,19 @@ func processCardAction(ctx context.Context, rt event.APIClient, raw *event.RawEv
 		Timezone:    envelope.Event.Action.Timezone,
 	}
 
-	if out.MessageID != "" && rt != nil {
+	if shouldFetchCardContent(params) && out.MessageID != "" && rt != nil {
 		out.CardContent = fetchCardUserDSL(ctx, rt, out.MessageID)
 	}
 
 	return json.Marshal(out)
+}
+
+func shouldFetchCardContent(params map[string]string) bool {
+	raw, ok := params[paramFetchCardContent]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return true
+	}
+	return !strings.EqualFold(strings.TrimSpace(raw), "false")
 }
 
 // fetchCardUserDSL gets the card message content via message get API.

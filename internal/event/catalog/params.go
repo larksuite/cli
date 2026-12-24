@@ -16,7 +16,7 @@ import (
 // runtime host would refuse.
 func ValidateParams(def *KeyDefinition, params map[string]string) error {
 	for _, p := range def.Params {
-		if _, ok := params[p.Name]; !ok && p.Default != "" {
+		if _, ok := params[p.Name]; !ok && p.Default != "" && params != nil {
 			params[p.Name] = p.Default
 		}
 	}
@@ -57,6 +57,24 @@ func ValidateParams(def *KeyDefinition, params map[string]string) error {
 			"unknown param %q for EventKey %s. valid params: %s", k, def.Key, strings.Join(validNames, ", ")).
 			WithParam("--param").
 			WithHint("run `lark-cli event schema %s` for details", def.Key)
+	}
+	for _, p := range def.Params {
+		if p.Type != ParamBool {
+			continue
+		}
+		v, ok := params[p.Name]
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "false":
+		default:
+			return errs.NewValidationError(errs.SubtypeInvalidArgument,
+				"invalid boolean value %q for param %q on EventKey %s: expected true or false",
+				v, p.Name, def.Key).
+				WithParam("--param").
+				WithHint("pass --param %s=true or --param %s=false; run `lark-cli event schema %s` for details", p.Name, p.Name, def.Key)
+		}
 	}
 	return nil
 }
