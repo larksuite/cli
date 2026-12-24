@@ -1182,3 +1182,34 @@ func TestDPoPUATClockSyncFailuresPreserveCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestRefreshOnceExpiredContextStopsAndPreserves(t *testing.T) {
+	setupStoredTokenTest(t)
+	stored := newRefreshTestToken()
+	if err := SetStoredToken(stored); err != nil {
+		t.Fatalf("SetStoredToken() error = %v", err)
+	}
+	opts := newRefreshTestOptions(stored)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	var calls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, req.Context().Err()
+	})}
+
+	result := refreshOnce(ctx, client, ResolveOAuthEndpoints(opts.Domain).Token,
+		ClientAuth{AppID: opts.AppId, AppSecret: opts.AppSecret}, opts, stored, nil, true)
+	if result.action != refreshStopAndPreserve {
+		t.Fatalf("action = %d, want refreshStopAndPreserve", result.action)
+	}
+	if !errors.Is(result.err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context.DeadlineExceeded", result.err)
+	}
+	if calls.Load() > 1 {
+		t.Fatalf("HTTP calls = %d, want at most 1", calls.Load())
+	}
+	if got := mustGetStoredToken(t, stored.AppId, stored.UserOpenId); got == nil || got.RefreshToken != stored.RefreshToken {
+		t.Fatalf("stored token = %#v, want original token preserved", got)
+	}
+}
