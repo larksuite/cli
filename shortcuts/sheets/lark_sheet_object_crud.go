@@ -1066,7 +1066,11 @@ var FilterCreate = common.Shortcut{
 	AuthTypes:   []string{"user", "bot"},
 	HasFormat:   true,
 	Flags:       flagsFor("+filter-create"),
-	Validate:    validateViaInput(filterCreateInput),
+	Tips: []string{
+		`Omit --properties to create an empty header auto-filter: lark-cli sheets +filter-create --url <URL> --sheet-name Sheet1 --range A1:F100`,
+		`To filter rows immediately, pass --properties '{"rules":[{"column_index":"B","conditions":[{"type":"multiValue","compare_type":"equal","values":["A","B"]}]}]}'`,
+	},
+	Validate: validateViaInput(filterCreateInput),
 	DryRun: func(ctx context.Context, runtime *common.RuntimeContext) *common.DryRunAPI {
 		token, _ := resolveSpreadsheetToken(runtime)
 		sheetID, sheetName, _ := resolveSheetSelector(runtime)
@@ -1125,6 +1129,9 @@ func filterCreateInput(runtime flagView, token, sheetID, sheetName string) (map[
 			}
 			props[k] = v
 		}
+	}
+	if _, ok := props["rules"]; !ok {
+		props["rules"] = []interface{}{}
 	}
 	input := map[string]interface{}{
 		"excel_id":   token,

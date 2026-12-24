@@ -11,9 +11,11 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/google/uuid"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -22,6 +24,7 @@ import (
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/extension/fileio"
 	"github.com/larksuite/cli/internal/auth"
+	"github.com/larksuite/cli/internal/charcheck"
 	"github.com/larksuite/cli/internal/client"
 	"github.com/larksuite/cli/internal/cmdmeta"
 	"github.com/larksuite/cli/internal/cmdutil"
@@ -692,6 +695,25 @@ func WrapInputStatErrorTyped(err error, readMsg ...string) error {
 	}
 	return errs.NewValidationError(errs.SubtypeInvalidArgument, "%s: %s", msg, err).
 		WithCause(err)
+}
+
+// InputPathValidationHint formats a recovery hint for a PathValidationError,
+// spelling out a cd + relative-path retry when rawPath has a clean dir/base.
+func InputPathValidationHint(flagName, rawPath string, atPrefix bool) string {
+	const fallback = "the path must stay within the current working directory after resolving .. and symlinks"
+	if strings.TrimSpace(rawPath) == "" || strings.IndexFunc(rawPath, unicode.IsControl) >= 0 || charcheck.RejectControlChars(rawPath, flagName) != nil {
+		return fallback
+	}
+	cleaned := filepath.Clean(rawPath)
+	dir, base := filepath.Dir(cleaned), filepath.Base(cleaned)
+	if dir == "." || base == "." || base == ".." || base == string(filepath.Separator) {
+		return fallback
+	}
+	prefix := "./"
+	if atPrefix {
+		prefix = "@./"
+	}
+	return fmt.Sprintf("file paths must stay within the current working directory; to read from %q, run from that directory: cd %q && ... %s %s", dir, dir, flagName, prefix+base)
 }
 
 // WrapSaveErrorTyped maps a FileIO.Save error to typed validation/internal errors.

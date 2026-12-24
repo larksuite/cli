@@ -389,3 +389,26 @@ func TestValidateSafePathTyped_ReturnsTypedValidation(t *testing.T) {
 		t.Fatalf("expected no error for safe path, got: %v", err)
 	}
 }
+
+func TestInputPathValidationHint(t *testing.T) {
+	for _, tt := range []struct {
+		name, flagName, rawPath, want, reject string
+		atPrefix                              bool
+	}{
+		{"absolute @file", "--json", "/not-an-allowed-root/records.json", `cd "/not-an-allowed-root" && ... --json @./records.json`, "stdin", true},
+		{"parent-relative --file", "--file", "../outside/data.csv", `cd "../outside" && ... --file ./data.csv`, "", false},
+		{"control chars fallback", "--file", "/tmp/bad\nname.csv", "within the current working directory after resolving .. and symlinks", "cd ", false},
+		{"bare filename fallback", "--file", "link.csv", "within the current working directory after resolving .. and symlinks", "cd ", false},
+		{"root path fallback", "--file", "/", "within the current working directory after resolving .. and symlinks", "cd ", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := InputPathValidationHint(tt.flagName, tt.rawPath, tt.atPrefix)
+			if !strings.Contains(got, tt.want) {
+				t.Errorf("got %q, want substring %q", got, tt.want)
+			}
+			if tt.reject != "" && strings.Contains(got, tt.reject) {
+				t.Errorf("got %q, must not contain %q", got, tt.reject)
+			}
+		})
+	}
+}

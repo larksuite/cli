@@ -6,16 +6,19 @@ package drive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 
+	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/extension/fileio"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/httpmock"
-	_ "github.com/larksuite/cli/internal/vfs/localfileio"
+	"github.com/larksuite/cli/internal/vfs/localfileio"
 	"github.com/larksuite/cli/shortcuts/common"
 )
 
@@ -799,5 +802,30 @@ func TestDriveImportFallbackURLForSlides(t *testing.T) {
 	data := decodeDriveEnvelope(t, stdout)
 	if got, want := data["url"], "https://www.feishu.cn/slides/sldcn_imported"; got != want {
 		t.Fatalf("data.url = %#v, want %q (slides fallback)", got, want)
+	}
+}
+
+func TestPreflightDriveImportFile_PathValidationHasParamAndHint(t *testing.T) {
+	withDriveWorkingDir(t, t.TempDir())
+	fio := &localfileio.LocalFileIO{}
+
+	for _, tc := range []struct{ filePath, wantHint string }{
+		{"/not-an-allowed-root/outside.csv", `cd "/not-an-allowed-root" && ... --file ./outside.csv`},
+		{"../outside/sheet.csv", `cd "../outside" && ... --file ./sheet.csv`},
+	} {
+		t.Run(tc.filePath, func(t *testing.T) {
+			spec := driveImportSpec{FilePath: tc.filePath, DocType: "sheet"}
+			_, err := preflightDriveImportFile(fio, &spec)
+			if !errors.Is(err, fileio.ErrPathValidation) {
+				t.Fatalf("expected ErrPathValidation, got %v", err)
+			}
+			var verr *errs.ValidationError
+			if !errors.As(err, &verr) {
+				t.Fatalf("expected *errs.ValidationError, got %T", err)
+			}
+			if verr.Param != "--file" || !strings.Contains(verr.Message, "unsafe file path") || !strings.Contains(verr.Hint, tc.wantHint) {
+				t.Errorf("got Param=%q Message=%q Hint=%q, want --file / unsafe file path / %q", verr.Param, verr.Message, verr.Hint, tc.wantHint)
+			}
+		})
 	}
 }

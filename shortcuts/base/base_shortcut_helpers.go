@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/extension/fileio"
 	"github.com/larksuite/cli/shortcuts/common"
 )
@@ -44,9 +45,8 @@ func loadJSONInput(pc *parseCtx, raw string, flagName string) (string, error) {
 	}
 	f, err := pc.fio.Open(path)
 	if err != nil {
-		var pathErr *fileio.PathValidationError
-		if errors.As(err, &pathErr) {
-			return "", baseFlagErrorf("--%s invalid JSON file path %q: %v", flagName, path, pathErr.Err)
+		if errors.Is(err, fileio.ErrPathValidation) {
+			return "", jsonInputPathValidationError(flagName, path, err)
 		}
 		return "", baseFlagErrorf("--%s cannot open JSON file %q: %v", flagName, path, err)
 	}
@@ -60,6 +60,22 @@ func loadJSONInput(pc *parseCtx, raw string, flagName string) (string, error) {
 		return "", baseFlagErrorf("--%s JSON file %q is empty", flagName, path)
 	}
 	return content, nil
+}
+
+// jsonInputPathValidationError attributes a @file PathValidationError to the
+// caller's flag instead of leaking localfileio's default "--file" label or stdin hint.
+func jsonInputPathValidationError(flagName, path string, err error) error {
+	param := "--" + flagName
+	reason := err.Error()
+	if after, ok := strings.CutPrefix(reason, "--file "); ok {
+		reason = param + " " + after
+	}
+	reason, _, _ = strings.Cut(reason, " (hint: ")
+	return errs.NewValidationError(errs.SubtypeInvalidArgument, "%s invalid JSON file path %q: %s", param, path, reason).
+		WithParam(param).
+		WithParams(errs.InvalidParam{Name: param, Reason: reason}).
+		WithHint("%s", common.InputPathValidationHint(param, path, true)).
+		WithCause(err)
 }
 
 func jsonInputTip(flagName string) string {

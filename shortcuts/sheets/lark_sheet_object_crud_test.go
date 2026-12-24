@@ -234,7 +234,22 @@ func TestObjectCRUDShortcuts_DryRun(t *testing.T) {
 		},
 		// filter — special, no id flag
 		{
-			name:     "+filter-create without --properties sends properties.range only",
+			name:     "+filter-create without --properties defaults rules to empty slice",
+			sc:       FilterCreate,
+			args:     []string{"--url", testURL, "--sheet-id", testSheetID, "--range", "A1:F1000"},
+			toolName: "manage_filter_object",
+			wantInput: map[string]interface{}{
+				"excel_id":  testToken,
+				"sheet_id":  testSheetID,
+				"operation": "create",
+				"properties": map[string]interface{}{
+					"range": "A1:F1000",
+					"rules": []interface{}{},
+				},
+			},
+		},
+		{
+			name:     "+filter-create with explicit empty rules sends empty rules",
 			sc:       FilterCreate,
 			args:     []string{"--url", testURL, "--sheet-id", testSheetID, "--range", "A1:F1000", "--properties", `{"rules":[]}`},
 			toolName: "manage_filter_object",

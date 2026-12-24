@@ -114,14 +114,35 @@ func TestPrescribedExamplesActuallyValidate(t *testing.T) {
 	}); err != nil {
 		t.Errorf("the +cells-put hint prescribes --range %s --cells %s, which does not validate: %v", m[1], m[2], err)
 	}
+
+	for _, tc := range []struct {
+		key, flag string
+		re        *regexp.Regexp
+		run       func([]string) error
+	}{
+		{"+freeze-header", "--rows", regexp.MustCompile(`--rows (\d+)`), func(a []string) error { _, _, err := runShortcutCapturingErr(t, DimFreeze, a); return err }},
+		{"+filter", "--range", regexp.MustCompile(`--range (\S+)`), func(a []string) error { _, _, err := runShortcutCapturingErr(t, FilterCreate, a); return err }},
+	} {
+		m := tc.re.FindStringSubmatch(unknownSubcommandHints[tc.key].Hint)
+		if m == nil {
+			t.Fatalf("%s hint missing %s example: %q", tc.key, tc.flag, unknownSubcommandHints[tc.key].Hint)
+		}
+		if err := tc.run([]string{"--url", testURL, "--sheet-name", "S1", tc.flag, m[1], "--dry-run"}); err != nil {
+			t.Errorf("%s hint prescribes %s %s, which does not validate: %v", tc.key, tc.flag, m[1], err)
+		}
+	}
 }
 
 // Pinned so a table edit that drops one of these fails here instead of silently
 // regressing.
 func TestCoreEntriesArePinned(t *testing.T) {
 	pinned := map[string]string{
-		"+sheet-add":  "+sheet-create",
-		"+col-resize": "+cols-resize",
+		"+sheet-add":     "+sheet-create",
+		"+col-resize":    "+cols-resize",
+		"+freeze":        "+dim-freeze",
+		"+freeze-header": "+dim-freeze",
+		"+filter":        "+filter-create",
+		"+auto-filter":   "+filter-create",
 	}
 
 	for typed, want := range pinned {

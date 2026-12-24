@@ -11,6 +11,7 @@ import (
 
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/extension/fileio"
+	"github.com/larksuite/cli/shortcuts/common"
 )
 
 // wrapDriveNetworkErr returns err unchanged when it is already a typed errs.*
@@ -96,6 +97,21 @@ func driveInputStatError(err error) error {
 		return errs.NewValidationError(errs.SubtypeInvalidArgument, "unsafe file path: %s", err).WithCause(err)
 	}
 	return errs.NewValidationError(errs.SubtypeInvalidArgument, "cannot read file: %s", err).WithCause(err)
+}
+
+// driveInputStatErrorForFlag attributes a stat error to flagName and attaches
+// a cd recovery hint for path validation failures.
+func driveInputStatErrorForFlag(err error, flagName, rawPath string) error {
+	wrapped := driveInputStatError(err)
+	verr, ok := wrapped.(*errs.ValidationError)
+	if !ok {
+		return wrapped
+	}
+	verr = verr.WithParam(flagName)
+	if errors.Is(err, fileio.ErrPathValidation) {
+		verr = verr.WithHint("%s", common.InputPathValidationHint(flagName, rawPath, false))
+	}
+	return verr
 }
 
 // driveSaveError maps a FileIO.Save error to a typed error. Path validation
