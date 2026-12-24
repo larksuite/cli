@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.0.101] - 2026-12-11
+
+### Features
+
+- okr draft (#2914)
+- **auth**: optimize dpop clock sync time and add v2 uat storage (#2919)
+- add creative app source browsing and ownership transfer guidance (#2920)
+- add Lark app integration commands (#2943)
+
+### Bug Fixes
+
+- **vc**: hide meeting screenshot discovery (#2909)
+
+### Documentation
+
+- **lark-doc**: simplify document creation guidance (#2959)
+- **wiki**: streamline member-add workflow in wiki skill (#2958)
+
 ## [v1.0.100] - 2026-11-10
 
 ### Bug Fixes
@@ -2254,6 +2272,7 @@ Bundled AI agent skills for intelligent assistance:
 - Bilingual documentation (English & Chinese).
 - CI/CD pipelines: linting, testing, coverage reporting, and automated releases.
 
+[v1.0.101]: https://github.com/larksuite/cli/releases/tag/v1.0.101
 [v1.0.100]: https://github.com/larksuite/cli/releases/tag/v1.0.100
 [v1.0.99]: https://github.com/larksuite/cli/releases/tag/v1.0.99
 [v1.0.98]: https://github.com/larksuite/cli/releases/tag/v1.0.98

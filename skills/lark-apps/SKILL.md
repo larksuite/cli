@@ -43,6 +43,7 @@ lark-cli auth login --domain apps
 | 本地开发时 `.env.local` 损坏/丢失，重新拉取启动期环境变量 | `+env-pull` | [`lark-apps-env-pull.md`](references/lark-apps-env-pull.md) |
 | 管理应用环境变量（查看/设置/删除） | `+env-list`, `+env-set`, `+env-delete` | [`lark-apps-env.md`](references/lark-apps-env.md) |
 | 网页/另一台电脑开通数据库后同步本地环境变量 | `+env-pull`（之后重启本地开发进程） | [`lark-apps-env-pull.md`](references/lark-apps-env-pull.md) |
+| 给应用绑定 / 换绑 / 解绑飞书企业自建应用（应用代码要调用飞书 OpenAPI：发消息、读写文档、查日程等）；查看当前绑定 | 先 `+lark-integration-get` 看真实绑定；未绑定时用 `+lark-integration-list` 查候选，目标或授权未确定时优先用 `ask_user_question` 询问，再 bind；换绑 / 解绑按用户授权执行 | [`lark-apps-lark-integration.md`](references/lark-apps-lark-integration.md) |
 | 查应用是否已开启数据库；给应用开启数据库 | `+features --app-id <app_id>`；确认需求后 `+feature-enable --feature database --app-id <app_id>` | [`lark-apps-features.md`](references/lark-apps-features.md) |
 | 查线上日志、Trace、请求数、错误率、延迟、CPU、memory、PV/UV/访问量 | `+log-list`, `+log-get`, `+trace-list`, `+trace-get`, `+metric-list`, `+analytics-list` | [`lark-apps-observability.md`](references/lark-apps-observability.md) |
 | 看表 / 看结构 / 初始化多环境 / 导入导出数据 / 变更追溯 / 行级审计 / dev→online 发布 / 时间点恢复 / 查 DB 用量 | `+db-table-list`、`+db-table-get`、`+db-env-create`、`+db-data-export`/`+db-data-import`、`+db-changelog-list`、`+db-audit-status`/`+db-audit-enable`/`+db-audit-disable`/`+db-audit-list`、`+db-env-diff`/`+db-env-migrate`、`+db-recovery-diff`/`+db-recovery-apply`、`+db-quota-get` | [`lark-apps-db.md`](references/lark-apps-db.md) |
@@ -146,7 +147,7 @@ lark-cli apps +member-settings-set --app-id <app_id> --external-access disabled 
 
 ## app_id 获取
 
-`app_id` 必须是妙搭应用 ID（`app_` 开头）。`cli_` 开头的是飞书应用 ID（lark-cli 自身鉴权用，如 `auth status` 输出的 `appId`），**绝不能**传给任何 `apps +*` 命令。
+`app_id` 必须是妙搭应用 ID（`app_` 开头）。`cli_` 开头的是飞书应用 ID（lark-cli 自身鉴权用，如 `auth status` 输出的 `appId`），**绝不能**传给任何 `apps +*` 命令的 `--app-id`；`+lark-integration-bind` 的 `--lark-app-id` 使用要绑定的飞书应用 ID。
 
 如果你拿到的是 `https://{租户域名}/page/<meta_token>` 这类链接里的 meta_token — 这是创意模式应用的 **meta_token**（链接形似飞书文档）。只为查看内容时不需要 `app_id`，git 源码形态优先用 `+page-source-list` / `+page-source-get --meta-token <meta_token>`（只需查看权限）。只有明确要导出 / 下载 / 归档整份源码时，才主动选择 `+export --meta-token <meta_token>`（需要下载权限）。其余命令需要 `app_id` 时，先用 `+get` 解析出 `app_id`。如果拿到的不是链接、也不是 `app_` 开头，可能是裸 meta_token，同样先用 `+get --app-id <token>` 尝试获取应用信息，能正常返回则说明是 meta_token：
 
