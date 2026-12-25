@@ -82,8 +82,10 @@ type signatureResult struct {
 }
 
 // resolveSignature fetches, interpolates, and optionally downloads images for a signature.
-// fromEmail is the --from address (may be an alias); used to match the correct
-// sender identity for template interpolation. Pass "" to use the primary address.
+// from carries the resolved sender identity (optional display name + bare email)
+// used for template interpolation. When either field is missing, it falls back
+// to resolveSenderInfo (settings/send_as); when both are already known (e.g.
+// resolved for the From header), a duplicate send_as request is avoided.
 //
 // userExplicit must be true when the caller obtained signatureID from a user-supplied flag
 // (--signature-id); false when the ID was auto-resolved from default usages. When false,
@@ -93,7 +95,7 @@ type signatureResult struct {
 // includeImages controls whether inline image attachments are downloaded. Pass false for
 // plain-text compose paths to avoid unnecessary network I/O (images are discarded in
 // plain-text mode anyway).
-func resolveSignature(ctx context.Context, runtime *common.RuntimeContext, mailboxID, signatureID, fromEmail string, userExplicit, includeImages bool) (*signatureResult, error) {
+func resolveSignature(ctx context.Context, runtime *common.RuntimeContext, mailboxID, signatureID string, from Mailbox, userExplicit, includeImages bool) (*signatureResult, error) {
 	if signatureID == "" {
 		return nil, nil
 	}
@@ -112,7 +114,16 @@ func resolveSignature(ctx context.Context, runtime *common.RuntimeContext, mailb
 
 	// Resolve sender info for template interpolation.
 	lang := resolveLang(runtime)
-	senderName, senderEmail := resolveSenderInfo(runtime, mailboxID, fromEmail)
+	senderName, senderEmail := from.Name, from.Email
+	if senderName == "" || senderEmail == "" {
+		resolvedName, resolvedEmail := resolveSenderInfo(runtime, mailboxID, from.Email)
+		if senderName == "" {
+			senderName = resolvedName
+		}
+		if senderEmail == "" {
+			senderEmail = resolvedEmail
+		}
+	}
 	rendered := signature.InterpolateTemplate(sig, lang, senderName, senderEmail)
 
 	// Download signature inline images only when the compose path needs them.
@@ -180,36 +191,20 @@ func addSignatureImagesToBuilder(bld emlbuilder.Builder, sig *signatureResult) e
 // that address in the sendable list (for alias/send_as scenarios);
 // otherwise falls back to the first (primary) address.
 func resolveSenderInfo(runtime *common.RuntimeContext, mailboxID, fromEmail string) (name, email string) {
-	data, err := runtime.CallAPITyped("GET", mailboxPath(mailboxID, "settings", "send_as"), nil, nil)
-	if err != nil {
-		return "", ""
-	}
-	addrs, ok := data["sendable_addresses"].([]interface{})
-	if !ok || len(addrs) == 0 {
+	addrs := fetchSendAsAddresses(runtime, mailboxID)
+	if len(addrs) == 0 {
 		return "", ""
 	}
 	// If fromEmail is specified, find the matching address.
 	if fromEmail != "" {
 		for _, a := range addrs {
-			m, ok := a.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			e, _ := m["email_address"].(string)
-			if strings.EqualFold(e, fromEmail) {
-				n, _ := m["name"].(string)
-				return n, e
+			if strings.EqualFold(a.EmailAddress, fromEmail) {
+				return a.Name, a.EmailAddress
 			}
 		}
 	}
 	// Fall back to the first sendable address (primary).
-	first, ok := addrs[0].(map[string]interface{})
-	if !ok {
-		return "", ""
-	}
-	n, _ := first["name"].(string)
-	e, _ := first["email_address"].(string)
-	return n, e
+	return addrs[0].Name, addrs[0].EmailAddress
 }
 
 // downloadSignatureImage downloads a signature image by its direct URL.

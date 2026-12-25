@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	netmail "net/mail"
 	"strings"
 
 	"github.com/larksuite/cli/shortcuts/common"
@@ -134,7 +135,7 @@ var MailDraftEdit = common.Shortcut{
 		for i := range patch.Ops {
 			switch patch.Ops[i].Op {
 			case "insert_signature":
-				sigResult, sigErr := resolveSignature(ctx, runtime, mailboxID, patch.Ops[i].SignatureID, draftFromEmail, true, true)
+				sigResult, sigErr := resolveSignature(ctx, runtime, mailboxID, patch.Ops[i].SignatureID, effectiveFromBeforeOp(snapshot, patch.Ops[:i]), true, true)
 				if sigErr != nil {
 					return sigErr
 				}
@@ -641,6 +642,37 @@ func buildDraftEditPatchTemplate() map[string]interface{} {
 		"command_example":    "lark-cli mail +draft-edit --print-patch-template",
 		"patch_file_example": "lark-cli mail +draft-edit --draft-id d_xxx --patch-file ./patch.json",
 	}
+}
+
+// effectiveFromBeforeOp returns the effective From Mailbox after applying any
+// preceding set_header / remove_header operations on "From" in ops. Used by
+// the insert_signature pre-processor so template variables reflect earlier
+// From edits within the same patch, matching draft/patch.go header-name
+// equality and draft/parse.go's ParseAddressList first-address policy.
+func effectiveFromBeforeOp(snapshot *draftpkg.DraftSnapshot, ops []draftpkg.PatchOp) Mailbox {
+	var from Mailbox
+	if len(snapshot.From) > 0 {
+		from = Mailbox{Name: snapshot.From[0].Name, Email: snapshot.From[0].Address}
+	}
+	for _, op := range ops {
+		if !strings.EqualFold(op.Name, "From") {
+			continue
+		}
+		switch op.Op {
+		case "set_header":
+			if addrs, err := netmail.ParseAddressList(strings.TrimSpace(op.Value)); err == nil && len(addrs) > 0 {
+				from = Mailbox{
+					Name:  strings.TrimSpace(sanitizeControlChars(addrs[0].Name)),
+					Email: sanitizeControlChars(addrs[0].Address),
+				}
+			} else {
+				from = Mailbox{}
+			}
+		case "remove_header":
+			from = Mailbox{}
+		}
+	}
+	return from
 }
 
 // effectiveRecipients returns the To and Cc address slices that will result

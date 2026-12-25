@@ -289,16 +289,83 @@ func resolveMailboxID(runtime *common.RuntimeContext) string {
 	return id
 }
 
+// parseSingleMailbox parses a single RFC 5322 address using net/mail.ParseAddress,
+// decoding quoted-pairs (e.g. "Alice \"Ace\"") and RFC 2047 encoded words while
+// rejecting multi-address lists.
+func parseSingleMailbox(raw string) (Mailbox, error) {
+	addr, err := netmail.ParseAddress(raw)
+	if err != nil {
+		return Mailbox{}, err
+	}
+	return Mailbox{
+		Name:  strings.TrimSpace(sanitizeControlChars(addr.Name)),
+		Email: sanitizeControlChars(addr.Address),
+	}, nil
+}
+
+// parseComposeFromFlag parses the --from flag into a Mailbox (optional display
+// name + bare email address). Returns the zero Mailbox when --from is empty.
+// RFC 5322 addresses are parsed via net/mail.ParseAddress so quoted-pairs and
+// RFC 2047 encoded words are decoded and multi-address lists are not silently
+// accepted. Non-RFC legacy bare tokens (such as "me" on shortcuts where --from
+// defaults to "me") are preserved only when the value is a single bare token
+// without whitespace, commas, or angle brackets.
+func parseComposeFromFlag(runtime *common.RuntimeContext) Mailbox {
+	if runtime == nil {
+		return Mailbox{}
+	}
+	raw := strings.TrimSpace(runtime.Str("from"))
+	if raw == "" {
+		return Mailbox{}
+	}
+	if mb, err := parseSingleMailbox(raw); err == nil && mb.Email != "" {
+		return mb
+	}
+	if len(splitAddressList(raw)) == 1 && !strings.ContainsAny(raw, " \t\r\n<>,") {
+		return Mailbox{Email: sanitizeControlChars(raw)}
+	}
+	return Mailbox{}
+}
+
+// validateComposeFromFlag validates --from on outgoing mail compose shortcuts.
+// Empty --from is allowed (falls back to --mailbox or mailbox profile).
+// Non-empty values must be a single valid RFC 5322 address — either a bare
+// email address or display-name format ("Display Name <email@example.com>") —
+// with no control characters or dangerous Unicode before or after decoding.
+func validateComposeFromFlag(runtime *common.RuntimeContext) error {
+	if runtime == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(runtime.Str("from"))
+	if raw == "" {
+		return nil
+	}
+	if err := validateHeaderAddress(raw); err != nil {
+		return mailValidationParamError("--from", "invalid --from value: %v", err).WithCause(err)
+	}
+	addr, err := netmail.ParseAddress(raw)
+	if err != nil || strings.TrimSpace(addr.Address) == "" {
+		return mailValidationParamError("--from", "--from must be a single email address or 'Display Name <email@example.com>'")
+	}
+	if err := validateHeaderAddress(addr.Address); err != nil {
+		return mailValidationParamError("--from", "invalid --from address: %v", err).WithCause(err)
+	}
+	if err := validateHeaderAddress(addr.Name); err != nil {
+		return mailValidationParamError("--from", "invalid --from display name: %v", err).WithCause(err)
+	}
+	return nil
+}
+
 // resolveComposeMailboxID returns the mailbox ID for compose shortcuts.
-// Priority: --mailbox > --from > "me".
+// Priority: --mailbox > --from (bare email) > "me".
 // When sending via an alias (send_as), use --mailbox for the owning mailbox
 // and --from for the alias sender address.
 func resolveComposeMailboxID(runtime *common.RuntimeContext) string {
 	if mb := runtime.Str("mailbox"); mb != "" {
 		return mb
 	}
-	if from := runtime.Str("from"); from != "" {
-		return from
+	if email := parseComposeFromFlag(runtime).Email; email != "" {
+		return email
 	}
 	return "me"
 }
@@ -353,19 +420,121 @@ func extractPrimaryEmail(data map[string]interface{}) string {
 	return ""
 }
 
-// resolveComposeSenderEmail determines the sender email for compose shortcuts.
-// Priority: --from > --mailbox > profile("me").
-// The profile API only supports "me", so when --mailbox is set to a non-"me"
-// address (e.g. a shared mailbox), its value is used directly as the sender.
-func resolveComposeSenderEmail(runtime *common.RuntimeContext) string {
-	if from := runtime.Str("from"); from != "" {
+// sendAsAddress is the typed projection of one sendable_addresses item from
+// GET /open-apis/mail/v1/user_mailboxes/{user_mailbox_id}/settings/send_as.
+type sendAsAddress struct {
+	EmailAddress string
+	Name         string
+}
+
+func parseSendAsAddresses(data map[string]interface{}) []sendAsAddress {
+	if data == nil {
+		return nil
+	}
+	raw, ok := data["sendable_addresses"].([]interface{})
+	if !ok {
+		if nested, ok := data["data"].(map[string]interface{}); ok {
+			raw, _ = nested["sendable_addresses"].([]interface{})
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]sendAsAddress, 0, len(raw))
+	for _, item := range raw {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		out = append(out, sendAsAddress{
+			EmailAddress: strings.TrimSpace(strVal(m["email_address"])),
+			Name:         strings.TrimSpace(sanitizeControlChars(strVal(m["name"]))),
+		})
+	}
+	return out
+}
+
+// fetchSendAsAddresses fetches the mailbox's send_as address list on a
+// best-effort basis, returning nil on API failure or when no API client is
+// wired (such as offline unit-test runtimes).
+func fetchSendAsAddresses(runtime *common.RuntimeContext, mailboxID string) []sendAsAddress {
+	if runtime == nil || runtime.Factory == nil {
+		return nil
+	}
+	if mailboxID == "" {
+		mailboxID = "me"
+	}
+	data, err := runtime.CallAPITyped("GET", mailboxPath(mailboxID, "settings", "send_as"), nil, nil)
+	if err != nil {
+		return nil
+	}
+	return parseSendAsAddresses(data)
+}
+
+// lookupSendAsDisplayName returns the configured display name matching email
+// (case-insensitive) from a send_as address list, or "" if none matches.
+func lookupSendAsDisplayName(addrs []sendAsAddress, email string) string {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return ""
+	}
+	for _, a := range addrs {
+		if strings.EqualFold(a.EmailAddress, email) && a.Name != "" {
+			return a.Name
+		}
+	}
+	return ""
+}
+
+// resolveComposeSenderBase resolves the sender bare email and any explicit
+// display name supplied via --from, without calling settings/send_as.
+// Priority: --from > --mailbox (when != "me") > profile("me").
+func resolveComposeSenderBase(runtime *common.RuntimeContext) Mailbox {
+	if from := parseComposeFromFlag(runtime); from.Email != "" {
 		return from
 	}
 	if mb := runtime.Str("mailbox"); mb != "" && mb != "me" {
-		return mb
+		return Mailbox{Email: mb}
 	}
 	email, _ := fetchMailboxPrimaryEmail(runtime, "me")
-	return email
+	return Mailbox{Email: email}
+}
+
+// resolveComposeSender resolves the sender Mailbox (display name + bare email)
+// for outgoing compose shortcuts. When --from does not already supply a display
+// name, the configured send_as display name for the resolved address is fetched
+// on a best-effort basis.
+func resolveComposeSender(runtime *common.RuntimeContext, mailboxID string) Mailbox {
+	sender := resolveComposeSenderBase(runtime)
+	if sender.Email != "" && sender.Name == "" {
+		sender.Name = lookupSendAsDisplayName(fetchSendAsAddresses(runtime, mailboxID), sender.Email)
+	}
+	return sender
+}
+
+// resolveComposeSenderEmail determines the bare sender email for compose
+// shortcuts.
+// Priority: --from (bare email) > --mailbox > profile("me").
+// The profile API only supports "me", so when --mailbox is set to a non-"me"
+// address (e.g. a shared mailbox), its value is used directly as the sender.
+func resolveComposeSenderEmail(runtime *common.RuntimeContext) string {
+	return resolveComposeSenderBase(runtime).Email
+}
+
+// appendComposeSenderDryRunSteps appends the sender-resolution GET calls that
+// Execute performs before building the EML:
+//   - profile("me") when neither --from nor a non-"me" --mailbox gives the email;
+//   - settings/send_as when --from does not already supply a display name.
+func appendComposeSenderDryRunSteps(api *common.DryRunAPI, runtime *common.RuntimeContext, mailboxID string) *common.DryRunAPI {
+	from := parseComposeFromFlag(runtime)
+	mailbox := strings.TrimSpace(runtime.Str("mailbox"))
+	if from.Email == "" && (mailbox == "" || mailbox == "me") {
+		api = api.GET(mailboxPath("me", "profile"))
+	}
+	if from.Name == "" {
+		api = api.GET(mailboxPath(mailboxID, "settings", "send_as"))
+	}
+	return api
 }
 
 // fetchSelfEmailSet returns a set of addresses to exclude as "self" in
@@ -383,8 +552,8 @@ func fetchSelfEmailSet(runtime *common.RuntimeContext, mailboxID string) map[str
 		set[strings.ToLower(mailboxID)] = true
 	}
 	// Include --from alias address so it's excluded from reply-all recipients.
-	if from := runtime.Str("from"); from != "" {
-		set[strings.ToLower(from)] = true
+	if fromEmail := parseComposeFromFlag(runtime).Email; fromEmail != "" {
+		set[strings.ToLower(fromEmail)] = true
 	}
 	return set
 }
