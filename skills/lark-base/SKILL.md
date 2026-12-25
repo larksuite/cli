@@ -116,6 +116,8 @@ Record 是 Table 中的一行数据，包含该记录在各个 Field 下的 Cell
 
 所有读取都重复传 `--field-id` 做最小字段投影，并统一写入 NDJSON artifact：`--format ndjson --output <path>.ndjson`。每行是一条 Record JSON，stdout 摘要包含 `records_count` 和 `has_more` 用于分页判断。
 
+`+record-list` 不传 `--format` 时默认 `ndjson`：记录写入 NDJSON 文件，stdout 只输出 JSON manifest（文件路径、`records_count`、`has_more`、列 schema 和统计），不是记录本身。需要在 stdout 直接拿到记录时用 `--format json`（内联原始矩阵，`--limit` 默认 100，范围 1-200）。`--format markdown` 已移除，会直接报错。
+
 ```bash
 # Example: 行数较大时先筛选 Status 包含 Doing 的记录，再导出 20 条作为局部预览
 lark-cli base +record-list \
@@ -197,6 +199,10 @@ lark-cli base +record-batch-update \
 - `+record-share-link-create --base-token <base_token> --table-id <table_id> --record-id <id1> --record-id <id2>` 创建记录分享链接
 - `+record-history-list` 查询单条记录的变更事件，读取 [历史记录协议](references/lark-base-record-history-list.md)
 - 附件必须使用 `+record-upload-attachment` / `+record-download-attachment` / `+record-remove-attachment` 操作。
+
+`+record-upsert` 按 `--record-id` 是否存在决定语义，不按业务键判断新增还是更新：不带 `--record-id` 时发 `POST .../records`，带 `--record-id` 时发 `PATCH .../records/<record_id>`（1.0.96 `--dry-run` 实测）。即使写入的字段值在表中已存在（例如既有的 `orderId`），不带 `--record-id` 仍然只发一条 POST，不会查找或合并已有记录。需要按业务键去重时，先用 `+record-search` 查找，再带 `--record-id` 更新；这两步是独立请求，不是原子操作，并发写入可能为同一业务键各新增一行，因此要把同一业务键的“查找 + 写入”整个过程串行执行（例如同一 Table 只用一个写入者），只串行写入请求本身不够。，结果是多出一条重复行。要按业务键去重，先用 `+record-search` 查到 `record_id` 再决定；批量场景用 `+record-batch-create` / `+record-batch-update`，不要循环调用单条命令。
+
+批量写入的 `--json` 必须是 JSON 对象，不是数组：传 `[{...}]` 会被拒绝，报 `--json must be a JSON object`。`+record-batch-update` 的形状是 `{"update_records":{"<record_id>":{...}}}`。CLI 不在本地校验这个形状，不匹配的对象也会被原样发往服务端，错误要到服务端才暴露。
 
 ### View
 
