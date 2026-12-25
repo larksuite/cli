@@ -39,9 +39,9 @@
     {
       "name": "im",
       "file": "services/im.json",
-      "revision": 17,
-      "size": 257222,
-      "sha256": "ed0dd7ea5c3f189d74beacc0b54883137b0dc603024c18f2146237983074fc38"
+      "revision": 18,
+      "size": 257220,
+      "sha256": "c2b5d4ec15a7fe73f28be6325139349b02a9f110a0335e08e4619b95187c3c9e"
     },
     {
       "name": "mail",
