@@ -22,7 +22,7 @@ func (c RenderContext) AuthLoginCommand(suffix string) string {
 	if c.Profile != "" {
 		// The equals form keeps a leading-dash profile value attached to its flag;
 		// single-quote escaping prevents shell expansion or argument splitting.
-		command += " --profile=" + shellQuote(c.Profile)
+		command += " --profile=" + ShellQuote(c.Profile)
 	}
 	if suffix != "" {
 		command += " " + suffix
@@ -35,14 +35,16 @@ func (c RenderContext) AuthLoginCommand(suffix string) string {
 // values containing backticks receive a longer delimiter without changing the
 // shell command itself.
 func (c RenderContext) InlineAuthLoginCommand(suffix string) string {
-	return inlineCode(c.AuthLoginCommand(suffix))
+	return InlineCode(c.AuthLoginCommand(suffix))
 }
 
-func shellQuote(value string) string {
+// ShellQuote renders value as one literal POSIX shell argument.
+func ShellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }
 
-func inlineCode(value string) string {
+// InlineCode wraps value in a Markdown code span, including embedded backticks.
+func InlineCode(value string) string {
 	delimiter := "`"
 	for strings.Contains(value, delimiter) {
 		delimiter += "`"

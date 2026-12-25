@@ -68,22 +68,32 @@ func TestAppsFeaturesDryRun(t *testing.T) {
 func TestAppsFeatureEnableDryRun(t *testing.T) {
 	setAppsDryRunEnv(t)
 
-	t.Run("Plan", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		t.Cleanup(cancel)
-		result, err := clie2e.RunCmd(ctx, clie2e.Request{
-			Args:      []string{"apps", "+feature-enable", "--feature", "database", "--app-id", "app_x", "--dry-run"},
-			DefaultAs: "user",
+	for _, tc := range []struct {
+		name        string
+		feature     string
+		pathSegment string
+	}{
+		{name: "Single", feature: "database", pathSegment: "database"},
+		{name: "ForwardedFeature", feature: "future-feature", pathSegment: "future-feature"},
+		{name: "Batch", feature: "database,larkbase", pathSegment: "database%2Clarkbase"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			t.Cleanup(cancel)
+			result, err := clie2e.RunCmd(ctx, clie2e.Request{
+				Args:      []string{"apps", "+feature-enable", "--feature", tc.feature, "--app-id", "app_x", "--dry-run"},
+				DefaultAs: "user",
+			})
+			require.NoError(t, err)
+			result.AssertExitCode(t, 0)
+			assert.Equal(t, "POST", clie2e.DryRunGet(result.Stdout, "api.0.method").String())
+			assert.Equal(t, "/open-apis/spark/v1/apps/app_x/features/"+tc.pathSegment+"/enable", clie2e.DryRunGet(result.Stdout, "api.0.url").String())
+			body := clie2e.DryRunGet(result.Stdout, "api.0.body")
+			assert.Len(t, body.Map(), 1)
+			assert.Contains(t, body.Get("idempotent_key").String(), "execution time")
+			assert.False(t, clie2e.DryRunGet(result.Stdout, "api.1").Exists())
 		})
-		require.NoError(t, err)
-		result.AssertExitCode(t, 0)
-		assert.Equal(t, "POST", clie2e.DryRunGet(result.Stdout, "api.0.method").String())
-		assert.Equal(t, "/open-apis/spark/v1/apps/app_x/features/database/enable", clie2e.DryRunGet(result.Stdout, "api.0.url").String())
-		assert.Contains(t, clie2e.DryRunGet(result.Stdout, "api.0.body.idempotent_key").String(), "execution time")
-		assert.False(t, clie2e.DryRunGet(result.Stdout, "api.0.body.feature_protocol").Exists())
-		assert.False(t, clie2e.DryRunGet(result.Stdout, "api.0.body.expected_config_revision").Exists())
-		assert.False(t, clie2e.DryRunGet(result.Stdout, "api.1").Exists())
-	})
+	}
 
 	t.Run("ExplicitIdempotentKey", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -105,10 +115,9 @@ func TestAppsFeatureEnableDryRun(t *testing.T) {
 		args []string
 		want string
 	}{
-		"MissingFeature":     {[]string{"apps", "+feature-enable", "--app-id", "app_x", "--dry-run"}, `required flag(s) "feature" not set`},
-		"UnsupportedFeature": {[]string{"apps", "+feature-enable", "--feature", "redis", "--app-id", "app_x", "--dry-run"}, "invalid value"},
-		"EmptyFeature":       {[]string{"apps", "+feature-enable", "--feature", "", "--app-id", "app_x", "--dry-run"}, "--feature is required"},
-		"MalformedKey":       {[]string{"apps", "+feature-enable", "--feature", "database", "--app-id", "app_x", "--idempotent-key", "retry-1", "--dry-run"}, "--idempotent-key"},
+		"MissingFeature": {[]string{"apps", "+feature-enable", "--app-id", "app_x", "--dry-run"}, `required flag(s) "feature" not set`},
+		"EmptyFeature":   {[]string{"apps", "+feature-enable", "--feature", "", "--app-id", "app_x", "--dry-run"}, "pass at least one feature name"},
+		"MalformedKey":   {[]string{"apps", "+feature-enable", "--feature", "database", "--app-id", "app_x", "--idempotent-key", "retry-1", "--dry-run"}, "--idempotent-key"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -4,21 +4,37 @@
 package apps
 
 import (
+	"os"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/larksuite/cli/internal/affordance"
+	"github.com/larksuite/cli/internal/apicatalog"
+	"github.com/larksuite/cli/internal/meta"
 )
 
 func TestAppsShortcutsHaveExamples(t *testing.T) {
 	realAppID := regexp.MustCompile(`app_[a-z0-9]{6,}`)
 	email := regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	phone := regexp.MustCompile(`\b1[3-9]\d{9}\b`)
+	resolver := affordance.NewResolver(os.DirFS("../../affordance"), apicatalog.Catalog{})
 	for _, s := range Shortcuts() {
 		if s.Hidden {
 			continue
 		}
 		hasExample := false
-		for _, tip := range s.Tips {
+		guidance := append([]string(nil), s.Tips...)
+		if raw, ok := resolver.For(s.Service, s.Command); ok {
+			entry, parsed := (meta.Method{Affordance: raw}).ParsedAffordance()
+			if parsed {
+				guidance = append(guidance, entry.Tips...)
+				for _, example := range entry.Examples {
+					guidance = append(guidance, "Example: "+example.Command)
+				}
+			}
+		}
+		for _, tip := range guidance {
 			if strings.HasPrefix(tip, "Example: lark-cli apps +") {
 				hasExample = true
 			}
@@ -30,7 +46,7 @@ func TestAppsShortcutsHaveExamples(t *testing.T) {
 			}
 		}
 		if !hasExample {
-			t.Errorf("%s has no \"Example: lark-cli apps +...\" tip", s.Command)
+			t.Errorf("%s has no CLI usage example", s.Command)
 		}
 	}
 }
