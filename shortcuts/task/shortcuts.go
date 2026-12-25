@@ -54,6 +54,14 @@ func parseTaskTime(timeStr string) (map[string]interface{}, error) {
 			msTs = fmt.Sprintf("%d", t.Unix()*1000)
 		}
 	} else {
+		// Encode date-only inputs (e.g. 2026-12-07) as midnight UTC to preserve the all-day task date.
+		if date, err := time.Parse(time.DateOnly, timeStr); err == nil {
+			return map[string]interface{}{
+				"timestamp":  fmt.Sprintf("%d", date.UnixMilli()),
+				"is_all_day": true,
+			}, nil
+		}
+		// Use the shared parser for date-times (e.g. 2026-12-07T15:30:00+08:00) and Unix timestamps.
 		parsedTs, err := common.ParseTime(timeStr)
 		if err != nil {
 			return nil, err
