@@ -1,9 +1,18 @@
 {
   "key": "card.action.trigger",
   "display_name": "Card action",
-  "description": "Triggered when a user interacts with an interactive card (button click, form submit, dropdown select, etc.). Output includes: token (valid 30 min, max 2 updates), action details (tag, value, name, form_value), and card_content (original card in userDSL text format, auto-fetched at consume time). To update the card: parse card_content to understand the current state, construct the new card JSON, then call `lark-cli api POST /open-apis/interactive/v1/card/update` with the token (see lark-im-card-action-reply.md).",
+  "description": "Triggered when a user interacts with an interactive card (button click, form submit, dropdown select, etc.). Output includes: token (valid 30 min, max 2 updates), action details (tag, value, name, form_value), and card_content (original card in userDSL text format, auto-fetched at consume time unless --param fetch_card_content=false). To update the card: parse card_content to understand the current state, construct the new card JSON, then call `lark-cli api POST /open-apis/interactive/v1/card/update` with the token (see lark-im-card-action-reply.md).",
   "event_type": "card.action.trigger",
   "subscription_type": "callback",
+  "params": [
+    {
+      "name": "fetch_card_content",
+      "type": "bool",
+      "required": false,
+      "default": "true",
+      "description": "Auto-fetch original card JSON into card_content via message get API. Set to false to skip the fetch and reduce callback latency."
+    }
+  ],
   "schema": {
     "custom": {}
   },
@@ -36,7 +45,7 @@
       },
       "card_content": {
         "type": "string",
-        "description": "Original card JSON content (body.content) auto-fetched via message get API at consume time using message_id; empty if message_id absent or fetch fails"
+        "description": "Original card JSON content (body.content) auto-fetched via message get API at consume time using message_id; empty if message_id absent, fetch fails, or fetch_card_content=false"
       },
       "chat_id": {
         "type": "string",

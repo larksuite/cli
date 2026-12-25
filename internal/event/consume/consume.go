@@ -75,6 +75,9 @@ func Run(ctx context.Context, tr transport.IPC, appID, profileName, domain strin
 			"consume options disagree: EventKey %q but definition is %q", opts.EventKey, keyDef.Key)
 	}
 
+	if opts.Params == nil {
+		opts.Params = map[string]string{}
+	}
 	if err := validateParams(keyDef, opts.Params); err != nil {
 		return err
 	}

@@ -44,7 +44,7 @@ Auth: `bot` only.
 | `option` | string | Selected value for standalone single-select: `select_static`, `select_person`, `overflow`, `date_picker`, `picker_time`, `picker_datetime` |
 | `options` | string | Comma-separated selected values for standalone multi-select: `multi_select_static`, `multi_select_person` |
 | `checked` | bool | Checkbox state for standalone `checker` elements |
-| `card_content` | string | Original card content (userDSL text format) from when the card was sent; auto-fetched via message get API at consume time; empty if `message_id` absent or fetch fails — skip if empty |
+| `card_content` | string | Original card content (userDSL text format) from when the card was sent; auto-fetched via message get API at consume time unless `--param fetch_card_content=false`; empty if `message_id` absent, fetch fails, or skipped |
 
 ## `card_content` — what it is and how to use it
 
@@ -53,6 +53,8 @@ at event consume time. It represents the card's original definition — use it a
 point to understand the current card structure and construct the updated card JSON.
 
 No extra API call is needed — the consumer fetches it automatically. If empty, skip — no fallback required.
+To skip this fetch for latency-sensitive consumers that do not need `card_content`, pass
+`--param fetch_card_content=false`.
 
 ## action_tag decision table
 
@@ -81,7 +83,7 @@ No extra API call is needed — the consumer fetches it automatically. If empty,
 1. Token **valid 30 minutes**, **max 2 uses** — if update fails after exhaustion, inform the user
 2. Delayed-update API requires **complete new card JSON** — partial updates are not supported
 3. SDK auto-responds `{"code":200}` within 3 s — your update call can be sent any time within 30 min
-4. `card_content` is auto-populated — no extra API call needed; if empty, skip it
+4. `card_content` is auto-populated by default — pass `--param fetch_card_content=false` to skip the message get API call when you do not need it; if empty, skip it
 
 ## After starting the listener
 
@@ -143,6 +145,9 @@ lark-cli api POST /open-apis/interactive/v1/card/update --as bot \
 ```bash
 # Stream all card interactions
 lark-cli event consume card.action.trigger --as bot
+
+# Skip the automatic card_content fetch for lower callback latency
+lark-cli event consume card.action.trigger --as bot --param fetch_card_content=false
 
 # Grab one callback to inspect shape (debugging only — do not use in production workflows)
 lark-cli event consume card.action.trigger --as bot --max-events 1 --timeout 60s

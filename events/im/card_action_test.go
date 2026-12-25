@@ -4,6 +4,7 @@
 package im
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
@@ -26,6 +27,13 @@ func TestCardActionTriggerRegistered(t *testing.T) {
 	}
 	if len(def.Scopes) == 0 {
 		t.Error("Scopes must not be empty")
+	}
+	if len(def.Params) != 1 {
+		t.Fatalf("len(Params) = %d, want 1", len(def.Params))
+	}
+	p := def.Params[0]
+	if p.Name != paramFetchCardContent || p.Type != event.ParamBool || p.Required || p.SubscriptionKey || p.Default != "true" {
+		t.Errorf("fetch_card_content param = %+v, want optional non-subscription-key bool defaulting to true", p)
 	}
 }
 
@@ -290,8 +298,111 @@ func TestProcessCardAction_MessageGetSuccess(t *testing.T) {
 	}`}
 	out := runCardAction(t, payload, mock)
 
+	if mock.calls != 1 {
+		t.Errorf("CallAPI calls = %d, want 1", mock.calls)
+	}
 	if out.CardContent == "" {
 		t.Error("CardContent should not be empty when message get succeeds")
+	}
+}
+
+func TestProcessCardAction_SkipCardFetch(t *testing.T) {
+	payload := `{
+		"schema": "2.0",
+		"header": {
+			"event_id": "ev_skip_001",
+			"event_type": "card.action.trigger",
+			"create_time": "1776409469282"
+		},
+		"event": {
+			"operator": {"open_id": "ou_skip_user"},
+			"token": "c-token-skip",
+			"host": "im_message",
+			"action": {
+				"tag": "button",
+				"value": {"key": "approve"},
+				"name": "approve_btn",
+				"form_value": {"note": "fast"},
+				"input_value": "typed",
+				"option": "opt_1",
+				"options": ["opt_1", "opt_2"],
+				"checked": true,
+				"timezone": "Asia/Shanghai"
+			},
+			"context": {
+				"open_message_id": "om_skip_001",
+				"open_chat_id": "oc_chat_skip"
+			}
+		}
+	}`
+	for _, val := range []string{"false", " FALSE "} {
+		t.Run(val, func(t *testing.T) {
+			mock := &mockAPIClient{resp: `{"code":0,"msg":"success","data":{"items":[{"body":{"content":"should-not-be-fetched"}}]}}`}
+			out, rawJSON := runCardActionRawWithParams(t, payload, mock, map[string]string{paramFetchCardContent: val})
+
+			if mock.calls != 0 {
+				t.Errorf("CallAPI calls = %d, want 0 when %s=%q", mock.calls, paramFetchCardContent, val)
+			}
+			if out.CardContent != "" {
+				t.Errorf("CardContent = %q, want empty when fetch skipped", out.CardContent)
+			}
+			if bytes.Contains(rawJSON, []byte(`"card_content"`)) {
+				t.Errorf("raw JSON should omit card_content key when fetch skipped, got %s", string(rawJSON))
+			}
+			var rawFields map[string]any
+			if err := json.Unmarshal(rawJSON, &rawFields); err != nil {
+				t.Fatalf("unmarshal raw JSON: %v", err)
+			}
+			if _, exists := rawFields["card_content"]; exists {
+				t.Errorf("raw JSON object must not contain card_content key when fetch skipped, got %s", string(rawJSON))
+			}
+			if out.Type != "card.action.trigger" || out.EventID != "ev_skip_001" || out.Timestamp != "1776409469282" {
+				t.Errorf("header fields altered: type=%q event_id=%q timestamp=%q", out.Type, out.EventID, out.Timestamp)
+			}
+			if out.OperatorID != "ou_skip_user" || out.MessageID != "om_skip_001" || out.ChatID != "oc_chat_skip" || out.Host != "im_message" || out.Token != "c-token-skip" {
+				t.Errorf("context fields altered: %+v", out)
+			}
+			if out.ActionTag != "button" || out.ActionValue != `{"key":"approve"}` || out.ActionName != "approve_btn" ||
+				out.FormValue != `{"note":"fast"}` || out.InputValue != "typed" || out.Option != "opt_1" ||
+				out.Options != "opt_1,opt_2" || !out.Checked || out.Timezone != "Asia/Shanghai" {
+				t.Errorf("action fields altered: %+v", out)
+			}
+		})
+	}
+}
+
+func TestProcessCardAction_FetchCardContentExplicitTrue(t *testing.T) {
+	payload := `{
+		"schema": "2.0",
+		"header": {
+			"event_id": "ev_true_001",
+			"event_type": "card.action.trigger",
+			"create_time": "1776409469283"
+		},
+		"event": {
+			"operator": {"open_id": "ou_true_user"},
+			"token": "c-token-true",
+			"host": "im_message",
+			"action": {
+				"tag": "button",
+				"value": {"key": "click"},
+				"name": "btn"
+			},
+			"context": {
+				"open_message_id": "om_true_001",
+				"open_chat_id": "oc_chat_true"
+			}
+		}
+	}`
+	cardContent := `{"header":{"title":{"tag":"plain_text","content":"A card"}}}`
+	mock := &mockAPIClient{resp: `{"code":0,"msg":"success","data":{"items":[{"body":{"content":"` + escapeJSON(cardContent) + `"}}]}}`}
+	out := runCardActionWithParams(t, payload, mock, map[string]string{paramFetchCardContent: "true"})
+
+	if mock.calls != 1 {
+		t.Errorf("CallAPI calls = %d, want 1", mock.calls)
+	}
+	if out.CardContent != cardContent {
+		t.Errorf("CardContent = %q, want %q", out.CardContent, cardContent)
 	}
 }
 
@@ -399,9 +510,11 @@ func TestProcessCardAction_EmptyMessageID(t *testing.T) {
 type mockAPIClient struct {
 	resp    string
 	errResp bool
+	calls   int
 }
 
 func (m *mockAPIClient) CallAPI(_ context.Context, _, _ string, _ interface{}) (json.RawMessage, error) {
+	m.calls++
 	if m.errResp {
 		return nil, context.DeadlineExceeded
 	}
@@ -410,6 +523,17 @@ func (m *mockAPIClient) CallAPI(_ context.Context, _, _ string, _ interface{}) (
 
 func runCardAction(t *testing.T, payload string, rt event.APIClient) CardActionTriggerOutput {
 	t.Helper()
+	return runCardActionWithParams(t, payload, rt, nil)
+}
+
+func runCardActionWithParams(t *testing.T, payload string, rt event.APIClient, params map[string]string) CardActionTriggerOutput {
+	t.Helper()
+	out, _ := runCardActionRawWithParams(t, payload, rt, params)
+	return out
+}
+
+func runCardActionRawWithParams(t *testing.T, payload string, rt event.APIClient, params map[string]string) (CardActionTriggerOutput, json.RawMessage) {
+	t.Helper()
 	raw := &event.RawEvent{
 		EventID:   "ev_test",
 		EventType: "card.action.trigger",
@@ -417,7 +541,7 @@ func runCardAction(t *testing.T, payload string, rt event.APIClient) CardActionT
 		Timestamp: time.Now(),
 	}
 	fillCanonicalFromHeader(t, raw)
-	got, err := processCardAction(context.Background(), rt, raw, nil)
+	got, err := processCardAction(context.Background(), rt, raw, params)
 	if err != nil {
 		t.Fatalf("Process error: %v", err)
 	}
@@ -425,7 +549,7 @@ func runCardAction(t *testing.T, payload string, rt event.APIClient) CardActionT
 	if err := json.Unmarshal(got, &out); err != nil {
 		t.Fatalf("Process output is not valid CardActionTriggerOutput JSON: %v\nraw=%s", err, string(got))
 	}
-	return out
+	return out, got
 }
 
 func escapeJSON(s string) string {
