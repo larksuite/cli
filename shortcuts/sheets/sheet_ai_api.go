@@ -98,6 +98,7 @@ func callTool(
 			}
 			p.Message = fmt.Sprintf("tool %q failed: [%d] %s", toolName, p.Code, flat)
 			annotateMergedRegionConflict(p)
+			annotateSheetNameNotFound(p, input)
 		}
 		return nil, err
 	}
@@ -152,6 +153,39 @@ func annotateMergedRegionConflict(p *errs.Problem) {
 	case strings.Contains(msg, "merged region"):
 		p.Hint = "a merged region takes its content from its top-left cell: write there instead, or clear the merge first with +cells-unmerge --range <the region above> and then write the cell you named"
 	}
+}
+
+// annotateSheetNameNotFound points a server "sheet not found" at --sheet-id
+// when the failing call located its sub-sheet by NAME. The sheet-ai tools take
+// sheet_id XOR sheet_name and match a name against sheet TITLES server-side, so
+// a value that is really a sheet ID matches no title and returns
+// `sheet "<v>" not found` with nothing to say --sheet-id was the field to use.
+// The commonest source is a range qualifier like "<sheetId>!A1": the --range
+// rewrite always reads that prefix as a NAME (range_sheet_prefix.go), so a
+// caller carrying the Open API habit (where the range prefix is the sheet ID)
+// loses the id into sheet_name and re-sends the same form without recovering.
+// Mirrors annotateMergedRegionConflict: it adds a hint to the backend's own
+// problem and never replaces one.
+//
+// Scoped to the sub-sheet lookup, never the workbook or a stale object id: the
+// tool quotes the sheet it could not match (`sheet "x" not found`), while a
+// missing workbook is the unquoted `spreadsheet not found` and a stale object
+// is `<object> <id> not found` — neither carries the quoted sheet form.
+func annotateSheetNameNotFound(p *errs.Problem, input map[string]interface{}) {
+	if p.Hint != "" {
+		return
+	}
+	name, _ := input["sheet_name"].(string)
+	if _, byID := input["sheet_id"]; byID || strings.TrimSpace(name) == "" {
+		return
+	}
+	msg := strings.ToLower(p.Message)
+	if !strings.Contains(msg, `sheet "`) || !strings.Contains(msg, "not found") {
+		return
+	}
+	p.Hint = fmt.Sprintf(
+		"no sub-sheet is named %q; if %q is a sheet ID rather than a title, pass it as --sheet-id (a sheet qualifier in --range such as %q!A1 is read as a NAME, not an ID); list the sheets with +workbook-info",
+		name, name, name)
 }
 
 // a1RangeFromZeroBased renders 0-based row/column bounds as the A1 range the
