@@ -24,6 +24,7 @@ type Target string
 // IDs while keeping business packages dependent only on recovery semantics.
 const (
 	TargetAuthLogin               Target = Target(surface.CommandAuthLogin)
+	TargetAuthStatus              Target = Target(surface.CommandAuthStatus)
 	TargetConfig                  Target = Target(surface.CommandConfig)
 	TargetConfigInit              Target = Target(surface.CommandConfigInit)
 	TargetConfigBind              Target = Target(surface.CommandConfigBind)
@@ -96,6 +97,13 @@ func JoinHints(separator string, hints ...Hint) Hint {
 func (h Hint) WithFallback(text string) Hint {
 	h.fallback = text
 	return h
+}
+
+// AuthStatusReference keeps the preposition with the command so both disappear when concealed.
+func AuthStatusReference() Part {
+	return contextualCommand(TargetAuthStatus, func(context RenderContext) string {
+		return " in " + inlineCode(context.withProfile("lark-cli auth status"))
+	})
 }
 
 // UserAuthorization returns canonical structured user-login recovery for

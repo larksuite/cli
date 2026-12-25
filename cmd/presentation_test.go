@@ -488,6 +488,13 @@ func TestRecoveryRenderingKeepsExplicitProfilesIsolatedAcrossBuilds(t *testing.T
 	assertProfile("alpha before beta", alphaRuntime, "alpha", "beta")
 	assertProfile("beta", betaRuntime, "beta", "alpha")
 	assertProfile("alpha after beta", alphaRuntime, "alpha", "beta")
+
+	emptyInvocation := buildInvocationForTest(t)
+	emptyInvocation.Profile = ""
+	emptyInvocation.ProfileSource = core.ProfileFromFlag
+	emptyRuntime, _, _ := buildInternal(context.Background(), emptyInvocation, WithoutPlugins())
+	assertProfile("explicit empty", emptyRuntime, "", "alpha")
+
 	if strings.Contains(sourceProblem.Hint, "--profile") {
 		t.Fatalf("build-local rendering mutated source hint: %q", sourceProblem.Hint)
 	}

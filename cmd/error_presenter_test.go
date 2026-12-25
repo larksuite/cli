@@ -123,6 +123,20 @@ func TestRootErrorPresenterUsesDeclaredScopesForCanonicalPermissionRecovery(t *t
 		t.Fatalf("presenter mutated producer: %+v", sourcePermission)
 	}
 
+	projector := recovery.NewProjectorWithContext(nil, recovery.RenderContext{Profile: "team-beta"})
+	profiled := presentRootError(f, source, projector).(*errs.PermissionError)
+	for _, command := range []string{"auth status", "auth login"} {
+		if !strings.Contains(profiled.Hint, "lark-cli "+command+" --profile='team-beta'") {
+			t.Fatalf("missing profile for %s in %q", command, profiled.Hint)
+		}
+	}
+
+	hiddenStatus := surface.NewPlan(map[surface.CommandID]surface.CommandState{surface.CommandAuthStatus: surface.CommandConcealed})
+	withoutStatus := presentRootError(f, source, recovery.NewProjector(func() *surface.Plan { return hiddenStatus })).(*errs.PermissionError)
+	if !strings.Contains(withoutStatus.Hint, "missing from the user's grant for this profile, run `lark-cli auth login") {
+		t.Fatalf("unexpected recovery with auth status concealed: %q", withoutStatus.Hint)
+	}
+
 	const serverScope = "calendar:calendar.event:read:server"
 	serverSource := errclass.BuildAPIError(
 		map[string]any{
@@ -204,9 +218,11 @@ func TestRootErrorPresenterPreservesPermissionGuidanceWhenAuthLoginIsConcealed(t
 			wantHint: "check the token's granted scopes; " + authorizationFallback,
 		},
 		{
-			name:     "user unauthorized",
-			subtype:  errs.SubtypeUserUnauthorized,
-			wantHint: authorizationFallback + "; if re-auth does not help, the operation may be blocked by external-chat or admin policy",
+			name:    "user unauthorized",
+			subtype: errs.SubtypeUserUnauthorized,
+			wantHint: "check the app's user scopes in the developer console. Ask the app developer to enable any required scopes missing there. " +
+				"If only some chats fail, check external-chat or admin policy for those chats. " +
+				"Only if a required scope is enabled but missing from the user's grant in `lark-cli auth status` for this profile, " + authorizationFallback,
 		},
 	}
 

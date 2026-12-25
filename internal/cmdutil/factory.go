@@ -38,6 +38,11 @@ type InvocationContext struct {
 	ProfileSource core.ProfileSource
 }
 
+// RecoveryContext preserves the invocation's profile selection in suggested commands.
+func (inv InvocationContext) RecoveryContext() recovery.RenderContext {
+	return recovery.RenderContext{Profile: inv.Profile, ProfileFromFlag: inv.ProfileSource == core.ProfileFromFlag}
+}
+
 // Factory holds shared dependencies injected into every command.
 // All function fields are lazily initialized and cached after first call.
 // In tests, replace any field to stub out external dependencies.

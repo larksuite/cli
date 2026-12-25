@@ -129,3 +129,10 @@ func TestAgentTimeoutHint_ExplicitProfilePreservesStartAndResume(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentTimeoutHintZh_ExplicitEmptyProfile(t *testing.T) {
+	hint := renderAgentTimeoutHintZh(recovery.RenderContext{ProfileFromFlag: true})
+	if !strings.Contains(hint, "`lark-cli auth login --profile=''`") {
+		t.Error("Chinese rerun guidance dropped the explicit empty profile")
+	}
+}

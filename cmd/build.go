@@ -417,7 +417,7 @@ func assembleInternal(
 	runtime := &buildRuntime{Factory: f}
 	runtime.recovery = recovery.NewProjectorWithContext(func() *surface.Plan {
 		return runtime.surface
-	}, recovery.RenderContext{Profile: inv.Profile})
+	}, inv.RecoveryContext())
 	f.Recovery = runtime.recovery
 	rootCmd := &cobra.Command{
 		Use:     "lark-cli",

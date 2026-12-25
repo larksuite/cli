@@ -9,21 +9,29 @@ import "strings"
 // rendering. It belongs to one command-tree build; business error producers do
 // not receive it and therefore remain independent of CLI invocation details.
 type RenderContext struct {
-	// Profile is the explicit --profile override from this invocation. An empty
-	// value means recovery commands retain their historical profile-free form.
 	Profile string
+	// An explicit --profile= suppresses the environment's profile selection.
+	ProfileFromFlag bool
 }
 
-// AuthLoginCommand returns the auth-login command for this invocation. suffix
-// is a code-owned argument fragment (for example "--device-code <code>"); the
-// invocation profile is always emitted as one shell-safe argv value.
-func (c RenderContext) AuthLoginCommand(suffix string) string {
-	command := "lark-cli auth login"
-	if c.Profile != "" {
+// HasProfile reports whether a recovery command must preserve a profile selection.
+func (c RenderContext) HasProfile() bool {
+	return c.Profile != "" || c.ProfileFromFlag
+}
+
+func (c RenderContext) withProfile(command string) string {
+	if c.HasProfile() {
 		// The equals form keeps a leading-dash profile value attached to its flag;
 		// single-quote escaping prevents shell expansion or argument splitting.
 		command += " --profile=" + shellQuote(c.Profile)
 	}
+	return command
+}
+
+// AuthLoginCommand returns the auth-login command for this invocation. suffix
+// is a code-owned argument fragment (for example "--device-code <code>").
+func (c RenderContext) AuthLoginCommand(suffix string) string {
+	command := c.withProfile("lark-cli auth login")
 	if suffix != "" {
 		command += " " + suffix
 	}
