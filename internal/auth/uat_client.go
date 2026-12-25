@@ -363,9 +363,9 @@ const (
 	// refreshSaveResponse saves a successful response.
 	refreshSaveResponse refreshAction = iota
 	// refreshRetryAndPreserve retries, preserving the stored token if retry fails.
+	// Transport failures and unreadable responses use this action: only an
+	// explicit server rejection of the refresh token may clear it.
 	refreshRetryAndPreserve
-	// refreshRetryAndClear retries, clearing the stored token if retry fails.
-	refreshRetryAndClear
 	// refreshRetryAfterClockSync performs the one recovery request permitted
 	// after a trusted dpop.InvalidProofOAuthError clock-skew response. It does not consume
 	// the ordinary transient retry budget.
@@ -529,7 +529,6 @@ func refreshWithProvider(ctx context.Context, httpClient *http.Client, opts UATC
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uatRefreshTimeout)
 	defer cancel()
 
-	uncertain := false
 	clockRecoveryUsed := false
 	ordinaryAttempts := 0
 	for {
@@ -563,11 +562,8 @@ func refreshWithProvider(ctx context.Context, httpClient *http.Client, opts UATC
 		}
 
 		switch result.action {
-		case refreshRetryAndPreserve, refreshRetryAndClear:
+		case refreshRetryAndPreserve:
 			ordinaryAttempts++
-			if result.action == refreshRetryAndClear {
-				uncertain = true
-			}
 			if ordinaryAttempts < refreshMaxAttempts {
 				fmt.Fprintf(errOut,
 					"[lark-cli] [WARN] uat-client: refresh attempt %d/%d failed for %s: %v; retrying\n",
@@ -580,9 +576,7 @@ func refreshWithProvider(ctx context.Context, httpClient *http.Client, opts UATC
 				"unrecognized token refresh action %d", result.action)
 		}
 
-		clearAfterUncertainResult := result.action == refreshRetryAndClear ||
-			(result.action == refreshRetryAndPreserve && uncertain)
-		clearToken := result.action == refreshStopAndClear || clearAfterUncertainResult
+		clearToken := result.action == refreshStopAndClear
 		if !clearToken || changeBinding {
 			// TerminalPolicy reports the fallback once it has selected a provider.
 			if !providerUnavailable || opts.Policy.state != policyEnforced {
@@ -745,18 +739,12 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 			return refreshResult{action: refreshStopAndPreserve, err: err}
 		}
 		if ctx.Err() != nil {
-			action := refreshStopAndPreserve
-			if wroteRequest.Load() {
-				action = refreshStopAndClear
-			}
-			return refreshResult{action: action, err: ctx.Err()}
+			return refreshResult{action: refreshStopAndPreserve, err: ctx.Err()}
 		}
 		action := refreshRetryAndPreserve
 		problem, typed := errs.ProblemOf(err)
 		if typed && problem.Category == errs.CategoryPolicy {
 			action = refreshStopAndPreserve
-		} else if wroteRequest.Load() {
-			action = refreshRetryAndClear
 		}
 		if !typed {
 			err = errs.NewNetworkError(errs.SubtypeNetworkTransport,
@@ -775,7 +763,7 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return refreshResult{
-			action: refreshRetryAndClear,
+			action: refreshRetryAndPreserve,
 			err: errs.NewNetworkError(errs.SubtypeNetworkTransport,
 				"token refresh response read failed: %v", err).
 				WithRetryable().
@@ -792,7 +780,7 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 	}
 	if decodeErr != nil {
 		return refreshResult{
-			action: refreshRetryAndClear,
+			action: refreshRetryAndPreserve,
 			err: errs.NewInternalError(errs.SubtypeInvalidResponse,
 				"token refresh returned invalid JSON: %v", decodeErr).
 				WithRetryable().
@@ -853,7 +841,7 @@ func refreshOnce(ctx context.Context, httpClient *http.Client, endpoint string, 
 		}
 		apiErr := errs.NewAPIError(errs.SubtypeUnknown, "%s", message).
 			WithCode(code)
-		if action == refreshRetryAndPreserve || action == refreshRetryAndClear {
+		if action == refreshRetryAndPreserve {
 			apiErr.WithRetryable()
 		}
 		return refreshResult{action: action, err: apiErr}

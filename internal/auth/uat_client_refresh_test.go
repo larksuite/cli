@@ -10,8 +10,10 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptrace"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -19,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,6 +46,28 @@ type refreshHTTPTestStep struct {
 	err         error
 	markWritten bool
 	beforeReply func() error
+	// readErr, when set, makes the response body return body and then readErr.
+	readErr error
+}
+
+// partialErrBody returns its data and then fails, like a connection reset
+// partway through a response.
+type partialErrBody struct {
+	data []byte
+	err  error
+}
+
+func (b *partialErrBody) Read(p []byte) (int, error) {
+	if len(b.data) > 0 {
+		n := copy(p, b.data)
+		b.data = b.data[n:]
+		return n, nil
+	}
+	return 0, b.err
+}
+
+func (b *partialErrBody) Close() error {
+	return nil
 }
 
 func TestRefreshRotatesAndRestoresHelperBinding(t *testing.T) {
@@ -173,16 +198,19 @@ func scriptedRefreshClient(t *testing.T, steps []refreshHTTPTestStep, calls *ato
 			}
 		}
 		if step.markWritten {
-			trace := httptrace.ContextClientTrace(req.Context())
-			if trace == nil || trace.WroteRequest == nil {
-				t.Fatalf("refresh request %d has no WroteRequest trace", index+1)
+			// Simulate a request that reached the wire before failing.
+			if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.WroteRequest != nil {
+				trace.WroteRequest(httptrace.WroteRequestInfo{})
 			}
-			trace.WroteRequest(httptrace.WroteRequestInfo{})
 		}
 		if step.err != nil {
 			return nil, step.err
 		}
-		return refreshHTTPResponse(req, step.body), nil
+		resp := refreshHTTPResponse(req, step.body)
+		if step.readErr != nil {
+			resp.Body = &partialErrBody{data: []byte(step.body), err: step.readErr}
+		}
+		return resp, nil
 	})}
 }
 
@@ -562,6 +590,8 @@ func TestRefreshFailureDeterminesStoredTokenDisposition(t *testing.T) {
 	sentinel := errors.New("transport unavailable")
 	sharedNetworkErr := errs.NewNetworkError(errs.SubtypeNetworkTransport,
 		"shared transport failure").WithRetryable().WithCause(sentinel)
+	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.EADDRNOTAVAIL)}
+	readErr := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
 	tests := []struct {
 		name                     string
 		steps                    []refreshHTTPTestStep
@@ -610,28 +640,76 @@ func TestRefreshFailureDeterminesStoredTokenDisposition(t *testing.T) {
 			wantCause:     sharedNetworkErr,
 		},
 		{
-			name: "post-write transport errors clear after retry",
+			name: "post-write transport errors preserve after retry",
 			steps: []refreshHTTPTestStep{
 				{err: sharedNetworkErr, markWritten: true},
 				{err: sharedNetworkErr, markWritten: true},
 			},
-			wantCalls:    2,
-			wantCategory: errs.CategoryAuthentication,
-			wantSubtype:  errs.SubtypeTokenMissing,
-			wantNeedAuth: true,
-			wantCause:    sharedNetworkErr,
+			wantCalls:     2,
+			wantPreserved: true,
+			wantCategory:  errs.CategoryNetwork,
+			wantSubtype:   errs.SubtypeNetworkTransport,
+			wantRetryable: true,
+			wantCause:     sharedNetworkErr,
 		},
 		{
-			name: "invalid responses clear after retry",
+			name: "raw dial errors preserve after retry",
+			steps: []refreshHTTPTestStep{
+				{err: dialErr, markWritten: true},
+				{err: dialErr, markWritten: true},
+			},
+			wantCalls:     2,
+			wantPreserved: true,
+			wantCategory:  errs.CategoryNetwork,
+			wantSubtype:   errs.SubtypeNetworkTransport,
+			wantRetryable: true,
+			wantCause:     syscall.EADDRNOTAVAIL,
+		},
+		{
+			name: "deadline errors preserve after retry",
+			steps: []refreshHTTPTestStep{
+				{err: context.DeadlineExceeded, markWritten: true},
+				{err: context.DeadlineExceeded, markWritten: true},
+			},
+			wantCalls:     2,
+			wantPreserved: true,
+			wantCategory:  errs.CategoryNetwork,
+			wantSubtype:   errs.SubtypeNetworkTransport,
+			wantRetryable: true,
+			wantCause:     context.DeadlineExceeded,
+		},
+		{
+			name: "unreadable response bodies preserve after retry",
+			steps: []refreshHTTPTestStep{
+				{body: `{"code":0,"access_token":"partial`, readErr: readErr},
+				{body: `{"code":0,"access_token":"partial`, readErr: readErr},
+			},
+			wantCalls:     2,
+			wantPreserved: true,
+			wantCategory:  errs.CategoryNetwork,
+			wantSubtype:   errs.SubtypeNetworkTransport,
+			wantRetryable: true,
+			wantCause:     readErr,
+		},
+		{
+			name: "invalid responses preserve after retry",
 			steps: []refreshHTTPTestStep{
 				{body: `{`},
 				{body: `{`},
 			},
 			wantCalls:                2,
-			wantCategory:             errs.CategoryAuthentication,
-			wantSubtype:              errs.SubtypeTokenMissing,
-			wantNeedAuth:             true,
+			wantPreserved:            true,
+			wantCategory:             errs.CategoryInternal,
+			wantSubtype:              errs.SubtypeInvalidResponse,
+			wantRetryable:            true,
 			wantInvalidResponseCause: true,
+		},
+		{
+			name:         "invalid refresh credential stops and clears",
+			steps:        []refreshHTTPTestStep{{body: `{"code":20026,"error":"invalid_grant","error_description":"invalid"}`}},
+			wantCalls:    1,
+			wantCategory: errs.CategoryAuthentication,
+			wantSubtype:  errs.SubtypeRefreshTokenInvalid,
 		},
 		{
 			name:         "expired refresh credential stops and clears",
@@ -1175,6 +1253,61 @@ func TestDPoPUATClockSyncFailuresPreserveCredentials(t *testing.T) {
 			}
 			if _, err := store.Load(context.Background(), stored.DPoPKeyID); err != nil {
 				t.Fatalf("failed calibration removed key: %v", err)
+			}
+		})
+	}
+}
+
+func TestRefreshOnceExpiredContextStopsAndPreserves(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		deadline     time.Duration
+		wroteRequest bool
+	}{
+		// Context already expired before the request is sent.
+		{name: "before write", deadline: -time.Second},
+		// Request reaches the wire, then the refresh context expires.
+		{name: "after write", deadline: 100 * time.Millisecond, wroteRequest: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupStoredTokenTest(t)
+			stored := newRefreshTestToken()
+			if err := SetStoredToken(stored); err != nil {
+				t.Fatalf("SetStoredToken() error = %v", err)
+			}
+			opts := newRefreshTestOptions(stored)
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(tc.deadline))
+			defer cancel()
+			var calls atomic.Int32
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				if tc.wroteRequest {
+					trace := httptrace.ContextClientTrace(req.Context())
+					if trace == nil || trace.WroteRequest == nil {
+						t.Fatal("refresh request has no WroteRequest trace")
+					}
+					trace.WroteRequest(httptrace.WroteRequestInfo{})
+				}
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})}
+
+			result := refreshOnce(ctx, client, ResolveOAuthEndpoints(opts.Domain).Token,
+				ClientAuth{AppID: opts.AppId, AppSecret: opts.AppSecret}, opts, stored, nil, false, true)
+			if result.action != refreshStopAndPreserve {
+				t.Fatalf("action = %d, want refreshStopAndPreserve", result.action)
+			}
+			if !errors.Is(result.err, context.DeadlineExceeded) {
+				t.Fatalf("error = %v, want context.DeadlineExceeded", result.err)
+			}
+			if tc.wroteRequest && calls.Load() != 1 {
+				t.Fatalf("HTTP calls = %d, want 1", calls.Load())
+			}
+			if calls.Load() > 1 {
+				t.Fatalf("HTTP calls = %d, want at most 1", calls.Load())
+			}
+			if got := mustGetStoredToken(t, stored.AppId, stored.UserOpenId); got == nil || got.RefreshToken != stored.RefreshToken {
+				t.Fatalf("stored token = %#v, want original token preserved", got)
 			}
 		})
 	}
