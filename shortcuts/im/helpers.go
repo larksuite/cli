@@ -52,6 +52,11 @@ func normalizeAtMentions(content string) string {
 	return mentionFixRe.ReplaceAllString(content, `<at user_id="$3">`)
 }
 
+func marshalTextContent(text string) string {
+	jsonBytes, _ := json.Marshal(map[string]string{"text": normalizeAtMentions(text)})
+	return string(jsonBytes)
+}
+
 func validateMessageContentJSON(content string) error {
 	var value json.RawMessage
 	if err := json.Unmarshal([]byte(content), &value); err != nil {
@@ -122,8 +127,7 @@ func validateMessageIDForParam(input, param string) (string, error) {
 // Local paths and URLs are represented with placeholder keys because DryRun does not upload media.
 func buildMediaContentFromKey(text, imageKey, fileKey, videoKey, videoCoverKey, audioKey string) (msgType, content, desc string) {
 	if text != "" {
-		jsonBytes, _ := json.Marshal(map[string]string{"text": text})
-		return "text", string(jsonBytes), ""
+		return "text", marshalTextContent(text), ""
 	}
 	if videoKey != "" {
 		coverKey := videoCoverKey
@@ -315,8 +319,7 @@ type mediaSpec struct {
 // For URL inputs, download failures fall back to sending the URL as a text link.
 func resolveMediaContent(ctx context.Context, runtime *common.RuntimeContext, text, imageVal, fileVal, videoVal, videoCoverVal, audioVal string) (msgType, content string, err error) {
 	if text != "" {
-		jsonBytes, _ := json.Marshal(map[string]string{"text": text})
-		return "text", string(jsonBytes), nil
+		return "text", marshalTextContent(text), nil
 	}
 
 	// Video is special: it produces two keys (file_key + image_key for cover).
@@ -920,7 +923,7 @@ func optimizeMarkdownStyle(text string) string {
 // wrapMarkdownAsPost wraps markdown text into Feishu post format JSON (no network).
 // Used by DryRun. Output: {"zh_cn":{"content":[[{"tag":"md","text":"..."}]]}}
 func wrapMarkdownAsPost(markdown string) string {
-	optimized := optimizeMarkdownStyle(markdown)
+	optimized := optimizeMarkdownStyle(normalizeAtMentions(markdown))
 	inner, _ := json.Marshal(optimized)
 	return `{"zh_cn":{"content":[[{"tag":"md","text":` + string(inner) + `}]]}}`
 }
@@ -957,7 +960,7 @@ func wrapMarkdownAsPostForDryRun(markdown string) (content, desc string) {
 // and wraps as post format JSON. Used by Execute (makes network calls).
 func resolveMarkdownAsPost(ctx context.Context, runtime *common.RuntimeContext, markdown string) string {
 	resolved := resolveMarkdownImageURLs(ctx, runtime, markdown)
-	optimized := optimizeMarkdownStyle(resolved)
+	optimized := optimizeMarkdownStyle(normalizeAtMentions(resolved))
 	inner, _ := json.Marshal(optimized)
 	return `{"zh_cn":{"content":[[{"tag":"md","text":` + string(inner) + `}]]}}`
 }
