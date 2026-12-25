@@ -73,6 +73,15 @@ lark-cli docs +update --doc "xx" --command block_delete --start-block-id blkFirs
 |`append`|仅在文末追加，等价于 `block_insert_after --block-id -1`|`--content`|
 |`overwrite`|清空后重写全文，丢失图片、评论等内容，非必要不使用|`--content`|
 
+## 更新同步块（`synced_source` / `synced_reference`）
+
+不要直接修改引用文档里的 `<synced_reference>`，也不要删除重建外层 `synced_source` 容器（会破坏既有同步引用关系）：
+
+1. 在引用文档中用 `docs +fetch --detail full` 读取 `<synced_reference>` 的 `src-token` 和 `src-block-id`。
+2. 对源文档 `src-token` 执行 `docs +fetch --detail full` 定位目标同步块源内的直接子块 ID，同时保留样式与引用元数据避免 `block_replace` 丢格式。
+3. 在源块内部使用 `block_replace`（单块 `--block-id` 或同父连续 `--start-block-id`/`--end-block-id`）原位更新子块内容；不要对 `synced_source` 或 `synced_reference` 使用 `block_copy_insert_after`（该指令明确不支持这两类块）。
+4. 写回后分别用 `docs +fetch --detail full` 回读源文档与引用文档，核对内容、`<synced_reference>` 完整性及返回中的 `warnings`（即使 `result=success` 也应检查）。
+
 ## 通用安全规则
 
 - 每次写操作后都按 block ID 已变化处理。新插入或复制的内容一定使用新 ID；替换、删除和覆盖会使旧 ID 失效；移动会改变章节与 range 语义。
