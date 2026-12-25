@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.0.102] - 2026-12-25
+
+### Features
+
+- **auth**: support private_key_jwt registration and authentication- #1379 (#1379)
+- **auth**: add trusted agent access control (#2953)
+
+### Bug Fixes
+
+- **im**: use shared pagination for +messages-search (#2930)
+
 ## [v1.0.101] - 2026-12-11
 
 ### Features
@@ -2272,6 +2283,7 @@ Bundled AI agent skills for intelligent assistance:
 - Bilingual documentation (English & Chinese).
 - CI/CD pipelines: linting, testing, coverage reporting, and automated releases.
 
+[v1.0.102]: https://github.com/larksuite/cli/releases/tag/v1.0.102
 [v1.0.101]: https://github.com/larksuite/cli/releases/tag/v1.0.101
 [v1.0.100]: https://github.com/larksuite/cli/releases/tag/v1.0.100
 [v1.0.99]: https://github.com/larksuite/cli/releases/tag/v1.0.99
