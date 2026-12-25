@@ -11,10 +11,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/core"
@@ -34,6 +37,41 @@ func setupStoredTokenTest(t *testing.T) {
 	keyring.MockInit()
 }
 
+func TestStoredCertificatePolicyRefreshPreservesConcurrentChanges(t *testing.T) {
+	setupStoredTokenTest(t)
+	ctx := context.Background()
+	candidate := func(issuer string) ProofProviderConfig {
+		return ProofProviderConfig{Name: dpop.DeviceCertProviderName, DeviceCertSelector: keysigner.DeviceCertSelector{CommonNames: []string{issuer}}}
+	}
+	stored := newRefreshTestToken()
+	stored.TokenType = StoredTokenTypeDPoP
+	stored.setProofProviderConfig(candidate("old issuer"))
+	require.NoError(t, SetStoredToken(stored))
+	policy := NewTerminalPolicy(candidate("new issuer"))
+	binding, err := policy.RestoreBinding(ctx, stored, nil)
+	require.NoError(t, err)
+	require.Equal(t, candidate("new issuer"), binding.Key().ProviderConfig())
+	concurrent := *stored
+	concurrent.ClockOffsetMs = 1000
+	require.NoError(t, SetStoredToken(&concurrent))
+	require.NoError(t, stored.syncDeviceCertSelector(ctx, binding))
+	current := mustGetStoredToken(t, stored.AppId, stored.UserOpenId)
+	require.EqualValues(t, 1000, current.ClockOffsetMs)
+	require.Equal(t, []string{"new issuer"}, current.DeviceCertSelector.CommonNames)
+	restored, err := (TerminalPolicy{}).RestoreBinding(ctx, current, nil)
+	require.NoError(t, err)
+	require.Equal(t, candidate("new issuer"), restored.Key().ProviderConfig())
+	current.AccessToken = "newer-access-token"
+	current.setProofProviderConfig(candidate("concurrent issuer"))
+	require.NoError(t, SetStoredToken(current))
+	err = stored.syncDeviceCertSelector(ctx, binding)
+	problem, ok := errs.ProblemOf(err)
+	require.True(t, ok)
+	require.Equal(t, errs.SubtypeStorage, problem.Subtype)
+	require.True(t, problem.Retryable)
+	require.Equal(t, current, mustGetStoredToken(t, stored.AppId, stored.UserOpenId))
+}
+
 func mustGetStoredToken(t testing.TB, appID, userOpenID string) *StoredUAToken {
 	t.Helper()
 	stored, err := GetStoredToken(appID, userOpenID)
@@ -46,8 +84,8 @@ func mustGetStoredToken(t testing.TB, appID, userOpenID string) *StoredUAToken {
 func newAuthDPoPStore(t *testing.T) (*dpop.KeyStore, *dpop.Key) {
 	t.Helper()
 	signer := newAuthDPoPTestSigner()
-	store := dpop.NewKeyStoreWithSigner(deviceFlowMetadata{}, signer)
-	key, err := store.EnsureContext(context.Background(), "stored-user-key")
+	store := dpop.NewKeyStore(deviceFlowMetadata{}, signer)
+	key, err := store.Ensure(context.Background(), "stored-user-key")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +122,7 @@ func TestGetStoredTokenDistinguishesMissingFromCorrupt(t *testing.T) {
 	if !errors.As(err, &storageErr) || storageErr.Subtype != errs.SubtypeStorage {
 		t.Fatalf("corrupt token error = %T (%v), want internal/storage", err, err)
 	}
-	if !errors.Is(err, errStoredTokenCorrupt) {
+	if !errors.Is(err, ErrStoredTokenCorrupt) {
 		t.Fatalf("corrupt token error = %v, want corruption sentinel in cause chain", err)
 	}
 	if strings.Contains(err.Error(), secret) {
@@ -125,7 +163,7 @@ func TestGetStoredTokenRejectsSemanticallyCorruptJSON(t *testing.T) {
 			if !errors.As(err, &storageErr) || storageErr.Subtype != errs.SubtypeStorage {
 				t.Fatalf("GetStoredToken() error = %T (%v), want internal/storage", err, err)
 			}
-			if !errors.Is(err, errStoredTokenCorrupt) {
+			if !errors.Is(err, ErrStoredTokenCorrupt) {
 				t.Fatalf("GetStoredToken() error = %v, want corruption sentinel", err)
 			}
 			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), tc.data) {
@@ -147,7 +185,7 @@ func TestSetStoredTokenRejectsSemanticCorruption(t *testing.T) {
 	if !errors.As(err, &storageErr) || storageErr.Subtype != errs.SubtypeStorage {
 		t.Fatalf("SetStoredToken() error = %T (%v), want internal/storage", err, err)
 	}
-	if !errors.Is(err, errStoredTokenCorrupt) {
+	if !errors.Is(err, ErrStoredTokenCorrupt) {
 		t.Fatalf("SetStoredToken() error = %v, want corruption sentinel", err)
 	}
 	if storageErr.Hint != "" {
@@ -200,7 +238,7 @@ func TestStoredTokenGenerationGuard(t *testing.T) {
 		}
 		return err
 	})
-	if got, err := readStoredTokenAt(legacy.AppId, legacy.UserOpenId, accountKey(legacy.AppId, legacy.UserOpenId)); err != nil || got == nil || *got != legacy {
+	if got, _, err := readStoredToken(legacy.AppId, legacy.UserOpenId, accountKey(legacy.AppId, legacy.UserOpenId)); err != nil || !reflect.DeepEqual(got, &legacy) {
 		t.Fatalf("v2 refresh changed the legacy entry: %v", err)
 	}
 	if err := SetStoredToken(&generation2); err != nil {
@@ -250,7 +288,7 @@ func TestStoredTokenRecoversFromCorruptOrUnreadableEntry(t *testing.T) {
 	if err := keychain.Set(keychain.LarkCliService, account, `{"accessToken":`); err != nil {
 		t.Fatalf("keychain.Set() error = %v", err)
 	}
-	if _, err := GetStoredToken(appID, userOpenID); !errors.Is(err, errStoredTokenCorrupt) {
+	if _, err := GetStoredToken(appID, userOpenID); !errors.Is(err, ErrStoredTokenCorrupt) {
 		t.Fatalf("precondition GetStoredToken() error = %v, want corruption", err)
 	}
 
@@ -298,7 +336,7 @@ func TestStoredDPoPTokenRestoresExactBindingAndFailsClosed(t *testing.T) {
 	setupStoredTokenTest(t)
 	store, key := newAuthDPoPStore(t)
 	key.Clock().RestoreState(dpop.ClockState{OffsetMillis: 90_000, SyncedAtMillis: 1_700_000_000_000})
-	if err := store.SaveContext(context.Background(), key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	jkt, err := key.Thumbprint()
@@ -347,12 +385,12 @@ func TestStoredDPoPTokenRestoresExactBindingAndFailsClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := *token
 			tc.mutate(&changed)
-			result, err := accessTokenResultFromStored(context.Background(), &changed, UATCallOptions{
+			result, err := accessTokenResult(context.Background(), &changed, nil, UATCallOptions{
 				DPoPMode: core.DPoPModeRequired, DPoPKeyStore: store,
 			})
 			problem, ok := errs.ProblemOf(err)
 			if result != nil || !ok || problem.Subtype != tc.subtype || problem.Hint == "" {
-				t.Fatalf("accessTokenResultFromStored() = (%+v, %v), want %s", result, err, tc.subtype)
+				t.Fatalf("accessTokenResult() = (%+v, %v), want %s", result, err, tc.subtype)
 			}
 		})
 	}
@@ -364,9 +402,23 @@ func seedLegacyToken(t *testing.T, token *StoredUAToken) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := keychain.Set(keychain.LarkCliService, accountKey(token.AppId, token.UserOpenId), string(data)); err != nil {
+	v1 := accountKey(token.AppId, token.UserOpenId)
+	if err := keychain.Set(keychain.LarkCliService, v1, string(data)); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = keychain.Remove(keychain.LarkCliService, v1) })
+}
+
+func requireMigratedToken(t *testing.T, token *StoredUAToken) *StoredUAToken {
+	t.Helper()
+	if raw, err := keychain.Get(keychain.LarkCliService, accountKey(token.AppId, token.UserOpenId)); err != nil || raw != "" {
+		t.Fatalf("legacy entry was not removed: %v", err)
+	}
+	current, _, err := readStoredToken(token.AppId, token.UserOpenId, accountKeyV2(token.AppId, token.UserOpenId))
+	if err != nil || current == nil {
+		t.Fatalf("missing migrated token: %v", err)
+	}
+	return current
 }
 
 func newPersistedDPoPToken(t *testing.T) (*dpop.KeyStore, *StoredUAToken) {
@@ -388,12 +440,12 @@ func newPersistedDPoPToken(t *testing.T) (*dpop.KeyStore, *StoredUAToken) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := dpop.NewKeyStoreWithSigner(nil, signer)
-	key, err := store.EnsureContext(context.Background(), "stored-user-key")
+	store := dpop.NewKeyStore(nil, signer)
+	key, err := store.Ensure(context.Background(), "stored-user-key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveContext(context.Background(), key); err != nil {
+	if err := key.Save(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	jkt, err := key.Thumbprint()
@@ -416,13 +468,14 @@ func TestStoredTokenCompatibility(t *testing.T) {
 			if tokenType == StoredTokenTypeDPoP {
 				_, token = newPersistedDPoPToken(t)
 			}
+			v1 := accountKey(token.AppId, token.UserOpenId)
+			v2 := accountKeyV2(token.AppId, token.UserOpenId)
 			seedLegacyToken(t, token)
-			legacy, err := keychain.Get(keychain.LarkCliService, accountKey(token.AppId, token.UserOpenId))
+			legacy, err := keychain.Get(keychain.LarkCliService, v1)
 			if err != nil {
 				t.Fatal(err)
 			}
 			token.TokenType = tokenType
-			v2 := accountKeyV2(token.AppId, token.UserOpenId)
 			for _, raw := range []string{"", "null"} {
 				if raw != "" {
 					if err := keychain.Set(keychain.LarkCliService, v2, raw); err != nil {
@@ -430,27 +483,34 @@ func TestStoredTokenCompatibility(t *testing.T) {
 					}
 				}
 				got, err := GetStoredToken(token.AppId, token.UserOpenId)
-				if err != nil || got == nil || *got != *token {
-					t.Fatalf("legacy fallback = (%+v, %v)", got, err)
+				if err != nil || !reflect.DeepEqual(got, token) {
+					t.Fatalf("migrated token differs from legacy token: %v", err)
 				}
-				if after, err := keychain.Get(keychain.LarkCliService, v2); err != nil || after != raw {
-					t.Fatalf("reading changed v2: %v", err)
+				if after, err := keychain.Get(keychain.LarkCliService, v2); err != nil || after != legacy {
+					t.Fatalf("v2 did not preserve the legacy record: %v", err)
+				}
+				if after, err := keychain.Get(keychain.LarkCliService, v1); err != nil || after != "" {
+					t.Fatalf("migration retained v1: %v", err)
+				}
+				// Simulate an older CLI writing its own session again.
+				if err := keychain.Set(keychain.LarkCliService, v1, legacy); err != nil {
+					t.Fatal(err)
 				}
 			}
 			token.AccessToken, token.RefreshToken = "v2-access", "v2-refresh"
 			if err := SetStoredToken(token); err != nil {
 				t.Fatal(err)
 			}
-			if got := mustGetStoredToken(t, token.AppId, token.UserOpenId); got == nil || *got != *token {
+			if got := mustGetStoredToken(t, token.AppId, token.UserOpenId); !reflect.DeepEqual(got, token) {
 				t.Fatal("new v2 login did not take precedence")
 			}
-			if got, err := keychain.Get(keychain.LarkCliService, accountKey(token.AppId, token.UserOpenId)); err != nil || got != legacy {
+			if got, err := keychain.Get(keychain.LarkCliService, v1); err != nil || got != legacy {
 				t.Fatalf("new login changed the legacy entry: %v", err)
 			}
 			if err := RemoveStoredToken(token.AppId, token.UserOpenId); err != nil {
 				t.Fatal(err)
 			}
-			for _, account := range []string{accountKey(token.AppId, token.UserOpenId), v2} {
+			for _, account := range []string{v1, v2} {
 				if raw, err := keychain.Get(keychain.LarkCliService, account); err != nil || raw != "" {
 					t.Fatalf("logout retained a credential or marker: %v", err)
 				}
@@ -468,11 +528,11 @@ func TestStoredDPoPTokenKeyCleanup(t *testing.T) {
 			token := *legacy
 			token.AccessToken, token.RefreshToken = "v2-access", "v2-refresh"
 			if action == "replace" {
-				key, err := store.EnsureContext(context.Background(), "new-login-key")
+				key, err := store.Ensure(context.Background(), "new-login-key")
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := store.SaveContext(context.Background(), key); err != nil {
+				if err := key.Save(context.Background()); err != nil {
 					t.Fatal(err)
 				}
 				token.DPoPKeyID = key.ID()
@@ -488,7 +548,7 @@ func TestStoredDPoPTokenKeyCleanup(t *testing.T) {
 				if err := SetStoredToken(newRefreshTestToken()); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := store.LoadContext(context.Background(), token.DPoPKeyID); !errors.Is(err, dpop.ErrKeyNotFound) {
+				if _, err := store.Load(context.Background(), token.DPoPKeyID); !errors.Is(err, dpop.ErrKeyNotFound) {
 					t.Fatalf("replaced v2 key was not removed: %v", err)
 				}
 			} else {
@@ -505,7 +565,7 @@ func TestStoredDPoPTokenKeyCleanup(t *testing.T) {
 				if !errors.Is(err, cause) {
 					t.Fatalf("logout lost removal error: %v", err)
 				}
-				if got := mustGetStoredToken(t, token.AppId, token.UserOpenId); got == nil || *got != token {
+				if got := mustGetStoredToken(t, token.AppId, token.UserOpenId); !reflect.DeepEqual(got, &token) {
 					t.Fatal("failed removal changed the retained v2 credential")
 				}
 				if raw, err := keychain.Get(keychain.LarkCliService, accountKey(token.AppId, token.UserOpenId)); err != nil || raw != "" {
@@ -513,13 +573,13 @@ func TestStoredDPoPTokenKeyCleanup(t *testing.T) {
 				}
 				failRemove = false
 			}
-			if _, err := store.LoadContext(context.Background(), legacy.DPoPKeyID); err != nil {
+			if _, err := store.Load(context.Background(), legacy.DPoPKeyID); err != nil {
 				t.Fatalf("removed a key still referenced by a token: %v", err)
 			}
 			if err := RemoveStoredToken(token.AppId, token.UserOpenId); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.LoadContext(context.Background(), legacy.DPoPKeyID); !errors.Is(err, dpop.ErrKeyNotFound) {
+			if _, err := store.Load(context.Background(), legacy.DPoPKeyID); !errors.Is(err, dpop.ErrKeyNotFound) {
 				t.Fatalf("unreferenced key was not removed: %v", err)
 			}
 		})

@@ -11,14 +11,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/larksuite/cli/errs"
 	extcred "github.com/larksuite/cli/extension/credential"
 	larkauth "github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/credential"
+	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/httpmock"
 	"github.com/larksuite/cli/internal/keychain"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 	"github.com/larksuite/cli/internal/recovery"
 	"github.com/larksuite/cli/internal/surface"
 	"github.com/zalando/go-keyring"
@@ -62,7 +66,7 @@ func TestFilterRecoveryProjectsTopLevelAndNestedErrorHintTogether(t *testing.T) 
 func TestFilterRecoveryPreservesPolicyFieldsWithoutMutatingSource(t *testing.T) {
 	source := errs.NewSecurityPolicyError(errs.SubtypeChallengeRequired, "challenge required").
 		WithChallengeURL("https://example.com/challenge").WithHint("run auth login")
-	identity := withCommandRecovery(withPolicyError(Identity{}, source), recovery.TargetAuthLogin, source.Hint)
+	identity := withCommandRecovery(withVerificationError(Identity{}, "User", source), recovery.TargetAuthLogin, source.Hint)
 	plan := surface.NewPlan(map[surface.CommandID]surface.CommandState{
 		surface.CommandAuthLogin: surface.CommandConcealed,
 	})
@@ -100,6 +104,44 @@ func TestDiagnose_BotIdentityNotConfigured(t *testing.T) {
 	if got.Bot.Status != StatusNotConfigured || got.Bot.Available {
 		t.Fatalf("bot = %#v, want not_configured and unavailable", got.Bot)
 	}
+}
+
+func TestDiagnoseStoredHelperBindingWithoutContactingHelper(t *testing.T) {
+	keyring.MockInit()
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("LARKSUITE_CLI_DATA_DIR", t.TempDir())
+	cfg := &core.CliConfig{AppID: "test-app", UserOpenId: "test-user", Brand: core.BrandLark}
+	stored := &larkauth.StoredUAToken{AppId: cfg.AppID, UserOpenId: cfg.UserOpenId, AccessToken: "stored-token",
+		ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), GrantedAt: time.Now().UnixMilli(),
+		TokenType: larkauth.StoredTokenTypeDPoP, DPoPProvider: dpop.AuthHelperProviderName, DPoPKeyID: "saved-key", DPoPJKT: "saved-thumbprint",
+		DPoPKeySecurityLevel: "L1", AuthHelperEndpoint: "/fixture/original"}
+	require.NoError(t, larkauth.SetStoredToken(stored))
+	f, _, _, _ := cmdutil.TestFactory(t, cfg)
+	queries := 0
+	f.QueryTerminalConfig = func(context.Context, *http.Client, core.LarkBrand, larkauth.ClientAuth) (larkauth.TerminalPolicy, error) {
+		queries++
+		return larkauth.NewTerminalPolicy(larkauth.ProofProviderConfig{Name: dpop.AuthHelperProviderName, AuthHelper: authhelper.IPCClient{Endpoint: "/fixture/replacement"}}), nil
+	}
+	local := Diagnose(context.Background(), f, cfg, false).User
+	require.True(t, local.Available)
+	require.Nil(t, local.Verified)
+	require.Equal(t, "unverified", local.DPoPKeyStatus)
+	require.Equal(t, dpop.AuthHelperProviderName, local.DPoPKeyProvider)
+	require.Empty(t, local.DPoPProofProvider)
+	require.Zero(t, queries)
+	checked := Diagnose(context.Background(), f, cfg, true).User
+	require.Equal(t, 1, queries)
+	require.False(t, checked.Available)
+	require.NotNil(t, checked.Verified)
+	require.False(t, *checked.Verified)
+	require.Equal(t, StatusVerifyFailed, checked.Status)
+	require.NotNil(t, checked.Error)
+	require.Equal(t, errs.SubtypeDPoPProofFailed, checked.Error.ProblemDetail().Subtype)
+	require.ErrorIs(t, checked.Error, authhelper.ErrProofFailed)
+	unchanged, err := larkauth.GetStoredToken(cfg.AppID, cfg.UserOpenId)
+	require.NoError(t, err)
+	require.Equal(t, stored, unchanged)
 }
 
 func TestDiagnose_VerifyBotIdentity(t *testing.T) {

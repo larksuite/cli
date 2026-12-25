@@ -129,7 +129,7 @@ func permissionGrantLoginRecovery(runtime *RuntimeContext) string {
 		recovery.TargetAuthLogin,
 		"Run `lark-cli auth login` and retry",
 	)).WithFallback(
-		"Establish a current user identity through this distribution's supported authorization flow and retry",
+		"Establish a current user identity through supported authorization flow and retry",
 	)
 	if runtime == nil {
 		return hint.String()

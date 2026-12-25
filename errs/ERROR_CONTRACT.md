@@ -131,7 +131,83 @@ interactive config init; it does not create a new app, fall back to
 registered key returns `authentication/client_assertion_failed` with the same
 re-registration hint. If verification detects corruption after registration,
 `config init` retains the saved profile but exits with an error and no success
-JSON. Locked or unavailable signers retain their existing errors.
+JSON.
+
+During token authentication, locked or unavailable signers and permission failures opening
+the software key or `unlock.lock` return `authentication/client_assertion_failed`.
+The error preserves the cause and provides access guidance. Terminal discovery
+omits this guidance from its fallback reason.
+
+Device authorization sends only the client assertion from a Helper pair. A token grant uses
+the client assertion and DPoP proof from the same Helper response. An incompatible provider selection returns `config/invalid_config`
+before the OAuth request. Failure to prepare the pair returns
+`authentication/client_assertion_failed` and preserves the underlying cause.
+
+Each Helper proof request is preceded by a valid `running` heartbeat over its local IPC HTTP `/rpc` endpoint.
+If the first proof connection fails to open after a successful heartbeat, the Helper is locally unavailable. A failed retry connection after a Helper operation has already reached IPC does not trigger a provider switch.
+After a successful proof dial, the CLI returns a Helper business error with explicit `retryable: false` immediately. Business errors with `retryable: true` or no `retryable` field, malformed replies, and transport failures after dialing remain eligible for one retry within the original request timeout budget.
+The CLI preserves the Helper's optional `code`, `stage`, `reason`, `message`, and `retryable` fields without rejecting partial error objects; `retryable: true` is surfaced on the CLI's typed error.
+When a configured enterprise proof provider is locally unavailable, the CLI
+warns on stderr before each fallback attempt (naming the provider or
+authentication method it is about to try) and may fall back once to ordinary
+application authentication. An unavailable candidate's optional Terminal
+`failure_hint` replaces the built-in guidance for that candidate, not the
+warning itself. When a Terminal lookup fails, the CLI falls back once to
+ordinary application authentication silently without writing a stderr warning.
+If either fallback fails with a `policy` error, the error preserves the upstream
+policy fields and appends the local provider or Terminal lookup failure reason
+to `hint`. Recovery: make the provider or lookup available (for example start
+Auth-Helper or install a matching device certificate) and retry.
+
+`config init` saves the profile before Terminal discovery, token acquisition, and the resource probe. These steps share a 30-second timeout. A timeout, transport failure, transient server failure, or local signing key access failure (permission denied, signer unavailable, or unlock required) during verification produces a warning on stderr and exits successfully. Other classified token errors (including a missing signing key and HTTP 429) and explicit policy rejections keep their structured error and exit code. The saved profile is retained in either case.
+
+`auth status --verify` and online `doctor` share the same identity checks. For local credentials they use normal TAT acquisition and UAT refresh. An OpenAPI `21002` or `99991684` challenge allows one recovery attempt for the same identity.
+
+When the CLI confirms that both the access token and refresh token have expired, it removes that grant and returns `authentication/token_missing` with the `need_user_authorization` marker even if Terminal changed providers. A stale DPoP clock alone cannot justify removing the grant.
+
+A mandatory binding change without a refresh token returns
+`authentication/token_missing` with the `need_user_authorization` marker; recover
+by re-running `lark-cli auth login`.
+
+When a selected Helper is unreachable or a device certificate is locally
+unavailable during OpenAPI resource signing, the CLI warns on stderr before
+each request it forwards without a DPoP proof. This warning always uses the
+built-in key-access guidance, not the assertion's `failure_hint`. The request retains its `DPoP`
+authorization scheme. The warning alone does not indicate whether the
+operation succeeded. Check the command result before retrying.
+
+A Token Endpoint `21001` stops the flow and preserves the server's code and guidance.
+
+A device certificate that cannot be found or used returns
+`authentication/dpop_key_missing` with certificate guidance.
+
+A pending device login and a Helper-bound UAT record the selected Helper IPC
+endpoint (plus Helper timeouts on the UAT), and a device-certificate UAT
+records one issuer CN / SAN selector. That selector can match multiple local
+certificates. Without a Terminal lookup, the CLI restores the binding from
+these recorded parameters. When consulted, Terminal supplies the current Helper
+timeouts or certificate selector. A Helper-bound login or UAT requires a
+candidate matching that exact endpoint
+(Unix socket paths match byte-for-byte; Windows named pipes match
+case-insensitively); an empty or missing endpoint fails closed with
+`authentication/dpop_proof_failed`.
+
+OpenAPI code `21000` maps to `policy/challenge_required` and `21001` maps
+to `policy/access_denied`. Service code `21002` and gateway code `99991684`
+share the same recovery rules. The CLI preserves the original code, server
+guidance, and any explicit `challenge_required` or `access_denied` subtype.
+A missing or unrecognized subtype defaults to `challenge_required`. The challenge
+URL is optional for either subtype.
+
+For either code and subtype, the CLI can reissue a local grant for the same
+identity and retry the resource request once. If the retry returns either code,
+the CLI reports that second error even if the code changed. An externally
+supplied token or a streaming request body that cannot be read again returns
+the first policy error.
+
+`authentication/device_cert_unavailable` means the CLI could not restore a
+device-certificate binding because its issuer CN or SAN selection policy is
+missing or invalid.
 
 Client Assertion public-key rejections use the following classifications in
 registration and the shared API classifier (also used by tenant-token requests).

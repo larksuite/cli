@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/client"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/lockfile"
 	"github.com/larksuite/cli/internal/output"
@@ -264,7 +265,9 @@ var EventSubscribe = common.Shortcut{
 			}
 		}
 
+		auth := client.WebSocketAuth{Config: runtime.Config, Credential: runtime.Factory.Credential}
 		cli := larkws.NewClient(runtime.Config.AppID, runtime.Config.AppSecret,
+			auth.Configure,
 			larkws.WithEventHandler(eventDispatcher),
 			larkws.WithDomain(domain),
 			larkws.WithLogger(sdkLogger),
@@ -293,6 +296,9 @@ var EventSubscribe = common.Shortcut{
 				return nil
 			}
 			if err != nil {
+				if auth.Err != nil {
+					return auth.Err
+				}
 				return eventNetworkError(err, "WebSocket connection failed")
 			}
 			return nil

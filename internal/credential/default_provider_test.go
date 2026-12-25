@@ -5,22 +5,124 @@ package credential
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/keychain"
+	"github.com/larksuite/cli/internal/testutil/authhelperstub"
 )
 
 var _ DefaultTokenResolver = (*DefaultTokenProvider)(nil)
 var _ DefaultAccountResolver = (*DefaultAccountProvider)(nil)
+
+type tatWaiterContext struct {
+	context.Context
+	waiting chan<- struct{}
+}
+
+func TestRecoverChallengedTATWithTerminalPolicy(t *testing.T) {
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
+	const app = "fixture-tat"
+	require.NoError(t, core.SaveMultiAppConfig(&core.MultiAppConfig{Apps: []core.AppConfig{{
+		AppId: app, AppSecret: core.PlainSecret("test-secret"), Brand: core.BrandFeishu, DPoPMode: core.DPoPModeDisabled,
+	}}}))
+	pair := authhelperstub.TokenProofs(t, app, "tenant-key")
+	helper := authhelperstub.Listen(t, func(w http.ResponseWriter, req authhelperstub.Request) {
+		if req.Operation == "heartbeat" {
+			authhelperstub.Result(w, req.ID, map[string]string{"status": "running"})
+			return
+		}
+		assert.Equal(t, "create_asi_and_dpop", req.Operation)
+		assert.Equal(t, "tat", req.Params["credential_type"])
+		assert.Equal(t, "acquire", req.Params["token_operation"])
+		authhelperstub.Result(w, req.ID, pair)
+	})
+	appConfig := fmt.Sprintf(`{"credentialSource":"auth-helper","helper":{"platformConfigs":[{"platforms":["macos","linux"],"transport":"unix","endpoint":%q}]}}`, helper.Endpoint)
+	policy, err := json.Marshal(map[string]any{"client_assertion_config_list": []map[string]string{{"assertion_type": "application", "application_assertion_config": appConfig}}})
+	require.NoError(t, err)
+	var lookups, grants atomic.Int32
+	client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch req.URL.Path {
+		case auth.PathDeviceFlowConfiguration:
+			if lookups.Add(1) == 1 {
+				body = `{"client_assertion_config_list":[]}`
+			} else {
+				body = string(policy)
+			}
+		case dpop.HeartbeatPath:
+			body = fmt.Sprintf(`{"data":{"now":"%d"}}`, time.Now().Unix())
+		default:
+			if req.URL.String() != auth.ResolveOAuthEndpoints(core.BrandFeishu).Token {
+				return nil, fmt.Errorf("unexpected request: %s", req.URL)
+			}
+			if err := req.ParseForm(); err != nil {
+				return nil, err
+			}
+			if grants.Add(1) == 1 {
+				assert.Equal(t, "test-secret", req.PostForm.Get("client_secret"))
+				assert.Empty(t, req.Header.Get(dpop.ProofHeader))
+				body = `{"access_token":"first","token_type":"Bearer","expires_in":3600}`
+			} else {
+				assert.False(t, req.PostForm.Has("client_secret"))
+				assert.Equal(t, pair.ClientAssertionToken, req.PostForm.Get("client_assertion"))
+				assert.Equal(t, pair.Proof, req.Header.Get(dpop.ProofHeader))
+				body = `{"access_token":"second","token_type":"DPoP","expires_in":3600}`
+			}
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})}
+	account := NewDefaultAccountProvider(func() keychain.KeychainAccess { return &tenantTokenStoreKeychain{} }, "", core.ProfileFromConfig)
+	tokens := NewDefaultTokenProvider(account, func() (*http.Client, error) { return client, nil }, io.Discard)
+	provider := NewCredentialProvider(nil, account, tokens, nil)
+	ctx := context.Background()
+	first, err := tokens.ResolveToken(ctx, TokenSpec{Type: TokenTypeTAT, AppID: app})
+	require.NoError(t, err)
+	require.Nil(t, first.DPoP)
+	challenge := errs.NewSecurityPolicyError(errs.SubtypeChallengeRequired, "test").WithCode(21002)
+	for _, reqErr := range []error{challenge, &url.Error{URL: "https://example.org/other", Err: challenge}} {
+		result, err := provider.RecoverResourceToken(ctx, first, reqErr)
+		require.NoError(t, err)
+		require.Nil(t, result)
+	}
+	resourceErr := &url.Error{URL: core.ResolveOpenBaseURL(core.BrandFeishu) + "/open-apis/test", Err: challenge}
+	next, err := provider.RecoverResourceToken(ctx, first, resourceErr)
+	require.NoError(t, err)
+	require.NotNil(t, next)
+	require.Equal(t, "second", next.Token)
+	require.Equal(t, next.Token, next.DPoP.Token)
+	require.Equal(t, pair.Binding.KID, next.DPoP.KeyID)
+	require.Equal(t, dpop.AuthHelperProviderName, next.ClientAssertionProvider)
+	cached, err := provider.RecoverResourceToken(ctx, first, resourceErr)
+	require.NoError(t, err)
+	require.Equal(t, next, cached)
+	require.NotSame(t, next, cached)
+	require.EqualValues(t, 2, grants.Load())
+	require.EqualValues(t, 2, lookups.Load())
+}
+
+func (c tatWaiterContext) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
 
 func TestDefaultTokenProviderSharesRefreshAndCachesDefensiveCopies(t *testing.T) {
 	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
@@ -43,6 +145,9 @@ func TestDefaultTokenProviderSharesRefreshAndCachesDefensiveCopies(t *testing.T)
 	var calls atomic.Int32
 	started, release := make(chan any, 1), make(chan struct{})
 	client := &http.Client{Transport: tatRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == auth.PathDeviceFlowConfiguration {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"client_assertion_config_list":[]}`)), Request: req}, nil
+		}
 		call := calls.Add(1)
 		if call == 1 {
 			started <- req.Context().Value(requestContextKey{})
@@ -87,13 +192,26 @@ func TestDefaultTokenProviderSharesRefreshAndCachesDefensiveCopies(t *testing.T)
 	case <-time.After(5 * time.Second):
 		t.Fatal("initial token request did not start")
 	}
+	waiting := make(chan struct{}, 1)
+	follower := make(chan tokenResult, 1)
+	go func() {
+		ctx := tatWaiterContext{Context: context.Background(), waiting: waiting}
+		token, err := provider.ResolveToken(ctx, TokenSpec{Type: TokenTypeTAT})
+		follower <- tokenResult{token: token, err: err}
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second caller did not join the refresh")
+	}
 	cancelLeader()
 	if result := <-leader; result.token != nil || !errors.Is(result.err, context.Canceled) {
 		t.Fatalf("canceled leader = (%+v, %v)", result.token, result.err)
 	}
 	close(release)
 	released = true
-	initial, err := provider.ResolveToken(context.Background(), TokenSpec{Type: TokenTypeTAT})
+	resolved := <-follower
+	initial, err := resolved.token, resolved.err
 	if err != nil || initial == nil || initial.Token != "token-1" {
 		t.Fatalf("initial token = (%+v, %v)", initial, err)
 	}

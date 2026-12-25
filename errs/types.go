@@ -517,7 +517,7 @@ func (e *APIError) WithCause(cause error) *APIError {
 // =========================== SecurityPolicyError =============================
 
 // SecurityPolicyError is the typed error for CategoryPolicy security-policy subtypes.
-// Subtype is "challenge_required" or "access_denied"; Code is 21000 or 21001.
+// Subtype is "challenge_required" or "access_denied".
 type SecurityPolicyError struct {
 	Problem
 	ChallengeURL string `json:"challenge_url,omitempty"`

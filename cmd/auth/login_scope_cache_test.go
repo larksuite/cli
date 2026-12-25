@@ -17,15 +17,15 @@ func TestLoginRequestedScopeCache_RoundTrip(t *testing.T) {
 	deviceCode := "device/code:123"
 	requestedScope := "im:message:send im:message:reply"
 
-	if err := saveLoginRequestedScope(deviceCode, requestedScope); err != nil {
-		t.Fatalf("saveLoginRequestedScope() error = %v", err)
+	if err := saveLoginScopeCache(deviceCode, loginScopeCacheRecord{RequestedScope: requestedScope}); err != nil {
+		t.Fatalf("saveLoginScopeCache() error = %v", err)
 	}
-	got, err := loadLoginRequestedScope(deviceCode)
+	got, err := loadLoginScopeCache(deviceCode)
 	if err != nil {
-		t.Fatalf("loadLoginRequestedScope() error = %v", err)
+		t.Fatalf("loadLoginScopeCache() error = %v", err)
 	}
-	if got != requestedScope {
-		t.Fatalf("requestedScope = %q, want %q", got, requestedScope)
+	if got.RequestedScope != requestedScope {
+		t.Fatalf("requestedScope = %q, want %q", got.RequestedScope, requestedScope)
 	}
 	if _, err := vfs.Stat(loginScopeCachePath(deviceCode)); err != nil {
 		t.Fatalf("Stat(cachePath) error = %v", err)
@@ -41,11 +41,11 @@ func TestLoginRequestedScopeCache_RoundTrip(t *testing.T) {
 func TestLoadLoginRequestedScope_MissingReturnsEmpty(t *testing.T) {
 	setupLoginConfigDir(t)
 
-	got, err := loadLoginRequestedScope("missing-device-code")
+	got, err := loadLoginScopeCache("missing-device-code")
 	if err != nil {
-		t.Fatalf("loadLoginRequestedScope() error = %v", err)
+		t.Fatalf("loadLoginScopeCache() error = %v", err)
 	}
-	if got != "" {
-		t.Fatalf("requestedScope = %q, want empty", got)
+	if got.RequestedScope != "" {
+		t.Fatalf("requestedScope = %q, want empty", got.RequestedScope)
 	}
 }
