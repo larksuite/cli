@@ -1383,3 +1383,84 @@ func TestExecute_MergedRegionHints(t *testing.T) {
 		}
 	})
 }
+
+func TestExecute_SheetNameNotFoundHint(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, serverMsg string
+		flags           []string
+		wantSelector    string
+		command         string
+		wantRange       bool
+	}{
+		{
+			name:         "ID-shaped range qualifier is read as a name",
+			serverMsg:    `sheet "0bQ9rX" not found`,
+			flags:        []string{"--range", "0bQ9rX!A1:B2"},
+			wantSelector: "--sheet-id",
+			wantRange:    true,
+		},
+		{
+			name:         "explicit name lookup with workbook detail",
+			serverMsg:    `sheet "Budget" not found, available sheets: Summary`,
+			flags:        []string{"--sheet-name", "Budget", "--range", "A1:B2"},
+			wantSelector: "--sheet-id",
+			wantRange:    true,
+		},
+		{
+			name:         "dimension command has no range flag",
+			serverMsg:    `sheet "Budget" not found`,
+			command:      "+dim-insert",
+			flags:        []string{"--sheet-name", "Budget", "--position", "3", "--count", "2"},
+			wantSelector: "--sheet-id",
+		},
+		{
+			name:         "pivot placement uses the target selector",
+			serverMsg:    `sheet "Budget" not found`,
+			command:      "+pivot-create",
+			flags:        []string{"--target-sheet-name", "Budget", "--source", "Data!A1:F20", "--properties", `{"rows":[{"field":"A"}]}`},
+			wantSelector: "--target-sheet-id",
+		},
+		{
+			name:      "missing sheet referenced elsewhere",
+			serverMsg: `sheet "Other" not found`,
+			flags:     []string{"--sheet-name", "Budget", "--range", "A1:B2"},
+		},
+		{
+			name:      "already selected by ID",
+			serverMsg: `sheet "0bQ9rX" not found`,
+			flags:     []string{"--sheet-id", "0bQ9rX", "--range", "A1:B2"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			command, operation := tc.command, "invoke_write"
+			if command == "" {
+				command, operation = "+cells-get", "invoke_read"
+			}
+			parent, _, _, reg := newTestRig(t, shortcutFromRegistry(t, command))
+			reg.Register(&httpmock.Stub{
+				Method: "POST", URL: "/open-apis/sheet_ai/v2/spreadsheets/" + testToken + "/tools/" + operation,
+				Body: map[string]interface{}{
+					"code": 900015206, "msg": tc.serverMsg, "data": map[string]interface{}{},
+				},
+			})
+			parent.SetArgs(append([]string{command, "--url", testURL}, tc.flags...))
+			p := requireProblem(t, parent.Execute(), errs.CategoryAPI, errs.SubtypeServerError, tc.serverMsg)
+			if p.Code != 900015206 {
+				t.Errorf("Code = %d, want 900015206", p.Code)
+			}
+			for _, flag := range []string{"--sheet-id", "--target-sheet-id"} {
+				if got := strings.Contains(p.Hint, flag+" <sheet-id>"); got != (tc.wantSelector == flag) {
+					t.Errorf("hint = %q, want selector %q", p.Hint, tc.wantSelector)
+				}
+			}
+			if got := strings.Contains(p.Hint, "+workbook-info"); got != (tc.wantSelector != "") {
+				t.Errorf("hint = %q, want workbook guidance: %v", p.Hint, tc.wantSelector != "")
+			}
+			if got := strings.Contains(p.Hint, "bare A1 range"); got != tc.wantRange {
+				t.Errorf("hint = %q, want range guidance: %v", p.Hint, tc.wantRange)
+			}
+		})
+	}
+}
