@@ -581,6 +581,44 @@ func TestDownloadIMResourceToPathContinuesWithoutValidator(t *testing.T) {
 	}
 }
 
+func TestDownloadIMResourceToPathRejectsOverlongRangeBeforeReplacingFile(t *testing.T) {
+	cmdutil.TestChdir(t, t.TempDir())
+	const target = "existing.bin"
+	if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	requests := 0
+	runtime := newBotShortcutRuntime(t, shortcutRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		requests++
+		// A five-byte body and a three-byte tail would still add up to eight.
+		if requests > 1 {
+			return shortcutRawResponse(http.StatusPartialContent, []byte("efg"), http.Header{
+				"Content-Range": {"bytes 4-7/8"},
+			}), nil
+		}
+		// Deliver the extra byte separately, after the save has begun.
+		resp := shortcutRawResponse(http.StatusPartialContent, nil, http.Header{
+			"Content-Range": {"bytes 0-3/8"},
+		})
+		resp.ContentLength = -1
+		resp.Body = io.NopCloser(io.MultiReader(strings.NewReader("abcd"), strings.NewReader("!")))
+		return resp, nil
+	}))
+
+	_, _, err := downloadIMResourceToPath(context.Background(), runtime, "om_range", "file_range", "file", target, true)
+	var ne *errs.NetworkError
+	if !errors.As(err, &ne) || ne.Subtype != errs.SubtypeNetworkProtocol {
+		t.Fatalf("download error = %v, want a network protocol error", err)
+	}
+	if requests != 1 {
+		t.Fatalf("requests = %d, want to stop at the first invalid range", requests)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "original" {
+		t.Fatalf("target = %q, %v; want original contents", got, err)
+	}
+}
+
 type imInterruptedBody struct {
 	payload []byte
 	err     error
