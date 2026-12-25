@@ -21,7 +21,7 @@ var ImMessagesSend = common.Shortcut{
 	Description: "Send a message to a chat or direct message; user/bot; sends to chat-id or user-id with text/markdown/post/media, supports idempotency key",
 	Risk:        "write",
 	Scopes:      []string{"im:message:send_as_bot"},
-	UserScopes:  []string{"im:message.send_as_user", "im:message"},
+	UserScopes:  imMessageWriteUserScopes,
 	BotScopes:   []string{"im:message:send_as_bot"},
 	AuthTypes:   []string{"bot", "user"},
 	Flags: []common.Flag{
@@ -253,7 +253,7 @@ var ImMessagesSend = common.Shortcut{
 		resData, err := runtime.DoAPIJSONTyped(http.MethodPost, "/open-apis/im/v1/messages",
 			larkcore.QueryParams{"receive_id_type": []string{receiveIdType}}, data)
 		if err != nil {
-			return err
+			return explainIMSendError(runtime, err, chatFlag, imMessageWriteUserScopes)
 		}
 
 		runtime.Out(map[string]interface{}{

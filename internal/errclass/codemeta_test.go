@@ -221,3 +221,17 @@ func TestMergeCodeMeta_PanicsOnDuplicate(t *testing.T) {
 		1470403: {Category: errs.CategoryAPI, Subtype: errs.Subtype("intruder")},
 	}, "test")
 }
+
+// 230038 ("cross tenant p2p chat operate forbid") is an IM send/reply refusal
+// for a cross-tenant one-to-one chat: no scope or re-authorization fixes it,
+// so it must not fall back to api/unknown.
+func TestLookupCodeMeta_IMCrossTenantP2P(t *testing.T) {
+	got, ok := LookupCodeMeta(230038)
+	if !ok {
+		t.Fatalf("LookupCodeMeta(230038) ok=false, want true")
+	}
+	want := CodeMeta{Category: errs.CategoryAPI, Subtype: errs.SubtypeCrossTenant}
+	if got != want {
+		t.Fatalf("LookupCodeMeta(230038) = %+v, want %+v", got, want)
+	}
+}

@@ -19,7 +19,7 @@ var ImMessagesReply = common.Shortcut{
 	Description: "Reply to a message (supports thread replies); user/bot; supports text/markdown/post/media replies, reply-in-thread, idempotency key",
 	Risk:        "write",
 	Scopes:      []string{"im:message:send_as_bot"},
-	UserScopes:  []string{"im:message.send_as_user", "im:message"},
+	UserScopes:  imMessageWriteUserScopes,
 	BotScopes:   []string{"im:message:send_as_bot"},
 	AuthTypes:   []string{"bot", "user"},
 	Flags: []common.Flag{
@@ -227,7 +227,7 @@ var ImMessagesReply = common.Shortcut{
 			fmt.Sprintf("/open-apis/im/v1/messages/%s/reply", validate.EncodePathSegment(messageId)),
 			nil, data)
 		if err != nil {
-			return err
+			return explainIMSendError(runtime, err, "", imMessageWriteUserScopes)
 		}
 
 		runtime.Out(map[string]interface{}{
