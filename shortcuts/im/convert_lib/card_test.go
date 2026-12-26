@@ -308,6 +308,28 @@ func TestCardConverterMethods(t *testing.T) {
 	}
 }
 
+func TestConvertTableMarkdownCell(t *testing.T) {
+	c := newTestCardConverter(cardModeConcise)
+	cell := cardObj{"tag": "markdown", "property": cardObj{
+		"elements": []interface{}{
+			cardObj{"tag": "at", "property": cardObj{"userID": "ou_at"}},
+			cardObj{"tag": "plain_text", "property": cardObj{"content": " at "}},
+			cardObj{"tag": "local_datetime", "property": cardObj{"milliseconds": "1710500000000"}},
+		},
+	}}
+	got := c.convertTable(cardObj{
+		"columns": []interface{}{cardObj{"name": "Shift", "dataType": "markdown"}},
+		"rows":    []interface{}{cardObj{"Shift": cardObj{"data": cell}}},
+	})
+	if want := "| Shift |\n|------|\n| @Bob(ou_at) at 2024-03-15T10:53:20Z |"; got != want {
+		t.Fatalf("convertTable() = %q, want %q", got, want)
+	}
+	localized := cardObj{"tag": "markdown", "property": cardObj{"i18nContent": cardObj{"en_us": "On call"}}}
+	if got := c.extractTableCellValue(localized); got != "On call" {
+		t.Fatalf("localized cell = %q", got)
+	}
+}
+
 func TestConvertAtWithMentions(t *testing.T) {
 	mentions := []interface{}{
 		map[string]interface{}{

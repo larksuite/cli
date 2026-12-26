@@ -1475,10 +1475,14 @@ func (c *cardConverter) extractTableCellValue(data interface{}) string {
 			}
 		}
 		return strings.Join(texts, " ")
-	default:
-		if m, ok := data.(cardObj); ok {
-			return c.extractTextContent(m)
+	case cardObj:
+		if v["tag"] == "markdown" {
+			if text := c.convertElement(v, 0); text != "" {
+				return text
+			}
 		}
+		return c.extractTextContent(v)
+	default:
 		return ""
 	}
 }
