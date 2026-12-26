@@ -136,6 +136,7 @@ lark-cli apps +release-create --app-id app_xxx
 - 已拉到本地后，pull/push/diff/log 都用原生 git；云端 `sprint/default` 比本地新时，先 `git pull --rebase origin sprint/default`，解决冲突后再 push 和 publish。
 - `git clone` / `git pull` / `git push` 如果报认证失败、401/403、credential helper 缺失或 token 过期，优先重新执行 `lark-cli apps +git-credential-init --app-id <app_id> --as user` 更新本地 Git 凭证，然后重试原 git 命令；刷新凭证也失败时，停止并向用户报告错误，不要换路；不要手动复制 token、不要把 token 拼进 remote URL。
 - 环境变量由脚手架在本地启动时处理；需要手动刷新时用 `+env-pull`。
+- 已在本地开发、后来要调用飞书 OpenAPI：`+lark-integration-get` 看绑定 → 没绑时 `+lark-integration-list` 找应用后 `+lark-integration-bind` → `+env-pull` → 停掉并重启 `npm run dev`（不是你起的进程就提醒用户重启）。解绑后，从本地环境文件中移除旧的 `LARK_APP_ID` 和 `LARK_APP_SECRET`，再重启开发进程。凭证由服务端写入环境变量，不要向用户要 app_secret（见 [`lark-apps-lark-integration.md`](lark-apps-lark-integration.md)）。
 - 已在本地开发、后来才需要数据库：`+features` → 用户确认后 `+feature-enable --feature database` → `+env-pull` → 停掉并重启 `npm run dev` → 建表 / 读写验证。`+init`、`+env-pull` 和启动脚本都不会自动开库；网页或另一台电脑开通后，从 `+env-pull` 这一步接续。
 - 资源型文件（图片、字体、音视频等）不要直接引用本地路径，也不要提交到 git 仓库或以 base64 内联到代码中。先通过 `lark-cli apps +file-upload --app-id <app_id> --file <local_path>` 上传到应用文件存储，拿到返回的远端 URL 后在代码中引用该 URL。详情读 [`lark-apps-file.md`](lark-apps-file.md)。上传返回的链接按 app 隔离，不同应用必须各自重新上传，不能跨应用复用同一链接。
 - DB 调试用 `+db-table-list` / `+db-table-get` / `+db-execute`；不要裸连数据库或自行拼连接串。

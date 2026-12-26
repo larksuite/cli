@@ -21,12 +21,12 @@ func TestSDKLogPatternsMatchKnownSDKOutput(t *testing.T) {
 	}{
 		{
 			name:          "reconnect with attempt number",
-			sdkLogSample:  "trying to reconnect: 2[conn_id=abc123]",
+			sdkLogSample:  "websocket reconnecting: attempt 2/5",
 			expectedState: protocol.SourceStateReconnecting,
 		},
 		{
 			name:          "reconnect high attempt",
-			sdkLogSample:  "trying to reconnect: 12",
+			sdkLogSample:  "websocket reconnecting: attempt 12",
 			expectedState: protocol.SourceStateReconnecting,
 		},
 		{

@@ -16,11 +16,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/larksuite/cli/errs"
+	larkauth "github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/build"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/envvars"
 	"github.com/larksuite/cli/internal/identitydiag"
+	"github.com/larksuite/cli/internal/keylesshelper"
+	"github.com/larksuite/cli/internal/keysigner"
 	"github.com/larksuite/cli/internal/output"
 	"github.com/larksuite/cli/internal/recovery"
 	"github.com/larksuite/cli/internal/transport"
@@ -167,6 +170,9 @@ func doctorRun(opts *DoctorOptions, projector *recovery.Projector) error {
 		checks = append(checks, fail("identity_ready", "no usable bot or user identity is available", ""))
 	}
 
+	// ── 3b. private-key JWT signer (local; runs even with --offline) ──
+	checks = append(checks, teeSignerCheck(opts.Ctx, f, cfg, projector))
+
 	// ── 4 & 5. Endpoint reachability ──
 	checks = append(checks, networkChecks(opts.Ctx, opts, ep)...)
 
@@ -178,6 +184,70 @@ func identityCheck(name string, id identitydiag.Identity) checkResult {
 		return pass(name, id.Message)
 	}
 	return warn(name, id.Message, id.Hint)
+}
+
+// teeSignerCheck checks the configured private-key JWT signer using its existing
+// key. Other authentication methods skip signer checks, including with --offline.
+func teeSignerCheck(ctx context.Context, f *cmdutil.Factory, cfg *core.CliConfig, projector *recovery.Projector) checkResult {
+	if cfg == nil || cfg.AuthMethod != core.AuthMethodPrivateKeyJWTLocalKeyPair {
+		return skip("tee_signer", "not required for client_secret authentication")
+	}
+	signer, err := larkauth.ResolveConfigSigner(cfg, f.Keychain)
+	if err != nil {
+		if cfg.KeySource == core.KeySourceFile {
+			return fail("tee_signer", "private-key file signer is unavailable: "+err.Error(), "")
+		}
+		return fail("tee_signer", "configured signing backend is unavailable: "+err.Error(), "")
+	}
+	if cfg.KeySource == core.KeySourceFile {
+		pub, err := signer.PublicKey(ctx, keysigner.KeyRef{Label: cfg.KeyLabel})
+		if err != nil {
+			return fail("tee_signer", "private-key file is unusable: "+err.Error(), keylesshelper.PrivateKeyFileHint(err))
+		}
+		kid, err := keysigner.PublicKeyThumbprint(pub)
+		if err != nil {
+			return fail("tee_signer", "private-key file is unusable: "+err.Error(), "")
+		}
+		return pass("tee_signer", fmt.Sprintf("private-key file available (kid %s)", kid))
+	}
+	key, err := keylesshelper.ProbeKeyContext(ctx, signer, cfg.KeyLabel)
+	if err != nil {
+		return classifyTEESignerFailure(err, cfg.AppID, projector)
+	}
+	kid, err := key.Thumbprint()
+	if err != nil {
+		return fail("tee_signer", "configured signing key is invalid: "+err.Error(), "")
+	}
+	return pass("tee_signer", fmt.Sprintf("%s signer available (kid %s)", signer.Name(), kid))
+}
+
+func classifyTEESignerFailure(err error, appID string, projector *recovery.Projector) checkResult {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fail("tee_signer", "local signing check failed: "+err.Error(), "")
+	}
+	rendered := projector.Render(err)
+	if p, ok := errs.ProblemOf(rendered); ok && p.Hint != "" {
+		return fail("tee_signer", "local signing check failed: "+p.Message, p.Hint)
+	}
+	if errors.Is(err, keysigner.ErrKeyNotFound) {
+		reRegisterHint := recovery.Join("", recovery.Command(
+			recovery.TargetConfigInit,
+			fmt.Sprintf("run `lark-cli config init --private-key-jwt` in a terminal, choose the existing-app option, and enter app ID %s to re-register its signing key", appID),
+		)).WithFallback("re-register the signing key for this existing app through supported setup flow")
+		return fail("tee_signer", "configured signing key is missing: "+err.Error(), projector.RenderHint(reRegisterHint))
+	}
+	if errors.Is(err, keysigner.ErrCorrupt) || errors.Is(err, keysigner.ErrUnlock) {
+		corruptHint := recovery.Join("; ",
+			recovery.Text("check local key store/Keychain access"),
+			recovery.Command(
+				recovery.TargetConfigInit,
+				fmt.Sprintf("if the key is damaged or unrecoverable, run `lark-cli config init --private-key-jwt` in a terminal, choose the existing-app option, and enter app ID %s to re-register its signing key", appID),
+			),
+		).WithFallback("check local key store/Keychain access; if the key is damaged or unrecoverable, re-register the signing key for this existing app through supported setup flow")
+		return fail("tee_signer", "configured signing key is corrupt or unreadable: "+err.Error(), projector.RenderHint(corruptHint))
+	}
+	return fail("tee_signer", "local signing check failed: "+err.Error(),
+		"check local key store/Keychain access; if sandbox restrictions block key access, retry the same command outside the sandbox")
 }
 
 // networkChecks probes Open API and MCP endpoints concurrently.
@@ -284,12 +354,11 @@ func finishDoctor(f *cmdutil.Factory, checks []checkResult) error {
 		}
 	}
 
-	result := map[string]interface{}{
+	output.PrintJson(f.IOStreams.Out, map[string]interface{}{
 		"ok":        allOK,
 		"workspace": core.CurrentWorkspace().Display(),
 		"checks":    checks,
-	}
-	output.PrintJson(f.IOStreams.Out, result)
+	})
 	if !allOK {
 		return output.ErrBare(1)
 	}

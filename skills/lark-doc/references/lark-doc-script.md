@@ -24,8 +24,6 @@ lark-cli docs +script --command init-draft \
   --format json
 ```
 
-路径返回值与用法见 [创建工作流 Step 3](lark-doc-create-workflow.md)。
-
 - 在生成正文前执行；不要自行创建工作目录或决策文件。CLI 固定生成 `draft_<8位十六进制字符>_folder/draft.xml`，以返回的实际路径为准。
 - 决策是单个 JSON 对象；无可量化约束时传 `{}`。`audience`、`reader_task`、`presentation_mode`、`visual_plan.reason` 和每个 block 的 `purpose` 是可选描述信息，可省略、为空字符串或 `null`；不参与通过/失败判定。
 - `visual_plan`、`visual_plan.blocks`、每项的 `type` 和 `min_count` 都可省略或为 `null`，表示未设置。`blocks` 写 `[]` 也表示无数量约束；条目缺少 `type` 或 `min_count` 时，不启用该条数量校验。

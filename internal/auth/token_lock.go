@@ -12,16 +12,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gofrs/flock"
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/internal/core"
+	"github.com/larksuite/cli/internal/signingstore"
 	"github.com/larksuite/cli/internal/vfs"
 )
 
 const (
-	tokenStorageLockTimeout    = 60 * time.Second
-	tokenStorageLockRetryDelay = 500 * time.Millisecond
-	tatIssuanceLockTimeout     = 60 * time.Second
+	tokenStorageAccessHint  = "check that local CLI storage is accessible and retry; if sandbox restrictions block access, retry outside the sandbox"
+	tokenStorageLockTimeout = 60 * time.Second
+	tatIssuanceLockTimeout  = 60 * time.Second
 )
 
 var tokenStorageProcessLocks sync.Map
@@ -78,10 +78,9 @@ func WithTATIssuanceLock(ctx context.Context, appID string, fn func() error) err
 
 // withTokenStorageLock runs fn while holding both the process-local and
 // cross-process locks for one account. The lock is not reentrant: fn must not
-// call SetStoredToken, RemoveStoredToken, refreshWithLock, or another mutation
-// path that reacquires the lock for the same account, because doing so will
-// deadlock. Token storage mutations inside fn must use helpers that require the
-// caller to hold the lock, such as writeStoredToken, deleteStoredToken,
+// call GetStoredToken, SetStoredToken, RemoveStoredToken, refreshWithLock, or any
+// other path that reacquires the same account lock. Inside fn, use
+// readStoredToken, writeStoredToken, deleteStoredToken,
 // compareAndSwapStoredToken, or compareAndDeleteStoredToken.
 func withTokenStorageLock(appID, userOpenID string, fn func() error) (err error) {
 	return withTokenStorageLockContext(context.Background(), appID, userOpenID, fn)
@@ -110,11 +109,10 @@ func withTokenStorageLockContext(ctx context.Context, appID, userOpenID string, 
 		return errs.NewInternalError(errs.SubtypeFileIO,
 			"failed to prepare token storage lock").
 			WithCause(err).
-			WithHint("Check whether local CLI storage is accessible, then retry.")
+			WithHint("%s", tokenStorageAccessHint)
 	}
 
-	fileLock := flock.New(tokenStorageLockPath(appID, userOpenID))
-	locked, err := fileLock.TryLockContext(lockContext, tokenStorageLockRetryDelay)
+	fileLock, err := signingstore.AcquireStoreFileLock(lockContext, tokenStorageLockPath(appID, userOpenID))
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return errs.NewInternalError(errs.SubtypeStorage,
@@ -126,21 +124,14 @@ func withTokenStorageLockContext(ctx context.Context, appID, userOpenID string, 
 		return errs.NewInternalError(errs.SubtypeFileIO,
 			"failed to acquire token storage lock for user %q", userOpenID).
 			WithCause(err).
-			WithHint("Check whether local CLI storage is accessible, then retry.")
-	}
-	if !locked {
-		return errs.NewInternalError(errs.SubtypeStorage,
-			"timed out waiting for token storage lock for user %q", userOpenID).
-			WithRetryable().
-			WithCause(context.DeadlineExceeded).
-			WithHint("Retry the command.")
+			WithHint("%s", tokenStorageAccessHint)
 	}
 	defer func() {
 		if unlockErr := fileLock.Unlock(); err == nil && unlockErr != nil {
 			err = errs.NewInternalError(errs.SubtypeFileIO,
 				"failed to release token storage lock").
 				WithCause(unlockErr).
-				WithHint("Retry the command. If this persists, check whether local CLI storage is accessible.")
+				WithHint("%s", tokenStorageAccessHint)
 		}
 	}()
 	return fn()

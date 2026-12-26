@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	extcred "github.com/larksuite/cli/extension/credential"
+	"github.com/larksuite/cli/internal/auth"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
 	"github.com/larksuite/cli/internal/i18n"
@@ -29,6 +30,10 @@ type Account struct {
 	DPoPMode            core.DPoPMode
 	CredentialSource    core.CredentialSource
 	SupportedIdentities uint8
+	AuthMethod          string // "" == client_secret; private_key_jwt_local_keypair
+	KeySource           string // tee or file for private_key_jwt_local_keypair
+	KeyLabel            string // platform handle or private-key file path
+	KeyProvider         string // required for tee keys, empty for PEM files
 }
 
 const runtimePlaceholderAppSecret = "__LARKSUITE_CLI_TOKEN_ONLY__"
@@ -74,6 +79,10 @@ func AccountFromCliConfig(cfg *core.CliConfig) *Account {
 		DPoPMode:            cfg.DPoPMode,
 		CredentialSource:    cfg.CredentialSource,
 		SupportedIdentities: cfg.SupportedIdentities,
+		AuthMethod:          cfg.AuthMethod,
+		KeySource:           cfg.KeySource,
+		KeyLabel:            cfg.KeyLabel,
+		KeyProvider:         cfg.KeyProvider,
 	}
 }
 
@@ -95,6 +104,10 @@ func (a *Account) ToCliConfig() *core.CliConfig {
 		DPoPMode:            a.DPoPMode,
 		CredentialSource:    a.CredentialSource,
 		SupportedIdentities: a.SupportedIdentities,
+		AuthMethod:          a.AuthMethod,
+		KeySource:           a.KeySource,
+		KeyLabel:            a.KeyLabel,
+		KeyProvider:         a.KeyProvider,
 	}
 }
 
@@ -137,8 +150,20 @@ type TokenSpec struct {
 type TokenResult struct {
 	Token  string
 	Scopes string                // optional, space-separated; empty = skip scope pre-check
-	Source core.CredentialSource // whewe the token came from
+	Source core.CredentialSource // where the token came from
 	DPoP   *dpop.Binding         // nil means a Bearer token
+	// ClientAssertionProvider records the assertion signer used to obtain the local token.
+	ClientAssertionProvider string
+	UATStatus               auth.UATStatus `json:"-"` // Snapshot associated with a local user grant.
+
+	// A local grant must be renewed for the same application and user.
+	spec       TokenSpec
+	brand      core.LarkBrand
+	userOpenID string
+}
+
+func (r *TokenResult) replaces(original *TokenResult) bool {
+	return r != nil && r.Token != "" && r.Token != original.Token && (r.DPoP == nil || r.DPoP.Token == r.Token)
 }
 
 // IdentityHint is credential-layer guidance for resolving the effective identity.

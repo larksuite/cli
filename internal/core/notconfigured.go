@@ -96,7 +96,7 @@ func NotConfiguredError() error {
 	// Agent workspace: the workspace name appears only in the message, never
 	// in the wire subtype, which stays not_configured.
 	hint := recovery.Join("", recovery.Command(recovery.TargetConfigBind, agentBindHint)).
-		WithFallback("bind this agent workspace through the distribution's supported setup flow")
+		WithFallback("bind this agent workspace through supported setup flow")
 	return recovery.Annotate(
 		errs.NewConfigError(errs.SubtypeNotConfigured,
 			"%s context detected but lark-cli is not bound to it", ws.Display()).
@@ -194,7 +194,7 @@ func NoActiveProfileError() error {
 		)
 	}
 	hint := recovery.Join("", recovery.Command(recovery.TargetConfigBind, agentBindHint)).
-		WithFallback("bind this agent workspace through the distribution's supported setup flow")
+		WithFallback("bind this agent workspace through supported setup flow")
 	return recovery.Annotate(
 		errs.NewConfigError(errs.SubtypeNotConfigured,
 			"no active profile in %s workspace", ws.Display()).

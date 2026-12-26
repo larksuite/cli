@@ -1215,8 +1215,7 @@ func TestBuildAPIError_SecurityPolicyHintFallsBackToCliHint(t *testing.T) {
 }
 
 // TestBuildAPIError_SecurityPolicyDropsNonHTTPSChallenge pins that an
-// untrusted challenge_url (non-https) is dropped — same policy as
-// internal/auth/transport.go isValidChallengeURL.
+// untrusted challenge_url (non-https) is dropped.
 func TestBuildAPIError_SecurityPolicyDropsNonHTTPSChallenge(t *testing.T) {
 	cases := []string{
 		"http://attacker.example.com/challenge",

@@ -68,8 +68,16 @@ var codeMeta = map[int]CodeMeta{
 	10014:    {Category: errs.CategoryConfig, Subtype: errs.SubtypeInvalidClient}, // legacy TAT endpoint — "app secret invalid" (pre-v3 variant of 99991543; CLI now reports invalid_client)
 
 	// CategoryPolicy
-	21000: {Category: errs.CategoryPolicy, Subtype: errs.SubtypeChallengeRequired},
-	21001: {Category: errs.CategoryPolicy, Subtype: errs.SubtypeAccessDenied},
+	21000:    {Category: errs.CategoryPolicy, Subtype: errs.SubtypeChallengeRequired},
+	21001:    {Category: errs.CategoryPolicy, Subtype: errs.SubtypeAccessDenied},
+	21002:    {Category: errs.CategoryPolicy, Subtype: errs.SubtypeChallengeRequired},
+	99991684: {Category: errs.CategoryPolicy, Subtype: errs.SubtypeChallengeRequired},
+}
+
+// IsTokenReissueCode identifies the service and gateway policy responses that
+// allow one local token reissue, regardless of the reported policy subtype.
+func IsTokenReissueCode(code int) bool {
+	return code == 21002 || code == 99991684
 }
 
 // LookupCodeMeta is the single lookup entry. Returns ok=false for unknown codes —

@@ -18,9 +18,13 @@ import (
 	"time"
 
 	"github.com/larksuite/cli/errs"
-	larkauth "github.com/larksuite/cli/internal/auth"
+	extcred "github.com/larksuite/cli/extension/credential"
+	"github.com/larksuite/cli/internal/auth"
+	"github.com/larksuite/cli/internal/auth/jwt"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/dpop"
+	"github.com/larksuite/cli/internal/errclass"
+	"github.com/larksuite/cli/internal/keysigner/authhelper"
 )
 
 type tatResponse struct {
@@ -35,20 +39,30 @@ type tatResponse struct {
 }
 
 type FetchedToken struct {
-	AccessToken          string
-	ExpiresIn            int64
-	StatusMessage        string
-	DPoP                 *dpop.Binding
-	proofFallback        bool  // New issuance fell back after explicit proof rejections.
-	localDPoPFallbackErr error // Local DPoP setup failed before a Bearer fallback.
-	clockSyncErr         error // Initial synchronization is best-effort; the caller may warn.
+	AccessToken             string
+	ExpiresIn               int64
+	StatusMessage           string
+	DPoP                    *dpop.Binding
+	Fallback                auth.GrantFallback `json:"-"`
+	clientAssertionProvider string
+	bearerWarning           string // Why a preferred DPoP request ended with a Bearer token.
+	clockSyncErr            error  // Initial synchronization is best-effort; the caller may warn.
 }
 
-// FetchTAT mints a tenant token using client_credentials and the supplied DPoP
-// mode, serializing issuance per app. Disabled mode does not access key storage,
-// so the post-config-init probe can validate credentials without a keychain read.
-// A non-empty status message is advisory and does not change the successful
-// token result.
+// tatDPoPAttempt records fallback provenance at the DPoP failure site. Application
+// authentication can return the same error types and must never trigger fallback.
+type tatDPoPAttempt struct {
+	requestSent            bool
+	localFailure           bool
+	repeatedProofRejection bool
+}
+
+// FetchTAT selects a proof provider and serializes each issuance attempt per app.
+// An empty preferred provider uses the app's saved preference.
+// Without an enterprise provider, disabled mode skips DPoP key storage so
+// config init can probe the application credentials alone.
+// A non-empty status message is advisory and does not change the
+// successful token result.
 //
 // A deterministic client-side rejection (e.g. invalid_client) returns the
 // canonical typed error from classifyTATResponseCode — the SAME classification
@@ -60,24 +74,39 @@ type FetchedToken struct {
 // credential rejection.
 //
 // The caller owns the context timeout.
-func FetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, appID, appSecret string, mode core.DPoPMode) (*FetchedToken, error) {
-	var result *FetchedToken
-	err := larkauth.WithTATIssuanceLock(ctx, appID, func() error {
-		var issueErr error
-		result, issueErr = fetchTAT(ctx, httpClient, brand, appID, appSecret, mode, nil)
-		return issueErr
+func FetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca auth.ClientAuth, mode core.DPoPMode, policy auth.TerminalPolicy, warnings io.Writer) (*FetchedToken, error) {
+	var token *FetchedToken
+	fallback, err := policy.GrantWithFallback(ctx, warnings, func(provider auth.ProofProviderConfig) error {
+		return auth.WithTATIssuanceLock(ctx, ca.AppID, func() error {
+			var issueErr error
+			token, issueErr = fetchTAT(ctx, httpClient, brand, ca, mode, provider, nil)
+			return issueErr
+		})
 	})
-	return result, err
+	if token != nil {
+		token.Fallback = fallback
+		if token.DPoP != nil {
+			token.DPoP.ErrOut = warnings
+		}
+		if token.bearerWarning != "" && warnings != nil {
+			fmt.Fprintln(warnings, "[lark-cli] [WARN]", token.bearerWarning)
+		}
+	}
+	return token, err
 }
 
 // fetchTAT runs under the issuance lock and reuses a stable per-app key handle.
 // The resulting binding stays in memory with the cached TAT.
-func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, appID, appSecret string, mode core.DPoPMode, keyStore *dpop.KeyStore) (result *FetchedToken, retErr error) {
+func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca auth.ClientAuth, mode core.DPoPMode, provider auth.ProofProviderConfig, keyStore *dpop.KeyStore) (result *FetchedToken, retErr error) {
+	if dpop.IsEnterpriseProvider(provider.Name) {
+		mode = core.DPoPModeRequired
+		ca = ca.WithProofProvider(provider)
+	}
 	mode = core.EffectiveDPoPMode(mode)
 	var proofKey *dpop.Key
 	createdKey := false
 	keepKey := false
-	dpopRequestSent := false
+	attempt := tatDPoPAttempt{}
 	var clockSyncErr error
 	defer func() {
 		if createdKey && !keepKey {
@@ -87,7 +116,7 @@ func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand
 			} else {
 				cleanupCtx = context.WithoutCancel(cleanupCtx)
 			}
-			if cleanupErr := keyStore.DeleteKeyContext(cleanupCtx, proofKey); cleanupErr != nil {
+			if cleanupErr := proofKey.Delete(cleanupCtx); cleanupErr != nil {
 				if mode == core.DPoPModePreferred && result != nil && result.DPoP == nil && ctx.Err() == nil {
 					return
 				}
@@ -95,20 +124,19 @@ func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand
 				retErr = errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 					"failed to clean up an uncommitted DPoP key: %v", cleanupErr).
 					WithCause(errors.Join(retErr, cleanupErr)).
-					WithHint("%s", dpop.KeyStoreUnavailableHint)
+					WithHint("%s", dpop.KeyStoreAccessHint)
 			}
 		}
 		// Preferred permits fallback after local DPoP failures before a Token
 		// Endpoint request is sent, or after three explicit proof rejections.
-		if mode == core.DPoPModePreferred && (!dpopRequestSent || errors.Is(retErr, dpop.ErrRepeatedInvalidProof)) && retErr != nil && ctx.Err() == nil &&
+		if mode == core.DPoPModePreferred && ((!attempt.requestSent && attempt.localFailure) || attempt.repeatedProofRejection) && retErr != nil && ctx.Err() == nil &&
 			!errors.Is(retErr, context.Canceled) && !errors.Is(retErr, context.DeadlineExceeded) {
-			repeatedProofRejection := errors.Is(retErr, dpop.ErrRepeatedInvalidProof)
-			fallbackErr := retErr
-			result, retErr = requestTAT(ctx, httpClient, brand, appID, appSecret, nil, keyStore, nil, false, 0)
+			result, retErr = requestTAT(ctx, httpClient, brand, ca, nil, nil, false, 0)
 			if retErr == nil && result != nil {
-				result.proofFallback = repeatedProofRejection
-				if !repeatedProofRejection {
-					result.localDPoPFallbackErr = fallbackErr
+				if attempt.repeatedProofRejection {
+					result.bearerWarning = "The token endpoint returned " + dpop.InvalidProofOAuthError + " three times in a row. A Bearer tenant token was issued."
+				} else {
+					result.bearerWarning = "Local DPoP setup or signing failed. A Bearer tenant token was issued. " + dpop.KeyAccessFallbackHint
 				}
 			}
 		}
@@ -117,33 +145,41 @@ func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand
 		if keyStore == nil {
 			keyStore = dpop.NewKeyStore(nil)
 		}
-		var err error
-		proofKey, createdKey, err = keyStore.PrepareReplaceableContext(ctx, tatDPoPKeyID(brand, appID))
+		proofProvider, err := dpop.NewProvider(provider, keyStore, authhelper.Identity{ClientID: ca.AppID, CredentialType: extcred.TokenTypeTAT})
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		proofKey, createdKey, err = proofProvider.GenerateDPoPKey(ctx, tatDPoPKeyID(brand, ca.AppID))
+		if err != nil {
+			attempt.localFailure = true
+			// Enterprise providers classify their own failures.
+			if dpop.IsEnterpriseProvider(provider.Name) || ctx.Err() != nil ||
+				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
 			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 				"failed to prepare replaceable DPoP key: %v", err).
 				WithCause(err).
-				WithHint("%s", dpop.KeyStorePreExchangeUnavailableHint)
+				WithHint("%s", dpop.KeyStoreAccessHint)
 		}
-		if err := keyStore.SaveContext(ctx, proofKey); err != nil {
+		if err := proofKey.Save(ctx); err != nil {
+			attempt.localFailure = true
 			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 				"failed to persist DPoP key reference: %v", err).
 				WithCause(err).
-				WithHint("%s", dpop.KeyStorePreExchangeUnavailableHint)
+				WithHint("%s", dpop.KeyStoreAccessHint)
 		}
 		clockSyncErr = dpop.SynchronizeClock(ctx, httpClient, brand, proofKey)
 		if clockSyncErr != nil && ctx.Err() != nil {
 			return nil, clockSyncErr
 		}
 		if clockSyncErr == nil {
-			if err := keyStore.SaveContext(ctx, proofKey); err != nil {
+			if err := proofKey.Save(ctx); err != nil {
+				attempt.localFailure = true
 				return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 					"failed to persist synchronized DPoP clock: %v", err).
 					WithCause(err).
-					WithHint("%s", dpop.KeyStorePreExchangeUnavailableHint)
+					WithHint("%s", dpop.KeyStoreAccessHint)
 			}
 		}
 	}
@@ -151,7 +187,11 @@ func fetchTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand
 	if mode == core.DPoPModePreferred {
 		invalidProofsLeft = 3
 	}
-	result, retErr = requestTAT(ctx, httpClient, brand, appID, appSecret, proofKey, keyStore, &dpopRequestSent, false, invalidProofsLeft)
+	result, retErr = requestTAT(ctx, httpClient, brand, ca, proofKey, &attempt, false, invalidProofsLeft)
+	if attempt.requestSent && dpop.GrantStageOf(retErr) == dpop.GrantProviderUnavailable {
+		// The Token Endpoint has already seen this grant, including during clock recovery.
+		return nil, dpop.MarkGrantSent(retErr)
+	}
 	if retErr == nil && result != nil {
 		result.clockSyncErr = clockSyncErr
 		keepKey = result.DPoP != nil
@@ -164,14 +204,20 @@ func tatDPoPKeyID(brand core.LarkBrand, appID string) string {
 	return "tat-" + base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
-func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, appID, appSecret string, proofKey *dpop.Key, keyStore *dpop.KeyStore, dpopRequestSent *bool, clockRetried bool, invalidProofsLeft int) (*FetchedToken, error) {
+func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBrand, ca auth.ClientAuth, proofKey *dpop.Key, attempt *tatDPoPAttempt, clockRetried bool, invalidProofsLeft int) (*FetchedToken, error) {
 	ep := core.ResolveEndpoints(brand)
 	endpoint := ep.Accounts + core.OAuthTokenV3Path
 
 	form := url.Values{}
 	form.Set("grant_type", "client_credentials")
-	form.Set("client_id", appID)
-	form.Set("client_secret", appSecret)
+	form.Set("client_id", ca.AppID)
+	paired, err := ca.ApplyTokenAuth(ctx, form, core.ClientAssertionAudience(brand), extcred.TokenTypeTAT, proofKey)
+	if err != nil {
+		return nil, err
+	}
+	if form.Has("client_assertion_type") {
+		form.Set("grant_type", jwt.GrantTypeJWTBearer)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -179,17 +225,21 @@ func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBra
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	if proofKey != nil {
-		req = req.WithContext(dpop.WithTokenEndpointKey(req.Context(), proofKey))
-		proof, proofErr := proofKey.SignProofContext(req.Context(), http.MethodPost, endpoint)
+		var proofErr error
+		req, proofErr = auth.PrepareFormTokenRequest(req, proofKey, form, paired)
 		if proofErr != nil {
-			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
-				"failed to generate TAT DPoP proof: %v", proofErr).WithCause(proofErr)
+			if paired || dpop.GrantStageOf(proofErr) == dpop.GrantProviderUnavailable {
+				return nil, proofErr
+			}
+			if attempt != nil {
+				attempt.localFailure = true
+			}
+			return nil, proofKey.ClassifyProofError(proofErr, "failed to generate TAT DPoP proof")
 		}
-		req.Header.Set(dpop.ProofHeader, proof)
 	}
 
-	if proofKey != nil && dpopRequestSent != nil {
-		*dpopRequestSent = true
+	if proofKey != nil && attempt != nil {
+		attempt.requestSent = true
 	}
 	resp, err := httpClient.Do(req)
 	localReceiveTime := time.Now()
@@ -202,15 +252,21 @@ func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBra
 	if err != nil {
 		return nil, fmt.Errorf("failed to read TAT response: %w", err)
 	}
+	var result tatResponse
+	decodeErr := json.Unmarshal(body, &result)
+	if result.Code != 0 || decodeErr != nil {
+		if err := errclass.DecodePolicyError(body); err != nil {
+			return nil, err
+		}
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		var rateLimitErr *errs.APIError
-		var result tatResponse
-		if json.Unmarshal(body, &result) == nil {
+		if decodeErr == nil {
 			desc := result.ErrorDescription
 			if desc == "" {
 				desc = result.Msg
 			}
-			classified := classifyTATResponseCode(result.Code, result.Error, desc, string(brand), appID)
+			classified := classifyTATResponseCode(result.Code, result.Error, desc, string(brand), ca.AppID)
 			var apiErr *errs.APIError
 			if errors.As(classified, &apiErr) &&
 				apiErr.Subtype == errs.SubtypeRateLimit && apiErr.Retryable {
@@ -232,15 +288,17 @@ func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBra
 		return nil, rateLimitErr
 	}
 
-	var result tatResponse
-	if err := json.Unmarshal(body, &result); err != nil {
+	if decodeErr != nil {
 		// An unparseable body is ambiguous (covers non-JSON error pages and
 		// truncated payloads); stay untyped so probe callers treat it as noise.
-		return nil, fmt.Errorf("failed to parse TAT response (HTTP %d): %w", resp.StatusCode, err)
+		return nil, fmt.Errorf("failed to parse TAT response (HTTP %d): %w", resp.StatusCode, decodeErr)
 	}
 	if proofKey != nil && invalidProofsLeft > 0 && result.Error == dpop.InvalidProofOAuthError {
 		invalidProofsLeft--
 		if invalidProofsLeft == 0 {
+			if attempt != nil {
+				attempt.repeatedProofRejection = true
+			}
 			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPTokenRejected,
 				"Token Endpoint rejected three consecutive DPoP proofs").
 				WithCode(result.Code).WithCause(dpop.ErrRepeatedInvalidProof)
@@ -248,14 +306,14 @@ func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBra
 		if !clockRetried {
 			if serverTime, dateErr := http.ParseTime(resp.Header.Get("Date")); dateErr == nil {
 				proofKey.Clock().SetServerTime(serverTime, localReceiveTime)
-				if err := keyStore.SaveContext(ctx, proofKey); err != nil {
+				if err := proofKey.Save(ctx); err != nil {
 					return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 						"failed to persist recovered DPoP clock: %v", err).WithCause(err)
 				}
 				clockRetried = true
 			}
 		}
-		return requestTAT(ctx, httpClient, brand, appID, appSecret, proofKey, keyStore, dpopRequestSent, clockRetried, invalidProofsLeft)
+		return requestTAT(ctx, httpClient, brand, ca, proofKey, attempt, clockRetried, invalidProofsLeft)
 	}
 	if dpop.IsClockRecoverySignal(result.Code, result.Error) && proofKey != nil {
 		if clockRetried {
@@ -273,26 +331,28 @@ func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBra
 				WithHint("correct the system clock and retry")
 		}
 		proofKey.Clock().SetServerTime(serverTime, localReceiveTime)
-		if err := keyStore.SaveContext(ctx, proofKey); err != nil {
+		if err := proofKey.Save(ctx); err != nil {
 			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
 				"failed to persist recovered DPoP clock: %v", err).
 				WithCause(err).
-				WithHint("%s", dpop.KeyStoreUnavailableHint)
+				WithHint("%s", dpop.KeyStoreAccessHint)
 		}
-		return requestTAT(ctx, httpClient, brand, appID, appSecret, proofKey, keyStore, dpopRequestSent, true, invalidProofsLeft)
+		return requestTAT(ctx, httpClient, brand, ca, proofKey, attempt, true, invalidProofsLeft)
 	}
 
-	if result.Code == 0 && result.AccessToken != "" {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && result.Error == "" && result.Code == 0 && result.AccessToken != "" {
 		if result.ExpiresIn <= 0 {
 			return nil, fmt.Errorf("TAT response has invalid expires_in %d", result.ExpiresIn)
 		}
 		fetched := &FetchedToken{
-			AccessToken:   result.AccessToken,
-			ExpiresIn:     result.ExpiresIn,
-			StatusMessage: result.StatusMessage,
+			AccessToken:             result.AccessToken,
+			ExpiresIn:               result.ExpiresIn,
+			StatusMessage:           result.StatusMessage,
+			clientAssertionProvider: ca.AssertionProviderName(),
 		}
 		if proofKey != nil {
-			if strings.EqualFold(result.TokenType, larkauth.StoredTokenTypeBearer) && invalidProofsLeft > 0 {
+			if strings.EqualFold(result.TokenType, auth.StoredTokenTypeBearer) && invalidProofsLeft > 0 {
+				fetched.bearerWarning = "The token endpoint returned a Bearer tenant token for a DPoP request."
 				return fetched, nil
 			}
 			if !strings.EqualFold(result.TokenType, dpop.TokenType) {
@@ -305,6 +365,7 @@ func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBra
 				return nil, errs.NewAuthenticationError(errs.SubtypeDPoPProofFailed,
 					"failed to bind tenant token: %v", bindErr).WithCause(bindErr)
 			}
+
 			fetched.DPoP = binding
 		} else if strings.EqualFold(result.TokenType, dpop.TokenType) {
 			return nil, errs.NewAuthenticationError(errs.SubtypeDPoPKeyMissing,
@@ -314,11 +375,8 @@ func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBra
 		return fetched, nil
 	}
 
-	// Transient/server-side failures stay untyped so probe callers stay silent and
-	// retryers can back off; only deterministic client rejections are typed. Covers
-	// 5xx and the OAuth transient error strings (server_error,
-	// temporarily_unavailable, slow_down). HTTP 429 was already returned above
-	// as a typed rate-limit error with retry guidance and an upstream delay when available.
+	// Leave transient failures untyped so callers can report an inconclusive
+	// probe or retry. HTTP 429 above carries typed retry guidance.
 	if resp.StatusCode >= 500 ||
 		result.Error == "server_error" || result.Error == "temporarily_unavailable" ||
 		result.Error == "slow_down" {
@@ -338,7 +396,7 @@ func requestTAT(ctx context.Context, httpClient *http.Client, brand core.LarkBra
 	if desc == "" {
 		desc = result.Msg
 	}
-	return nil, classifyTATResponseCode(result.Code, result.Error, desc, string(brand), appID)
+	return nil, classifyTATResponseCode(result.Code, result.Error, desc, string(brand), ca.AppID)
 }
 
 func tatRetryAfterSeconds(header http.Header) int {

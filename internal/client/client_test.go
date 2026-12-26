@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
 	"github.com/larksuite/cli/errs"
 	internalauth "github.com/larksuite/cli/internal/auth"
@@ -41,11 +43,57 @@ func jsonResponse(body interface{}) *http.Response {
 	}
 }
 
-// staticTokenResolver always returns a fixed token without any HTTP calls.
-type staticTokenResolver struct{}
+type staticTokenResolver struct{ err error }
 
 func (s *staticTokenResolver) ResolveToken(_ context.Context, _ credential.TokenSpec) (*credential.TokenResult, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
 	return &credential.TokenResult{Token: "test-token"}, nil
+}
+
+func TestWebSocketAuthRetrieveToken(t *testing.T) {
+	const detail = "private upstream detail"
+	for _, tc := range []struct {
+		name     string
+		cause    error
+		terminal bool
+	}{
+		{"transport", &net.DNSError{IsTimeout: true}, false},
+		{"HTTP 429", errs.NewAPIError(errs.SubtypeRateLimit, detail).WithCode(429).WithRetryable(), false},
+		{"HTTP 503", errors.New("TAT endpoint transient failure (HTTP 503): " + detail), false},
+		{"invalid client", errs.NewConfigError(errs.SubtypeInvalidClient, detail), true},
+		{"policy denied", fmt.Errorf("token issuance: %w", errs.NewSecurityPolicyError(errs.SubtypeAccessDenied, detail).WithCode(21001)), true},
+		{"missing token", &credential.TokenUnavailableError{Type: credential.TokenTypeTAT}, true},
+		{"malformed credential", &credential.MalformedTokenResultError{Reason: detail}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolve := &staticTokenResolver{err: tc.cause}
+			auth := WebSocketAuth{Config: &core.CliConfig{AppID: "test-app"}, Credential: credential.NewCredentialProvider(nil, nil, resolve, nil)}
+			token, err := auth.RetrieveToken(context.Background())
+			if token != "" || err == nil || !errors.Is(auth.Err, tc.cause) {
+				t.Fatalf("failed retrieval: token present=%t, SDK error=%v, retained error=%v", token != "", err, auth.Err)
+			}
+			if _, terminal := err.(*larkws.ClientError); terminal != tc.terminal || strings.Contains(err.Error(), detail) {
+				t.Fatalf("SDK error = %T (%v), want terminal=%t without upstream detail", err, err, tc.terminal)
+			}
+			if !tc.terminal {
+				resolve.err = nil
+				token, err = auth.RetrieveToken(context.Background())
+				if token != "test-token" || err != nil || auth.Err != nil {
+					t.Fatalf("retry: token present=%t, SDK error=%v, retained error=%v", token != "", err, auth.Err)
+				}
+			}
+		})
+	}
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		auth := WebSocketAuth{Config: &core.CliConfig{AppID: "test-app"}, Credential: credential.NewCredentialProvider(nil, nil, &staticTokenResolver{err: ctx.Err()}, nil)}
+		if _, err := auth.RetrieveToken(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("SDK error = %v, want context.Canceled", err)
+		}
+	})
 }
 
 // newTestAPIClient creates an APIClient with a mock HTTP transport.
@@ -62,6 +110,7 @@ func newTestAPIClient(t *testing.T, rt http.RoundTripper) (*APIClient, *bytes.Bu
 	cfg := &core.CliConfig{AppID: "test-app", AppSecret: "test-secret", Brand: core.BrandFeishu}
 	return &APIClient{
 		SDK:        sdk,
+		HTTP:       httpClient,
 		ErrOut:     errBuf,
 		Credential: testCred,
 		Config:     cfg,

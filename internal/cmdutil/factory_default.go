@@ -48,9 +48,10 @@ func init() {
 func NewDefault(streams *IOStreams, inv InvocationContext) *Factory {
 	streams = normalizeStreams(streams)
 	f := &Factory{
-		Keychain:   keychain.Default(),
-		Invocation: inv,
-		IOStreams:  streams,
+		QueryTerminalConfig: auth.FetchTerminalConfig,
+		Keychain:            keychain.Default(),
+		Invocation:          inv,
+		IOStreams:           streams,
 	}
 
 	// Workspace detection: determines which config subtree to use.
@@ -260,10 +261,11 @@ func cachedLarkClientFunc(f *Factory, workspaceConfig workspaceConfigSource) fun
 			warnIfProxied(f.IOStreams.ErrOut)
 		}
 		hostSignalSource := resolveSDKHostSignalSource(workspaceConfig)
-		opts = append(opts, lark.WithHttpClient(&http.Client{
+		httpClient := &http.Client{
 			Transport:     buildSDKTransport(hostSignalSource),
 			CheckRedirect: safeRedirectPolicy,
-		}))
+		}
+		opts = append(opts, lark.WithHttpClient(httpClient))
 		ep := core.ResolveEndpoints(acct.Brand)
 		opts = append(opts, lark.WithOpenBaseUrl(ep.Open))
 		return lark.NewClient(acct.AppID, credential.RuntimeAppSecret(acct.AppSecret), opts...), nil

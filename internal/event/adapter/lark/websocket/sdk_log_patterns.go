@@ -5,7 +5,7 @@ package websocket
 
 // DO NOT trim trailing spaces — the HasPrefix disambiguator depends on them.
 const (
-	sdkLogReconnecting = "trying to reconnect"
+	sdkLogReconnecting = "websocket reconnecting: attempt"
 	sdkLogConnected    = "connected to "
 	sdkLogDisconnected = "disconnected to "
 )
