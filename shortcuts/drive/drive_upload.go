@@ -242,6 +242,11 @@ func validateDriveUploadSpec(runtime *common.RuntimeContext, spec driveUploadSpe
 			return errs.NewValidationError(errs.SubtypeInvalidArgument, "%s", err).WithParam("--file-token")
 		}
 	}
+	// Reject unsafe --file paths here so --dry-run fails the same way as a real
+	// upload; a missing file is still left for Execute to report.
+	if err := runtime.ValidatePath(spec.FilePath); err != nil {
+		return driveInputStatError(err)
+	}
 	return nil
 }
 

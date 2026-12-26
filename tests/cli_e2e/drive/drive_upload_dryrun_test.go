@@ -12,6 +12,7 @@ import (
 	clie2e "github.com/larksuite/cli/tests/cli_e2e"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // TestDriveUploadDryRun_WikiTarget verifies upload-report planning for a wiki target.
@@ -92,6 +93,30 @@ func TestDriveUploadDryRunRejectsEmptyWikiToken(t *testing.T) {
 	require.NoError(t, err)
 	result.AssertExitCode(t, 2)
 	assert.Contains(t, result.Stderr, "--wiki-token cannot be empty")
+}
+
+// TestDriveUploadDryRunRejectsFileOutsideAllowlist verifies dry-run rejects an
+// unsafe --file path the same way a real upload does.
+func TestDriveUploadDryRunRejectsFileOutsideAllowlist(t *testing.T) {
+	setDriveDryRunConfigEnv(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+
+	result, err := clie2e.RunCmd(ctx, clie2e.Request{
+		Args: []string{
+			"drive", "+upload",
+			"--file", "/lark-cli-e2e-outside-allowlist/report.pdf",
+			"--dry-run",
+		},
+		DefaultAs: "bot",
+	})
+	require.NoError(t, err)
+	result.AssertExitCode(t, 2)
+	assert.Empty(t, strings.TrimSpace(result.Stdout))
+	assert.Equal(t, "validation", gjson.Get(result.Stderr, "error.type").String(), "stderr:\n%s", result.Stderr)
+	assert.Equal(t, "invalid_argument", gjson.Get(result.Stderr, "error.subtype").String(), "stderr:\n%s", result.Stderr)
+	assert.Contains(t, gjson.Get(result.Stderr, "error.message").String(), "unsafe file path")
 }
 
 // setDriveDryRunConfigEnv configures deterministic credentials for Drive dry-run tests.
