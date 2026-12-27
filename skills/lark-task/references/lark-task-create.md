@@ -52,6 +52,19 @@ lark-cli task +create --summary "Test Task" --dry-run
 
 Prefer this shortcut over the raw `tasks create` command when `--data` can express the request. Do not assume that other shortcuts support `--data`; check each shortcut's `--help` output first.
 
+### Create a task in a tasklist section
+
+Use [sections.list](lark-task-sections.md#sectionslist) to find the section GUID **in the target tasklist**. Put both GUIDs in the same `tasklists` entry. Omit `--tasklist-id` here because it replaces the entire array and drops `section_guid`.
+
+```bash
+lark-cli task +create \
+  --summary "Review release notes" \
+  --data '{"tasklists":[{"tasklist_guid":"<tasklist_guid>","section_guid":"<section_guid>"}]}' \
+  --dry-run
+```
+
+Check that the preview contains both GUIDs before creating the task. This example applies only to sections owned by a tasklist.
+
 ## Workflow
 
 1. Confirm with the user: task summary, due date, assignee, and tasklist if necessary.
