@@ -102,37 +102,13 @@ func whoamiRun(cmd *cobra.Command, opts *Options, projector *recovery.Projector)
 	if err := f.CheckIdentity(as, []string{"user", "bot"}); err != nil {
 		return err
 	}
-	source := resolveSource(
-		cmd.Flags().Changed("as"),
-		flagAs,
-		f.IdentityAutoDetected,
-		f.ResolveStrictMode(ctx).ForcedIdentity(),
-	)
 	diag := identitydiag.FilterRecovery(
 		identitydiag.Diagnose(ctx, f, cfg, false),
 		projector,
 	)
-	res := buildResult(cfg, as, source, diag)
+	res := buildResult(cfg, as, f.IdentitySource, diag)
 	output.PrintJson(f.IOStreams.Out, res)
 	return nil
-}
-
-// resolveSource derives how the effective identity became effective.
-// Mirrors Factory.ResolveAs precedence: explicit flag wins; otherwise an
-// auto-detected result means auto-detect; otherwise a strict-mode forced
-// identity means strict-mode; otherwise it came from configured default-as.
-// Values are snake_case to match the other enum fields (e.g. tokenStatus).
-func resolveSource(changedAs bool, flagAs core.Identity, autoDetected bool, strictForced core.Identity) string {
-	if changedAs && (flagAs == core.AsUser || flagAs == core.AsBot) {
-		return "flag"
-	}
-	if autoDetected {
-		return "auto_detect"
-	}
-	if strictForced != "" {
-		return "strict_mode"
-	}
-	return "default_as"
 }
 
 // buildResult maps the resolved identity and local diagnostics into the output.

@@ -1198,10 +1198,17 @@ func checkShortcutScopes(f *cmdutil.Factory, ctx context.Context, as core.Identi
 	if len(missing) == 0 {
 		return nil
 	}
-	return errs.NewPermissionError(errs.SubtypeMissingScope,
+	permErr := errs.NewPermissionError(errs.SubtypeMissingScope,
 		"missing required scope(s): %s", strings.Join(missing, ", ")).
 		WithIdentity(string(as)).
 		WithMissingScopes(missing...)
+	if source := f.IdentitySource; source != "" && f.ResolvedIdentity == as {
+		if source == "flag" {
+			source = "--as"
+		}
+		permErr.Message += fmt.Sprintf(" (%s via %s)", as, strings.ReplaceAll(source, "_", "-"))
+	}
+	return permErr
 }
 
 // newRuntimeContext assembles the dependencies and resolved identity for one shortcut execution.
