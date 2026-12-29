@@ -7,12 +7,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"github.com/larksuite/cli/errs"
+	extcred "github.com/larksuite/cli/extension/credential"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/core"
 	"github.com/larksuite/cli/internal/credential"
+	"github.com/larksuite/cli/internal/output"
 )
 
 type scopeCheckTokenResolver struct {
@@ -155,6 +160,71 @@ func TestCheckShortcutScopes_ReturnsTypedPermissionError(t *testing.T) {
 	}
 	if permErr.Hint != "" {
 		t.Errorf("Hint = %q, want root presenter to own recovery", permErr.Hint)
+	}
+}
+
+type scopeIdentityProvider struct {
+	account  extcred.Account
+	requests []extcred.TokenType
+}
+
+func (p *scopeIdentityProvider) Name() string { return "scope-test" }
+func (p *scopeIdentityProvider) ResolveAccount(context.Context) (*extcred.Account, error) {
+	return &p.account, nil
+}
+func (p *scopeIdentityProvider) ResolveToken(_ context.Context, req extcred.TokenSpec) (*extcred.Token, error) {
+	p.requests = append(p.requests, req.Type)
+	return &extcred.Token{Value: "test-token", Scopes: "base:table:read"}, nil
+}
+
+func TestShortcutMissingScopeIdentitySource(t *testing.T) {
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
+	for _, tc := range []struct {
+		name, flag string
+		defaultAs  extcred.Identity
+		supported  extcred.IdentitySupport
+		identity   string
+		source     string
+		token      extcred.TokenType
+	}{
+		{"signed-in user", "", "auto", extcred.SupportsAll, "user", "auto-detect", extcred.TokenTypeUAT},
+		{"explicit bot", "bot", "user", extcred.SupportsAll, "bot", "--as", extcred.TokenTypeTAT},
+		{"configured bot", "", "bot", extcred.SupportsAll, "bot", "default-as", extcred.TokenTypeTAT},
+		{"auto overrides default", "auto", "bot", extcred.SupportsAll, "user", "auto-detect", extcred.TokenTypeUAT},
+		{"strict mode", "auto", "user", extcred.SupportsBot, "bot", "strict-mode", extcred.TokenTypeTAT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, out, _, _ := cmdutil.TestFactory(t, &core.CliConfig{AppID: "test-app"})
+			provider := &scopeIdentityProvider{account: extcred.Account{
+				AppID: "test-app", OpenID: "ou_test", DefaultAs: tc.defaultAs, SupportedIdentities: tc.supported,
+			}}
+			f.Credential = credential.NewCredentialProvider([]extcred.Provider{provider}, nil, nil, nil)
+			parent := &cobra.Command{Use: "base", SilenceErrors: true, SilenceUsage: true}
+			Shortcut{
+				Service: "base", Command: "+form-detail", AuthTypes: []string{"user", "bot"},
+				Scopes:  []string{"base:form:read"},
+				Execute: func(context.Context, *RuntimeContext) error { return nil },
+			}.Mount(parent, f)
+			args := []string{"+form-detail", "--dry-run"}
+			if tc.flag != "" {
+				args = append(args, "--as", tc.flag)
+			}
+			parent.SetArgs(args)
+			err := parent.Execute()
+			var pe *errs.PermissionError
+			if !errors.As(err, &pe) || pe.Subtype != errs.SubtypeMissingScope || output.ExitCodeOf(err) != output.ExitAuth {
+				t.Fatalf("expected a missing scope error, got %v", err)
+			}
+			if pe.Identity != tc.identity || len(pe.MissingScopes) != 1 || pe.MissingScopes[0] != "base:form:read" || out.Len() != 0 {
+				t.Fatalf("unexpected error: %+v, stdout=%q", pe, out)
+			}
+			if len(provider.requests) != 1 || provider.requests[0] != tc.token {
+				t.Fatalf("token lookups = %v, want only %s", provider.requests, tc.token)
+			}
+			if !strings.Contains(pe.Message, tc.identity+" via "+tc.source) {
+				t.Errorf("missing identity source in %q, want %s via %s", pe.Message, tc.identity, tc.source)
+			}
+		})
 	}
 }
 

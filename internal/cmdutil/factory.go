@@ -58,6 +58,7 @@ type Factory struct {
 	Keychain             keychain.KeychainAccess // secret storage (real keychain in prod, mock in tests)
 	IdentityAutoDetected bool                    // set by ResolveAs when identity was auto-detected
 	ResolvedIdentity     core.Identity           // identity resolved by the last ResolveAs call
+	IdentitySource       string                  // how ResolveAs selected that identity, as reported by whoami
 	CurrentCommand       *cobra.Command          // last matched command being executed; set during PersistentPreRun
 
 	Credential *credential.CredentialProvider
@@ -125,12 +126,15 @@ func (f *Factory) ResolveFileIO(ctx context.Context) fileio.FileIO {
 // If the user explicitly passed --as, use that value; otherwise use the configured default.
 // When the value is "auto" (or unset), auto-detect based on credential hints.
 func (f *Factory) ResolveAs(ctx context.Context, cmd *cobra.Command, flagAs core.Identity) core.Identity {
-	f.IdentityAutoDetected = false
+	f.ResolvedIdentity, f.IdentitySource = f.resolveIdentity(ctx, cmd, flagAs)
+	f.IdentityAutoDetected = f.IdentitySource == "auto_detect"
+	return f.ResolvedIdentity
+}
 
+func (f *Factory) resolveIdentity(ctx context.Context, cmd *cobra.Command, flagAs core.Identity) (core.Identity, string) {
 	if cmd != nil && cmd.Flags().Changed("as") {
 		if flagAs != core.AsAuto {
-			f.ResolvedIdentity = flagAs
-			return flagAs
+			return flagAs, "flag"
 		}
 		// --as auto: fall through to auto-detect
 	}
@@ -139,23 +143,17 @@ func (f *Factory) ResolveAs(ctx context.Context, cmd *cobra.Command, flagAs core
 	// Strict mode forces implicit identity choices. Explicit --as user/bot is
 	// preserved above so CheckStrictMode can reject incompatible requests.
 	if forced := mode.ForcedIdentity(); forced != "" {
-		f.ResolvedIdentity = forced
-		return forced
+		return forced, "strict_mode"
 	}
 
 	hint := f.resolveIdentityHint(ctx)
 	if cmd == nil || !cmd.Flags().Changed("as") {
 		if defaultAs := resolveDefaultAsFromHint(hint); defaultAs != "" && defaultAs != core.AsAuto {
-			f.ResolvedIdentity = defaultAs
-			return f.ResolvedIdentity
+			return defaultAs, "default_as"
 		}
 	}
 
-	// Auto-detect based on credential hint
-	f.IdentityAutoDetected = true
-	result := autoDetectIdentityFromHint(hint)
-	f.ResolvedIdentity = result
-	return result
+	return autoDetectIdentityFromHint(hint), "auto_detect"
 }
 
 func resolveDefaultAsFromHint(hint *credential.IdentityHint) core.Identity {

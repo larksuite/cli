@@ -21,27 +21,42 @@ import (
 	"github.com/larksuite/cli/internal/identitydiag"
 )
 
-func TestResolveSource(t *testing.T) {
+func TestWhoamiIdentitySource(t *testing.T) {
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 	tests := []struct {
-		name         string
-		changedAs    bool
-		flagAs       core.Identity
-		autoDetected bool
-		strictForced core.Identity
-		want         string
+		name      string
+		flagAs    string
+		defaultAs core.Identity
+		supported extcred.IdentitySupport
+		want      string
 	}{
-		{"explicit flag user", true, core.AsUser, false, "", "flag"},
-		{"explicit flag bot", true, core.AsBot, false, "", "flag"},
-		{"flag auto falls through to auto-detect", true, core.AsAuto, true, "", "auto_detect"},
-		{"auto detected", false, "", true, "", "auto_detect"},
-		{"strict mode", false, "", false, core.AsBot, "strict_mode"},
-		{"default_as", false, "", false, "", "default_as"},
+		{"explicit flag user", "user", "bot", extcred.SupportsAll, "flag"},
+		{"explicit flag bot", "bot", "", extcred.SupportsBot, "flag"},
+		{"flag auto falls through to auto-detect", "auto", "user", extcred.SupportsAll, "auto_detect"},
+		{"auto detected", "", "", extcred.SupportsAll, "auto_detect"},
+		{"strict mode", "", "user", extcred.SupportsBot, "strict_mode"},
+		{"default_as", "", "bot", extcred.SupportsAll, "default_as"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := resolveSource(tt.changedAs, tt.flagAs, tt.autoDetected, tt.strictForced)
-			if got != tt.want {
-				t.Errorf("resolveSource() = %q, want %q", got, tt.want)
+			f, stdout, _, _ := cmdutil.TestFactory(t, &core.CliConfig{
+				AppID: "test-app", AppSecret: "test-secret", DefaultAs: tt.defaultAs, SupportedIdentities: uint8(tt.supported),
+			})
+			cmd := NewCmdWhoami(f)
+			args := []string{}
+			if tt.flagAs != "" {
+				args = append(args, "--as", tt.flagAs)
+			}
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			var got whoamiResult
+			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.IdentitySource != tt.want {
+				t.Errorf("identitySource = %q, want %q", got.IdentitySource, tt.want)
 			}
 		})
 	}
