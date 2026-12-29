@@ -67,6 +67,10 @@ var DocsScript = common.Shortcut{
 			Enum:     []string{docsScriptInitDraft, docsScriptParse},
 		},
 		{
+			Name: "work-dir",
+			Desc: "parent directory for init-draft (default: current directory); accepts allowed relative or absolute paths, creates missing directories and returns the resolved parent as cwd",
+		},
+		{
 			Name:  "content",
 			Desc:  "local XML content for parse; use @file-path or - for stdin; mutually exclusive with --doc",
 			Input: []string{common.File, common.Stdin},
@@ -161,6 +165,7 @@ type docsScriptDraftResult struct {
 
 type docsScriptWorkspace struct {
 	cwd    string
+	root   string
 	path   string
 	fileIO fileio.WorkspaceFileIO
 }
@@ -193,6 +198,28 @@ func installDocsScriptHelp(cmd *cobra.Command) {
 
 func validateDocsScript(_ context.Context, runtime *common.RuntimeContext) error {
 	command := runtime.Str("command")
+	if runtime.Changed("work-dir") {
+		if command != docsScriptInitDraft {
+			return errs.NewValidationError(errs.SubtypeInvalidArgument,
+				"--work-dir is only supported with --command init-draft").WithParam("--work-dir")
+		}
+		dir := runtime.Str("work-dir")
+		if strings.TrimSpace(dir) == "" {
+			return errs.NewValidationError(errs.SubtypeInvalidArgument, "--work-dir cannot be empty").WithParam("--work-dir")
+		}
+		if _, err := runtime.ResolveSavePath(dir); err != nil {
+			return errs.NewValidationError(errs.SubtypeInvalidArgument, "invalid --work-dir: %s", err).
+				WithParam("--work-dir").WithCause(err)
+		}
+		info, err := runtime.FileIO().Stat(dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return errs.NewValidationError(errs.SubtypeInvalidArgument, "cannot inspect --work-dir: %s", err).
+				WithParam("--work-dir").WithCause(err)
+		}
+		if err == nil && !info.IsDir() {
+			return errs.NewValidationError(errs.SubtypeInvalidArgument, "--work-dir must be a directory").WithParam("--work-dir")
+		}
+	}
 	content := strings.TrimSpace(runtime.Str("content"))
 	doc := strings.TrimSpace(runtime.Str("doc"))
 	presentationDecision := strings.TrimSpace(runtime.Str("presentation-decision"))
@@ -262,6 +289,9 @@ func dryRunDocsScript(_ context.Context, runtime *common.RuntimeContext) *common
 			Set("creates_draft_file", false).
 			Set("presentation_decision", true).
 			Set("network", false)
+		if runtime.Changed("work-dir") {
+			dry.Set("work_dir", runtime.Str("work-dir"))
+		}
 		return dry
 	}
 	if doc := strings.TrimSpace(runtime.Str("doc")); doc != "" {
@@ -759,7 +789,26 @@ func newDocsScriptWorkspace(runtime *common.RuntimeContext) (docsScriptWorkspace
 			"configured file I/O provider does not support draft workspace cleanup").
 			WithHint("use a file I/O provider that supports non-recursive workspace entry removal")
 	}
-	resolvedPath, err := workspaceFileIO.ResolvePath(path)
+	parent := runtime.Str("work-dir")
+	if parent == "" {
+		parent = "."
+	}
+	cwd, err := workspaceFileIO.ResolvePath(parent)
+	if err != nil {
+		return docsScriptWorkspace{}, errs.NewInternalError(errs.SubtypeFileIO,
+			"resolve draft working directory: %s", err).WithCause(err)
+	}
+	if cwd == "" {
+		return docsScriptWorkspace{}, errs.NewInternalError(errs.SubtypeFileIO,
+			"resolve draft working directory: empty result")
+	}
+	// Keep default FileIO paths relative. For an explicit parent, use the same
+	// resolved location for writes and cleanup, even if the caller used a link.
+	root := ""
+	if runtime.Changed("work-dir") {
+		root = cwd
+	}
+	resolvedPath, err := workspaceFileIO.ResolvePath(filepath.Join(root, path))
 	if err != nil {
 		return docsScriptWorkspace{}, errs.NewInternalError(errs.SubtypeFileIO,
 			"resolve reserved draft XML path %s: %s", path, err).
@@ -769,17 +818,9 @@ func newDocsScriptWorkspace(runtime *common.RuntimeContext) (docsScriptWorkspace
 		return docsScriptWorkspace{}, errs.NewInternalError(errs.SubtypeFileIO,
 			"resolve reserved draft XML path %s: empty result", path)
 	}
-	cwd, err := workspaceFileIO.ResolvePath(".")
-	if err != nil {
-		return docsScriptWorkspace{}, errs.NewInternalError(errs.SubtypeFileIO,
-			"resolve draft working directory: %s", err).WithCause(err)
-	}
-	if cwd == "" {
-		return docsScriptWorkspace{}, errs.NewInternalError(errs.SubtypeFileIO,
-			"resolve draft working directory: empty result")
-	}
 	return docsScriptWorkspace{
 		cwd:    cwd,
+		root:   root,
 		path:   path,
 		fileIO: workspaceFileIO,
 	}, nil
@@ -790,7 +831,7 @@ func (workspace docsScriptWorkspace) directory() string {
 }
 
 func (workspace docsScriptWorkspace) savePresentationDecision(decision string) error {
-	_, err := workspace.fileIO.Save(filepath.Join(workspace.directory(), docsScriptDecisionFile), fileio.SaveOptions{
+	_, err := workspace.fileIO.Save(filepath.Join(workspace.root, workspace.directory(), docsScriptDecisionFile), fileio.SaveOptions{
 		ContentType:   "application/json",
 		ContentLength: int64(len(decision)),
 	}, strings.NewReader(decision))
@@ -814,7 +855,7 @@ func (workspace docsScriptWorkspace) remove() error {
 		filepath.Join(filepath.Dir(cleanPath), docsScriptDecisionFile),
 		filepath.Dir(cleanPath),
 	} {
-		if err := workspace.fileIO.RemoveWorkspaceEntry(entry); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := workspace.fileIO.RemoveWorkspaceEntry(filepath.Join(workspace.root, entry)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return errs.NewInternalError(errs.SubtypeFileIO,
 				"remove failed draft workspace entry %s: %s", entry, err).
 				WithCause(err)

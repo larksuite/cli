@@ -519,6 +519,29 @@ func TestDocsScriptInitDraftDryRunDoesNotWrite(t *testing.T) {
 	require.Empty(t, entries)
 }
 
+func TestDocsScriptInitDraftWorkDirDryRun(t *testing.T) {
+	workDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	result, err := clie2e.RunCmd(ctx, clie2e.Request{
+		Args: []string{
+			"docs", "+script", "--command", "init-draft", "--work-dir", "drafts",
+			"--presentation-decision", "{}", "--dry-run",
+		},
+		DefaultAs: "bot",
+		WorkDir:   workDir,
+		Env:       docsScriptE2EEnv(t),
+	})
+	require.NoError(t, err)
+	result.AssertExitCode(t, 0)
+	require.Equal(t, "drafts", gjson.Get(result.Stdout, "data.work_dir").String())
+	require.Equal(t, int64(0), gjson.Get(result.Stdout, "data.api.#").Int())
+	require.False(t, gjson.Get(result.Stdout, "data.network").Bool())
+	entries, err := os.ReadDir(workDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
 func TestDocsScriptInitDraftAcceptsWindowsCommandShimQuotes(t *testing.T) {
 	workDir := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
