@@ -959,6 +959,19 @@ func TestTablePut_StyleFailureAfterWrite(t *testing.T) {
 	if p.Code != 1254000 || !strings.Contains(p.Hint, "cell_merge") {
 		t.Errorf("lost merge failure: %+v", p)
 	}
+	if strings.Count(p.Hint, "read back") != 1 {
+		t.Errorf("expected one read-back reminder after the write, got %q", p.Hint)
+	}
+}
+
+func TestTablePut_PreservesPermissionHint(t *testing.T) {
+	const hint = "request access to the spreadsheet"
+	cause := errs.NewPermissionError(errs.SubtypeMissingScope, "access denied").WithHint(hint)
+	err := tablePutPartial(nil, testToken, nil, nil, cause)
+	p := requireProblem(t, err, errs.CategoryAuthorization, errs.SubtypeMissingScope, "access denied")
+	if p.Hint != hint {
+		t.Errorf("permission hint changed to %q", p.Hint)
+	}
 }
 
 // TestTablePut_ExecutePartialFailure: first sheet's write lands, second fails →

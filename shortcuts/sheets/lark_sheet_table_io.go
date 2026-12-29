@@ -1775,8 +1775,11 @@ func tablePutPartial(runtime *common.RuntimeContext, token string, spreadsheet i
 		// typed error's own Message lacks.
 		if p, ok := errs.ProblemOf(cause); ok {
 			p.Message = fmt.Sprintf("table-put failed on %s: %s", token, reason)
+			// The error presenter needs the original permission hint to fill in command scopes.
 			if p.Hint == "" {
 				p.Hint = recovery
+			} else if p.Category != errs.CategoryAuthorization && !strings.Contains(p.Hint, recovery) {
+				p.Hint += "; " + recovery
 			}
 			return cause
 		}
