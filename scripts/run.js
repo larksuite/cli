@@ -29,7 +29,11 @@ if (process.platform === "win32" && fs.existsSync(oldBin)) {
     restoreOldBinary();
   } else {
     try {
-      execFileSync(bin, ["--version"], { stdio: "ignore", timeout: 10000 });
+      execFileSync(bin, ["--version"], {
+        stdio: "ignore",
+        timeout: 10000,
+        windowsHide: true,
+      });
       try {
         fs.rmSync(oldBin, { force: true });
       } catch (_) {
@@ -52,6 +56,7 @@ if (args[0] === "install") {
     try {
       execFileSync(process.execPath, [path.join(__dirname, "install.js")], {
         stdio: "inherit",
+        windowsHide: true,
         env: { ...process.env, LARK_CLI_RUN: "true" },
       });
     } catch (_) {
@@ -65,7 +70,7 @@ if (args[0] === "install") {
   }
 
   try {
-    execFileSync(bin, args, { stdio: "inherit" });
+    execFileSync(bin, args, { stdio: "inherit", windowsHide: true });
   } catch (e) {
     process.exit(e.status || 1);
   }

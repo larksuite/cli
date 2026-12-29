@@ -69,7 +69,7 @@ const ext = isWindows ? ".exe" : "";
 const binary = path.join(__dirname, "..", "bin", `lark-cli-${platform}-${arch}${ext}`);
 
 try {
-  execFileSync(binary, process.argv.slice(2), { stdio: "inherit" });
+  execFileSync(binary, process.argv.slice(2), { stdio: "inherit", windowsHide: true });
 } catch (err) {
   process.exit(err.status || 1);
 }
