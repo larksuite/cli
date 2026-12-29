@@ -1417,6 +1417,9 @@ func writeSheetData(ctx context.Context, runtime *common.RuntimeContext, token, 
 	writeCols := len(matrix[0])
 	startCol := columnIndexToLetter(col0)
 	endCol := columnIndexToLetter(col0 + writeCols - 1)
+	rowRange := func(start, end int) string {
+		return fmt.Sprintf("%s%d:%s%d", startCol, baseRow+start+1, endCol, baseRow+end)
+	}
 	allowOverwrite := s.AllowOverwrite == nil || *s.AllowOverwrite
 
 	rowsPerBatch := tablePutMaxCellsPerWrite / writeCols
@@ -1430,7 +1433,7 @@ func writeSheetData(ctx context.Context, runtime *common.RuntimeContext, token, 
 		if end > len(matrix) {
 			end = len(matrix)
 		}
-		batchRange := fmt.Sprintf("%s%d:%s%d", startCol, baseRow+start+1, endCol, baseRow+end)
+		batchRange := rowRange(start, end)
 		input := map[string]interface{}{
 			"excel_id": token,
 			"sheet_id": sheetID,
@@ -1441,17 +1444,27 @@ func writeSheetData(ctx context.Context, runtime *common.RuntimeContext, token, 
 			input["allow_overwrite"] = false
 		}
 		if _, err := callTool(ctx, runtime, token, ToolKindWrite, "set_cell_range", input); err != nil {
-			return nil, fmt.Errorf("writing rows %d-%d: %w", start+1, end, err) //nolint:forbidigo // intermediate error; surfaced as a partial_success message string via tablePutPartial, not a typed final error
+			// A lost response doesn't tell us whether this batch landed. In
+			// append mode, replaying earlier batches would duplicate rows.
+			progress := "write to " + batchRange + " unconfirmed"
+			if start > 0 {
+				progress += ", " + rowRange(0, start) + " already written"
+			}
+			if end < len(matrix) {
+				progress += ", " + rowRange(end, len(matrix)) + " not attempted"
+			}
+			return nil, fmt.Errorf("%s: %w", progress, err) //nolint:forbidigo // intermediate context for tablePutPartial, preserves the typed cause
 		}
 		writes++
 	}
+	writtenRange := rowRange(0, len(matrix))
 	if err := applyWorkbookCreateVisualOps(ctx, runtime, token, sheetID, styles); err != nil {
-		return nil, fmt.Errorf("applying visual styles: %w", err) //nolint:forbidigo // intermediate error; surfaced as a partial_success message string via tablePutPartial, not a typed final error
+		return nil, fmt.Errorf("%s already written, applying visual styles: %w", writtenRange, err) //nolint:forbidigo // intermediate context for tablePutPartial, preserves the typed cause
 	}
 	return map[string]interface{}{
 		"name":      s.Name,
 		"sheet_id":  sheetID,
-		"range":     fmt.Sprintf("%s%d:%s%d", startCol, baseRow+1, endCol, baseRow+len(matrix)),
+		"range":     writtenRange,
 		"data_rows": len(s.Rows),
 		"columns":   writeCols,
 		"writes":    writes,
@@ -1744,20 +1757,16 @@ func listSheetIDsByName(ctx context.Context, runtime *common.RuntimeContext, tok
 	return byName, dimsByName, nil
 }
 
-// tablePutPartial reports a multi-sheet write that failed partway. When some
-// sheets already landed it is a partial_success: their summaries are the primary
-// machine-readable output, so we emit an ok:false result envelope on stdout (via
-// OutPartialFailure) carrying written_sheets, and return the partial-failure exit
-// signal — callers can retry the rest or delete the workbook. When nothing landed
-// — the first or only sheet failed — it is a plain failure, so we return a typed
-// errs.APIError rather than misleadingly claiming "some sheets were written".
+// written counts completed sheets only. The failing sheet may contain data
+// even when there is no completed sheet to report on stdout.
 func tablePutPartial(runtime *common.RuntimeContext, token string, spreadsheet interface{}, written []interface{}, cause error) error {
+	const recovery = "read back the target sheet before retrying and apply only missing changes"
 	reason := ""
 	if cause != nil {
 		reason = cause.Error()
 	}
 	if len(written) == 0 {
-		// Nothing landed: pass the typed error through (mutated in place per
+		// No completed sheets: pass the typed error through (mutated in place per
 		// the house idiom) so subtype / code / log_id survive — rebuilding a
 		// server_error from the flattened string erased them (live-verified:
 		// the same structure failure carried code 40400 + log_id through
@@ -1767,18 +1776,18 @@ func tablePutPartial(runtime *common.RuntimeContext, token string, spreadsheet i
 		if p, ok := errs.ProblemOf(cause); ok {
 			p.Message = fmt.Sprintf("table-put failed on %s: %s", token, reason)
 			if p.Hint == "" {
-				p.Hint = "no sheets were written; fix the cause and retry"
+				p.Hint = recovery
 			}
 			return cause
 		}
 		return errs.NewAPIError(errs.SubtypeServerError, "table-put failed on %s: %s", token, reason).
-			WithHint("no sheets were written; fix the cause and retry")
+			WithHint(recovery)
 	}
 	data := map[string]interface{}{
 		"spreadsheet_token": token,
 		"written_sheets":    written,
 		"reason":            reason,
-		"hint":              "some sheets were written; inspect written_sheets, then retry the remaining sheets or delete the spreadsheet",
+		"hint":              "inspect written_sheets, then " + recovery,
 	}
 	if spreadsheet != nil {
 		data["spreadsheet"] = spreadsheet

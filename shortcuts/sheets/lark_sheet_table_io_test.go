@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
@@ -876,7 +877,7 @@ func TestTablePut_ExecuteTotalFailure(t *testing.T) {
 	if strings.Contains(err.Error(), "partially applied") || strings.Contains(out, "partially applied") {
 		t.Errorf("single-sheet failure must NOT be partial_success; got err=%v out=%s", err, out)
 	}
-	if !strings.Contains(err.Error(), "failed") && !strings.Contains(out, "no sheets were written") {
+	if !strings.Contains(err.Error(), "failed") {
 		t.Errorf("expected plain-failure message; got err=%v out=%s", err, out)
 	}
 	// The typed error passes through (mutated in place), so classifier
@@ -892,6 +893,71 @@ func TestTablePut_ExecuteTotalFailure(t *testing.T) {
 	}
 	if !strings.Contains(p.Message, "table-put failed on") || !strings.Contains(p.Message, "boom") {
 		t.Errorf("message should carry the table-put context and the cause, got %q", p.Message)
+	}
+}
+
+func TestTablePut_UnconfirmedAppend(t *testing.T) {
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
+	// Start below row 5 in column C. A full batch and one more row exercise
+	// both sides of a failed write without relying on relative row numbers.
+	const row = `[1,2,3,4,5,6,7,8,9,10]`
+	payload := `{"sheets":[{"name":"Log","mode":"append","start_cell":"C1","columns":["a","b","c","d","e","f","g","h","i","j"],"data":[` +
+		strings.Repeat(row+",", tablePutMaxCellsPerWrite/10) + row + `]}]}`
+	for _, tc := range []struct {
+		firstBatchOK     bool
+		failed, progress string
+	}{
+		{false, "C6:L5005", "C5006:L5006 not attempted"},
+		{true, "C5006:L5006", "C6:L5005 already written"},
+	} {
+		t.Run(tc.failed, func(t *testing.T) {
+			stubs := []*httpmock.Stub{
+				toolOutputStub(testToken, "read", `{"sheets":[{"sheet_id":"`+testSheetID+`","sheet_name":"Log"}]}`),
+				toolOutputStub(testToken, "read", `{"current_region":"A1:J5"}`),
+			}
+			if tc.firstBatchOK {
+				stubs = append(stubs, toolOutputStub(testToken, "write", `{"updated_cells_count":50000}`))
+			}
+			failed := toolOutputStub(testToken, "write", "")
+			failed.Status = http.StatusBadGateway
+			failed.Headers = http.Header{"Content-Type": {"text/html"}, "X-Tt-Logid": {"test-502"}}
+			failed.RawBody = []byte("<html>502 Bad Gateway</html>")
+			failed.Reusable = true
+			out, err := runShortcutWithStubs(t, TablePut, []string{"--url", testURL, "--sheets", payload}, append(stubs, failed)...)
+			p := requireProblem(t, err, errs.CategoryNetwork, errs.SubtypeNetworkServer, tc.failed+" unconfirmed")
+			if out != "" || output.ExitCodeOf(err) != output.ExitNetwork || p.Code != 502 || p.LogID != "test-502" || !p.Retryable {
+				t.Fatalf("lost HTTP failure details: %+v, stdout=%q", p, out)
+			}
+			if len(failed.CapturedBodies) != 1 {
+				t.Fatalf("write attempts after reaching failed batch = %d, want 1", len(failed.CapturedBodies))
+			}
+			var body map[string]interface{}
+			if err := json.Unmarshal(failed.CapturedBody, &body); err != nil {
+				t.Fatal(err)
+			}
+			if got := decodeToolInput(t, body, "set_cell_range")["range"]; got != tc.failed {
+				t.Errorf("failed request range = %v, want %s", got, tc.failed)
+			}
+			if !strings.Contains(p.Message, tc.progress) || !strings.Contains(p.Hint, "read back") || strings.Contains(p.Hint, "no sheets were written") {
+				t.Errorf("unsafe recovery advice: message=%q hint=%q", p.Message, p.Hint)
+			}
+		})
+	}
+}
+
+func TestTablePut_StyleFailureAfterWrite(t *testing.T) {
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
+	structure := toolOutputStub(testToken, "read", `{"sheets":[{"sheet_id":"`+testSheetID+`","sheet_name":"Data"}]}`)
+	write := toolOutputStub(testToken, "write", `{"updated_cells_count":4}`)
+	merge := toolOutputStub(testToken, "write", "")
+	merge.Body = map[string]interface{}{"code": 1254000, "msg": "merge failed"}
+	_, err := runShortcutWithStubs(t, TablePut, []string{"--url", testURL,
+		"--sheets", `{"sheets":[{"name":"Data","columns":["a","b"],"data":[[1,2]]}]}`,
+		"--styles", `{"styles":[{"name":"Data","cell_merges":[{"range":"A1:B1"}]}]}`},
+		structure, write, merge)
+	p := requireProblem(t, err, errs.CategoryAPI, errs.SubtypeServerError, "A1:B2 already written")
+	if p.Code != 1254000 || !strings.Contains(p.Hint, "cell_merge") {
+		t.Errorf("lost merge failure: %+v", p)
 	}
 }
 
@@ -921,13 +987,23 @@ func TestTablePut_ExecutePartialFailure(t *testing.T) {
 	if !errors.As(err, &pfErr) {
 		t.Errorf("expected *output.PartialFailureError exit signal; got %T %v", err, err)
 	}
-	if !strings.Contains(out, "written_sheets") {
-		t.Errorf("expected written_sheets in the partial-success result; got out=%s", out)
+	var result struct {
+		OK   bool
+		Data struct {
+			Written      []struct{ Name string } `json:"written_sheets"`
+			Reason, Hint string
+		}
 	}
-	// The failing sheet is named in the reason; the written one lives in
-	// written_sheets — both on stdout.
-	if !strings.Contains(out, "明细") {
-		t.Errorf("partial_success should name the failed sheet 明细; got out=%s", out)
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	data := result.Data
+	if result.OK || len(data.Written) != 1 || data.Written[0].Name != "汇总" {
+		t.Errorf("expected only the completed sheet in written_sheets, got %s", out)
+	}
+	if !strings.Contains(data.Reason, "明细") || !strings.Contains(data.Reason, "A1:A2 unconfirmed") ||
+		!strings.Contains(data.Hint, "read back") || strings.Contains(data.Hint, "delete the spreadsheet") {
+		t.Errorf("expected recovery guidance for the failed sheet, got %s", out)
 	}
 }
 
