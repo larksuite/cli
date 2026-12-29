@@ -92,6 +92,44 @@ func TestProcessCardAction_Button(t *testing.T) {
 	}
 }
 
+func TestProcessCardAction_StringValue(t *testing.T) {
+	for _, value := range []string{"approve", "line one\n\"line two\"", "true", ""} {
+		t.Run(value, func(t *testing.T) {
+			payload := `{"event":{"action":{"tag":"button","value":"` + escapeJSON(value) + `"},"context":{"open_message_id":"om_1"}}}`
+			out := runCardAction(t, payload, &mockAPIClient{errResp: true})
+			var got string
+			if err := json.Unmarshal([]byte(out.ActionValue), &got); err != nil || got != value {
+				t.Fatalf("action_value = %q, want JSON encoding of %q", out.ActionValue, value)
+			}
+			if out.ActionTag != "button" || out.MessageID != "om_1" || out.CardContent != "" {
+				t.Errorf("unexpected callback after failed card fetch: %+v", out)
+			}
+		})
+	}
+}
+
+func TestProcessCardAction_EmptyValue(t *testing.T) {
+	for _, action := range []string{`{}`, `{"value":null}`, `{"value":{}}`} {
+		out := runCardAction(t, `{"event":{"action":`+action+`}}`, nil)
+		if out.ActionValue != "" {
+			t.Errorf("action %s: unexpected action_value %q", action, out.ActionValue)
+		}
+	}
+}
+
+func TestProcessCardAction_InvalidValue(t *testing.T) {
+	for _, value := range []string{"true", "42", "[]"} {
+		raw := &event.RawEvent{
+			EventType: "card.action.trigger",
+			Payload:   json.RawMessage(`{"event":{"action":{"value":` + value + `}}}`),
+		}
+		got, err := processCardAction(context.Background(), nil, raw, nil)
+		if !processing.IsDropMalformed(err) || got != nil {
+			t.Errorf("value %s: got %s, %v, want malformed drop", value, got, err)
+		}
+	}
+}
+
 func TestProcessCardAction_FormSubmit(t *testing.T) {
 	payload := `{
 		"schema": "2.0",
