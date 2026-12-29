@@ -44,7 +44,7 @@ func processCardAction(ctx context.Context, rt event.APIClient, raw *event.RawEv
 			Host   string `json:"host"`
 			Action struct {
 				Tag        string                 `json:"tag"`
-				Value      map[string]interface{} `json:"value"`
+				Value      any                    `json:"value"`
 				Name       string                 `json:"name"`
 				FormValue  map[string]interface{} `json:"form_value"`
 				InputValue string                 `json:"input_value"`
@@ -63,7 +63,19 @@ func processCardAction(ctx context.Context, rt event.APIClient, raw *event.RawEv
 		return nil, processing.DropMalformed(raw.EventType)
 	}
 
-	actionValue := marshalToString(envelope.Event.Action.Value)
+	// Card callbacks allow an object or a string. Keep both as JSON text
+	// so consumers can decode action_value without guessing its type.
+	var actionValue string
+	switch v := envelope.Event.Action.Value.(type) {
+	case map[string]interface{}:
+		actionValue = marshalToString(v)
+	case string:
+		b, _ := json.Marshal(v)
+		actionValue = string(b)
+	case nil: // Absent or null.
+	default:
+		return nil, processing.DropMalformed(raw.EventType)
+	}
 	formValue := marshalToString(envelope.Event.Action.FormValue)
 	options := strings.Join(envelope.Event.Action.Options, ",")
 
