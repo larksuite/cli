@@ -56,6 +56,7 @@ if (args[0] === "install") {
     try {
       execFileSync(process.execPath, [path.join(__dirname, "install.js")], {
         stdio: "inherit",
+        windowsHide: true,
         env: { ...process.env, LARK_CLI_RUN: "true" },
       });
     } catch (_) {

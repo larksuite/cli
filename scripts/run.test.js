@@ -16,23 +16,31 @@ const command = {
 };
 
 // Exercise the Windows launcher on any host without installing or running a binary.
-function runWindows(source, hasBackup = false) {
+function runWindows(source, files = [command.file]) {
   const calls = [];
   const modules = {
     path: path.win32,
     fs: {
-      existsSync: (file) => !file.endsWith(".old") || hasBackup,
+      existsSync: (file) => files.includes(file),
       rmSync() {},
     },
     child_process: {
       execFileSync(file, argv, options) {
-        calls.push({ file, argv: [...argv], ...options });
+        const call = { file, argv: [...argv], ...options };
+        if (call.env) call.env = { ...call.env };
+        calls.push(call);
       },
     },
   };
   vm.runInNewContext(source, {
     __dirname: "C:\\cli\\scripts",
-    process: { platform: "win32", arch: "x64", argv: ["node", "run.js", ...command.argv] },
+    process: {
+      platform: "win32",
+      arch: "x64",
+      argv: ["node", "run.js", ...command.argv],
+      execPath: "C:\\node.exe",
+      env: { npm_command: "exec" },
+    },
     require: (name) => modules[name],
   });
   return calls;
@@ -43,12 +51,25 @@ test("the Windows launcher hides the console and inherits stdio", () => {
 });
 
 test("the Windows recovery probe also runs without a visible console", () => {
-  assert.deepEqual(runWindows(launcher, true), [
+  assert.deepEqual(runWindows(launcher, [command.file, command.file + ".old"]), [
     {
       file: command.file,
       argv: ["--version"],
       stdio: "ignore",
       timeout: 10000,
+      windowsHide: true,
+    },
+    command,
+  ]);
+});
+
+test("the Windows launcher hides the installer when the binary is missing", () => {
+  assert.deepEqual(runWindows(launcher, []), [
+    {
+      file: "C:\\node.exe",
+      argv: ["C:\\cli\\scripts\\install.js"],
+      stdio: "inherit",
+      env: { npm_command: "exec", LARK_CLI_RUN: "true" },
       windowsHide: true,
     },
     command,
