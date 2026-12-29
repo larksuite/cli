@@ -397,6 +397,74 @@ func TestDocsScriptInitDraftPersistsDecisionForAutomaticParse(t *testing.T) {
 	}
 }
 
+func TestDocsScriptInitDraftWorkDir(t *testing.T) {
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
+	root := t.TempDir()
+	withDocsWorkingDir(t, root)
+	f, stdout, _, _ := cmdutil.TestFactory(t, docsTestConfigWithAppID("docs-script-work-dir"))
+	parent := filepath.Join(root, "文档 drafts")
+	err := mountAndRunDocs(t, DocsScript, []string{
+		"+script", "--command", docsScriptInitDraft, "--work-dir", parent,
+		"--presentation-decision", `{"word_count":{"min":20,"max":null}}`, "--as", "bot",
+	}, f, stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var init struct {
+		Data docsScriptDraftResult `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &init); err != nil {
+		t.Fatal(err)
+	}
+	got := init.Data
+	want, err := filepath.EvalSymlinks(parent)
+	if err != nil || got.CWD != want || !isDocsScriptWorkspacePath(got.DraftPath) || got.Workspace != filepath.Dir(got.DraftPath) {
+		t.Fatalf("init = %+v, want relative workspace under %q (error %v)", got, want, err)
+	}
+	draft := filepath.Join(got.CWD, got.DraftPath)
+	if err := os.WriteFile(draft, []byte("<p>Short</p>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = mountAndRunDocs(t, DocsScript, []string{
+		"+script", "--command", docsScriptParse, "--content", "@" + draft, "--as", "bot",
+	}, f, stdout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Data docsScriptParseResult `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Data.Diagnostics) != 1 || parsed.Data.Diagnostics[0].Code != docsScriptCodeWordCountRange {
+		t.Fatalf("parse did not apply the saved decision: %+v", parsed.Data)
+	}
+}
+
+func TestDocsScriptRejectsInvalidWorkDir(t *testing.T) {
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
+	withDocsWorkingDir(t, t.TempDir())
+	if err := os.WriteFile("file", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ command, dir string }{
+		{docsScriptInitDraft, " "},
+		{docsScriptInitDraft, "../outside"},
+		{docsScriptInitDraft, "file"},
+		{docsScriptParse, "drafts"},
+	} {
+		t.Run(tc.command+" "+tc.dir, func(t *testing.T) {
+			f, _, _, _ := cmdutil.TestFactory(t, docsTestConfigWithAppID("docs-script-invalid-work-dir"))
+			args := []string{"+script", "--command", tc.command, "--work-dir", tc.dir, "--presentation-decision", "{}", "--dry-run", "--as", "bot"}
+			if tc.command == docsScriptParse {
+				args = append(args, "--content", "<p>Text</p>")
+			}
+			assertValidationContract(t, mountAndRunDocs(t, DocsScript, args, f, nil), errs.SubtypeInvalidArgument, "--work-dir")
+		})
+	}
+}
+
 func TestDocsScriptInitDraftNormalizesWindowsCommandShimQuotes(t *testing.T) {
 	workDir := t.TempDir()
 	withDocsWorkingDir(t, workDir)
@@ -1220,7 +1288,7 @@ func (p docsScriptFileIOProvider) ResolveFileIO(context.Context) fileio.FileIO {
 type docsScriptErrorWriter struct{}
 
 func (docsScriptErrorWriter) Write([]byte) (int, error) {
-	return 0, errors.New("injected output failure")
+	return 0, io.ErrClosedPipe
 }
 
 func TestDocsScriptRemovesOnlyCurrentWorkspaceOnFinalFailure(t *testing.T) {
@@ -1303,6 +1371,31 @@ func TestDocsScriptRemovesOnlyCurrentWorkspaceOnFinalFailure(t *testing.T) {
 		if !isDocsScriptWorkspacePath(filepath.Join(directory, docsScriptDraftXMLFileName)) {
 			t.Fatalf("workspace cleanup used unexpected directory %q", directory)
 		}
+	}
+}
+
+func TestDocsScriptInitDraftWorkDirCleanup(t *testing.T) {
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
+	withDocsWorkingDir(t, t.TempDir())
+	f, _, _, _ := cmdutil.TestFactory(t, docsTestConfigWithAppID("docs-script-work-dir-cleanup"))
+	f.IOStreams.Out = docsScriptErrorWriter{}
+	parent := filepath.Join("cache", "drafts")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "keep"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := mountAndRunDocs(t, DocsScript, []string{
+		"+script", "--command", docsScriptInitDraft, "--work-dir", parent,
+		"--presentation-decision", "{}", "--as", "bot",
+	}, f, nil)
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected injected output failure, got %v", err)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "keep" {
+		t.Fatalf("expected only the existing sibling to remain, got %v, err %v", entries, err)
 	}
 }
 
