@@ -311,6 +311,16 @@ type mediaSpec struct {
 	resultKey    string    // JSON key for the upload result, e.g. "image_key"
 }
 
+// uploadFileType returns the upload file_type to use for a detected one. The
+// server accepts mp4 uploads only in "media" messages (error 230055 otherwise),
+// so a video sent as a plain "file" message is uploaded as a generic stream.
+func (s mediaSpec) uploadFileType(detected string) string {
+	if s.msgType == "file" && detected == "mp4" {
+		return "stream"
+	}
+	return detected
+}
+
 // resolveMediaContent resolves text/media flags to (msgType, contentJSON) for Execute.
 // For URL inputs, download failures fall back to sending the URL as a text link.
 func resolveMediaContent(ctx context.Context, runtime *common.RuntimeContext, text, imageVal, fileVal, videoVal, videoCoverVal, audioVal string) (msgType, content string, err error) {
@@ -382,7 +392,7 @@ func resolveURLMedia(ctx context.Context, runtime *common.RuntimeContext, s medi
 	if s.withDuration {
 		dur = mb.Duration()
 	}
-	return uploadFileFromReader(ctx, runtime, mb.Reader(), mb.FileName(), mb.FileType(), dur)
+	return uploadFileFromReader(ctx, runtime, mb.Reader(), mb.FileName(), s.uploadFileType(mb.FileType()), dur)
 }
 
 // resolveLocalMedia uploads a local file.
@@ -398,7 +408,7 @@ func resolveLocalMedia(ctx context.Context, runtime *common.RuntimeContext, s me
 	if s.withDuration {
 		dur = parseMediaDuration(runtime, s.value, ft)
 	}
-	return uploadFileToIM(ctx, runtime, s.value, ft, dur, s.flagName)
+	return uploadFileToIM(ctx, runtime, s.value, s.uploadFileType(ft), dur, s.flagName)
 }
 
 // resolveVideoContent handles the video case which needs both a file_key and
