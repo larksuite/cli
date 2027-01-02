@@ -6,6 +6,7 @@ package im
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -271,4 +272,34 @@ func runReceiveMap(t *testing.T, payload string) map[string]interface{} {
 		t.Fatalf("Process output is not valid JSON: %v\nraw=%s", err, string(got))
 	}
 	return out
+}
+
+func TestProcessImMessageReceive_RawText(t *testing.T) {
+	// Both placements render as "@Desk3 @Desk3" with the same compact mention.
+	const mention = `[{"key":"@_user_1","id":{"open_id":"ou_desk"},"name":"Desk"}]`
+	for _, tc := range []struct {
+		name, kind, content, mentions, want string
+	}{
+		{"leading", "text", `{"text":"@_user_13 @Desk3"}`, mention, "@_user_13 @Desk3"},
+		{"trailing", "text", `{"text":"@Desk3 @_user_13"}`, mention, "@Desk3 @_user_13"},
+		{"no mentions", "text", `{"text":"@Desk3"}`, "[]", ""},
+		{"no key", "text", `{"text":"@Desk3"}`, `[{"name":"Desk"}]`, ""},
+		{"non-text", "image", `{"image_key":"img_1","text":"@_user_1"}`, mention, ""},
+		{"malformed", "text", `not JSON`, mention, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"event":{"message":{"message_type":%q,"content":%q,"mentions":%s}}}`, tc.kind, tc.content, tc.mentions)
+			out := runReceiveMap(t, payload)
+			got, present := out["raw_text"]
+			if tc.want == "" {
+				if present {
+					t.Errorf("unexpected raw_text %q", got)
+				}
+				return
+			}
+			if got != tc.want || out["content"] != "@Desk3 @Desk3" {
+				t.Errorf("raw_text = %v, want %q, content = %q", got, tc.want, out["content"])
+			}
+		})
+	}
 }
