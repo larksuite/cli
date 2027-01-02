@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strings"
 	"syscall"
 
@@ -851,7 +852,6 @@ func writeHTML5BlockReferenceFile(runtime *common.RuntimeContext, docToken strin
 		ContentType:   "text/html; charset=utf-8",
 		ContentLength: int64(len(data)),
 	}, bytes.NewReader(data))
-	var linkErr *os.LinkError
 	switch {
 	case err == nil:
 		return relPath, nil
@@ -867,15 +867,24 @@ func writeHTML5BlockReferenceFile(runtime *common.RuntimeContext, docToken strin
 			return relPath, nil
 		}
 		return "", nil
-	case errors.Is(err, errors.ErrUnsupported):
+	case errors.Is(err, errors.ErrUnsupported), isUnsupportedHTML5BlockLink(err):
 		// The local provider needs hard links to publish a file without replacing it.
-		return "", nil
-	case errors.As(err, &linkErr) && linkErr.Op == "link" && errors.Is(linkErr.Err, syscall.EPERM):
-		// Linux can report EPERM when the filesystem does not support hard links.
 		return "", nil
 	default:
 		return "", errs.NewInternalError(errs.SubtypeFileIO, "cannot write html5-block reference file %q: %v", relPath, err).WithCause(err)
 	}
+}
+
+func isUnsupportedHTML5BlockLink(err error) bool {
+	var linkErr *os.LinkError
+	if !errors.As(err, &linkErr) || linkErr.Op != "link" {
+		return false
+	}
+	// Linux can return EPERM for unsupported hard links. Windows can return
+	// ERROR_INVALID_FUNCTION, which Go does not map to errors.ErrUnsupported.
+	const windowsInvalidFunction syscall.Errno = 1
+	return errors.Is(linkErr.Err, syscall.EPERM) ||
+		(goruntime.GOOS == "windows" && errors.Is(linkErr.Err, windowsInvalidFunction))
 }
 
 func html5BlockFileMatches(fio fileio.FileIO, path string, data []byte) bool {

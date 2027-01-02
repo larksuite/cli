@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -727,12 +728,18 @@ func TestWriteHTML5BlockReferenceFileLinkErrors(t *testing.T) {
 		rt.Factory = &cmdutil.Factory{FileIOProvider: docsScriptFileIOProvider{fileIO: fio}}
 		return writeHTML5BlockReferenceFile(rt, "doxcn_fetch", "html5_1", strings.Repeat("a", html5BlockReferenceMaxRaw+1))
 	}
-	for _, cause := range []error{errors.ErrUnsupported, syscall.EPERM} {
+	unsupported := []error{errors.ErrUnsupported, syscall.EPERM}
+	denied := []error{os.ErrPermission, syscall.EACCES}
+	if goruntime.GOOS == "windows" {
+		unsupported = append(unsupported, syscall.Errno(1)) // ERROR_INVALID_FUNCTION
+		denied = append(denied, syscall.Errno(5))           // ERROR_ACCESS_DENIED
+	}
+	for _, cause := range unsupported {
 		if path, err := save(cause); err != nil || path != "" {
 			t.Fatalf("expected inline HTML for %v, got path %q, err %v", cause, path, err)
 		}
 	}
-	for _, cause := range []error{os.ErrPermission, syscall.EACCES} {
+	for _, cause := range denied {
 		if _, err := save(cause); !errors.Is(err, cause) {
 			t.Fatalf("expected %v, got %v", cause, err)
 		}
