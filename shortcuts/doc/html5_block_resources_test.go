@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/larksuite/cli/errs"
@@ -726,11 +727,15 @@ func TestWriteHTML5BlockReferenceFileLinkErrors(t *testing.T) {
 		rt.Factory = &cmdutil.Factory{FileIOProvider: docsScriptFileIOProvider{fileIO: fio}}
 		return writeHTML5BlockReferenceFile(rt, "doxcn_fetch", "html5_1", strings.Repeat("a", html5BlockReferenceMaxRaw+1))
 	}
-	if path, err := save(errors.ErrUnsupported); err != nil || path != "" {
-		t.Fatalf("expected inline HTML on unsupported links, got path %q, err %v", path, err)
+	for _, cause := range []error{errors.ErrUnsupported, syscall.EPERM} {
+		if path, err := save(cause); err != nil || path != "" {
+			t.Fatalf("expected inline HTML for %v, got path %q, err %v", cause, path, err)
+		}
 	}
-	if _, err := save(os.ErrPermission); !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("expected permission error, got %v", err)
+	for _, cause := range []error{os.ErrPermission, syscall.EACCES} {
+		if _, err := save(cause); !errors.Is(err, cause) {
+			t.Fatalf("expected %v, got %v", cause, err)
+		}
 	}
 }
 

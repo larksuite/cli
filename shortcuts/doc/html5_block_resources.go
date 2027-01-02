@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/larksuite/cli/errs"
 	"github.com/larksuite/cli/extension/fileio"
@@ -849,6 +851,7 @@ func writeHTML5BlockReferenceFile(runtime *common.RuntimeContext, docToken strin
 		ContentType:   "text/html; charset=utf-8",
 		ContentLength: int64(len(data)),
 	}, bytes.NewReader(data))
+	var linkErr *os.LinkError
 	switch {
 	case err == nil:
 		return relPath, nil
@@ -866,6 +869,9 @@ func writeHTML5BlockReferenceFile(runtime *common.RuntimeContext, docToken strin
 		return "", nil
 	case errors.Is(err, errors.ErrUnsupported):
 		// The local provider needs hard links to publish a file without replacing it.
+		return "", nil
+	case errors.As(err, &linkErr) && linkErr.Op == "link" && errors.Is(linkErr.Err, syscall.EPERM):
+		// Linux can report EPERM when the filesystem does not support hard links.
 		return "", nil
 	default:
 		return "", errs.NewInternalError(errs.SubtypeFileIO, "cannot write html5-block reference file %q: %v", relPath, err).WithCause(err)
