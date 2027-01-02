@@ -6,6 +6,7 @@ package im
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/larksuite/cli/internal/event"
 	"github.com/larksuite/cli/internal/event/processing"
@@ -30,6 +31,7 @@ type ImMessageReceiveOutput struct {
 	ThreadID    string          `json:"thread_id,omitempty"    desc:"Thread ID, when present"`
 	ReplyTo     string          `json:"reply_to,omitempty"     desc:"Parent message ID of the direct reply context, when present"                                                                                                                         kind:"message_id"`
 	Content     string          `json:"content,omitempty"      desc:"Message content. For most types (text/post/image/file/audio, etc.) this is pre-rendered human-readable text."`
+	RawText     string          `json:"raw_text,omitempty" desc:"Original text before mention rendering for text messages with keyed mentions. Match placeholders using mentions[].key."`
 	Mentions    []MentionOutput `json:"mentions,omitempty" desc:"Compact mentions aligned with im +messages-mget"`
 }
 
@@ -100,6 +102,16 @@ func processImMessageReceive(_ context.Context, _ event.APIClient, raw *event.Ra
 		ReplyTo:     msg.ParentID,
 		Content:     content,
 		Mentions:    compactMentions(msg.Mentions),
+	}
+	// Once a display name replaces a placeholder, literal text can look
+	// identical. Preserve only the text, never the whole event payload.
+	if msg.MessageType == "text" && slices.ContainsFunc(out.Mentions, func(m MentionOutput) bool { return m.Key != "" }) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal([]byte(msg.Content), &body) == nil {
+			out.RawText = body.Text
+		}
 	}
 	if msg.UpdateTime != "" && msg.UpdateTime != msg.CreateTime {
 		out.UpdateTime = msg.UpdateTime

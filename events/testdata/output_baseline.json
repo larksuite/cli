@@ -103,6 +103,7 @@
     "thread_id": "omt-baseline-thread",
     "reply_to": "om-baseline-parent",
     "content": "hello @Baseline User",
+    "raw_text": "hello @_user_1",
     "mentions": [
       {
         "key": "@_user_1",

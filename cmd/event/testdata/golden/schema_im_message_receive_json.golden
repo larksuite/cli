@@ -83,6 +83,10 @@
         "type": "string",
         "description": "Message type"
       },
+      "raw_text": {
+        "type": "string",
+        "description": "Original text before mention rendering for text messages with keyed mentions. Match placeholders using mentions[].key."
+      },
       "reply_to": {
         "type": "string",
         "description": "Parent message ID of the direct reply context, when present",
