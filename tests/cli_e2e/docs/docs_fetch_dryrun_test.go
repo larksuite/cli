@@ -160,6 +160,24 @@ func TestDocsCommandsHideFormatHelpButKeepCompatibility(t *testing.T) {
 	}
 }
 
+func TestDocsFetchDryRunNoExtractResourcesKeepsRequest(t *testing.T) {
+	setDocsDryRunEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+
+	fetch := func(flags ...string) string {
+		args := []string{"docs", "+fetch", "--doc", "doxcnNoExtract", "--dry-run"}
+		result, err := clie2e.RunCmd(ctx, clie2e.Request{Args: append(args, flags...), DefaultAs: "bot"})
+		require.NoError(t, err)
+		result.AssertExitCode(t, 0)
+		return clie2e.DryRunGet(result.Stdout, "api.0").Raw
+	}
+	normal := fetch()
+	require.Equal(t, "POST", gjson.Get(normal, "method").String())
+	require.Equal(t, "/open-apis/docs_ai/v1/documents/doxcnNoExtract/fetch", gjson.Get(normal, "url").String())
+	require.JSONEq(t, normal, fetch("--no-extract-resources"))
+}
+
 func TestDocsFetchDryRunIgnoresAPIVersionCompatFlag(t *testing.T) {
 	setDocsDryRunEnv(t)
 

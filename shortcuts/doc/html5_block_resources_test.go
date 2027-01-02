@@ -311,6 +311,82 @@ func TestDocsFetchV2HTML5BlockLargeReferenceMapUsesPath(t *testing.T) {
 	cmdutil.TestChdir(t, dir)
 
 	largeHTML := "<html><main>" + strings.Repeat("x", html5BlockReferenceMaxRaw+1) + "</main></html>"
+	entry := fetchHTML5Reference(t, largeHTML)
+	if entry.Data != "" || entry.Path != "@doc-fetch-resources/doxcn_fetch/html5_1.html" {
+		t.Fatalf("large html should be represented as path, got %#v", entry)
+	}
+	written := filepath.Join(dir, html5BlockReferenceRoot, "doxcn_fetch", "html5_1.html")
+	raw, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error: %v", written, err)
+	}
+	if string(raw) != largeHTML {
+		t.Fatalf("materialized html = %q", raw)
+	}
+	if again := fetchHTML5Reference(t, largeHTML); again != entry {
+		t.Fatalf("unchanged HTML should reuse its path, got %#v", again)
+	}
+}
+
+func TestDocsFetchV2HTML5BlockNoExtractResources(t *testing.T) {
+	cmdutil.TestChdir(t, t.TempDir())
+	html := strings.Repeat("x", html5BlockReferenceMaxRaw+1)
+	entry := fetchHTML5Reference(t, html, "--no-extract-resources")
+	if entry.Data != html || entry.Path != "" {
+		t.Fatalf("expected inline HTML, got %#v", entry)
+	}
+	if _, err := os.Stat(html5BlockReferenceRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected resource directory, stat error = %v", err)
+	}
+}
+
+func TestDocsFetchV2HTML5BlockPreservesEarlierReference(t *testing.T) {
+	cmdutil.TestChdir(t, t.TempDir())
+	original := strings.Repeat("a", html5BlockReferenceMaxRaw+1)
+	old := fetchHTML5Reference(t, original)
+	path := strings.TrimPrefix(old.Path, "@")
+	updated := strings.Repeat("b", len(original))
+	if next := fetchHTML5Reference(t, updated); next.Data != updated || next.Path != "" {
+		t.Fatalf("expected updated HTML inline, got %#v", next)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != original {
+		t.Fatalf("earlier reference changed: got %q, err = %v", got, err)
+	}
+	// Fetching the same version must not undo a local edit either.
+	if err := os.WriteFile(path, []byte(original+" draft"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if next := fetchHTML5Reference(t, original); next.Data != original || next.Path != "" {
+		t.Fatalf("expected original HTML inline, got %#v", next)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != original+" draft" {
+		t.Fatalf("local edit changed: got %q, err = %v", got, err)
+	}
+}
+
+func TestDocsFetchV2HTML5BlockDuringExclusiveSave(t *testing.T) {
+	cmdutil.TestChdir(t, t.TempDir())
+	original := strings.Repeat("a", html5BlockReferenceMaxRaw+1)
+	path := strings.TrimPrefix(fetchHTML5Reference(t, original).Path, "@")
+	if path == "" {
+		t.Fatal("expected the first fetch to save a file")
+	}
+	// Reproduce the interval before a concurrent exclusive save unlinks its temp file.
+	if err := os.Link(path, "pending.html"); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	updated := strings.Repeat("b", len(original))
+	if next := fetchHTML5Reference(t, updated); next.Data != updated || next.Path != "" {
+		t.Fatalf("expected updated HTML inline, got %#v", next)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != original {
+		t.Fatalf("earlier reference changed: got %q, err = %v", got, err)
+	}
+}
+
+func fetchHTML5Reference(t *testing.T, largeHTML string, flags ...string) html5BlockReferenceEntry {
+	t.Helper()
+	t.Setenv("LARKSUITE_CLI_CONFIG_DIR", t.TempDir())
 	f, stdout, _, reg := cmdutil.TestFactory(t, docsTestConfigWithAppID("docs-html5-fetch-large"))
 	registerDocsAIStub(reg, "POST", "/open-apis/docs_ai/v1/documents/doxcn_fetch/fetch", map[string]interface{}{
 		"document": map[string]interface{}{
@@ -325,24 +401,15 @@ func TestDocsFetchV2HTML5BlockLargeReferenceMapUsesPath(t *testing.T) {
 		},
 	})
 
-	err := mountAndRunDocs(t, DocsFetch, []string{
+	args := []string{
 		"+fetch",
 		"--api-version", "v2",
 		"--doc", "doxcn_fetch",
 		"--format", "json",
 		"--as", "user",
-	}, f, stdout)
-	if err != nil {
+	}
+	if err := mountAndRunDocs(t, DocsFetch, append(args, flags...), f, stdout); err != nil {
 		t.Fatalf("unexpected error: %v", err)
-	}
-
-	written := filepath.Join(dir, html5BlockReferenceRoot, "doxcn_fetch", "html5_1.html")
-	raw, err := os.ReadFile(written)
-	if err != nil {
-		t.Fatalf("ReadFile(%s) error: %v", written, err)
-	}
-	if string(raw) != largeHTML {
-		t.Fatalf("materialized html = %q", raw)
 	}
 
 	var envelope map[string]interface{}
@@ -355,10 +422,7 @@ func TestDocsFetchV2HTML5BlockLargeReferenceMapUsesPath(t *testing.T) {
 		t.Fatalf("content should keep data-ref and not path: %s", got)
 	}
 	refMap := decodeHTML5ReferenceMap(t, doc["reference_map"])
-	entry := refMap[html5BlockTag]["html5_1"]
-	if entry.Data != "" || entry.Path != "@doc-fetch-resources/doxcn_fetch/html5_1.html" {
-		t.Fatalf("large html should be represented as path, got %#v", entry)
-	}
+	return refMap[html5BlockTag]["html5_1"]
 }
 
 func TestDocsCreateV2HTML5BlockReferenceMapAdvancedInput(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -557,15 +558,21 @@ func processHTML5BlockReferenceMapForFetch(runtime *common.RuntimeContext, forma
 	if err := validateFetchedHTML5BlockRefs(format, content, refMap); err != nil {
 		return err
 	}
+	if runtime.Bool("no-extract-resources") {
+		return nil
+	}
 
 	changed := false
 	for ref, entry := range group {
-		if entry.Data == "" || len([]byte(entry.Data)) <= html5BlockReferenceMaxRaw {
+		if len(entry.Data) <= html5BlockReferenceMaxRaw {
 			continue
 		}
 		relPath, err := writeHTML5BlockReferenceFile(runtime, docToken, ref, entry.Data)
 		if err != nil {
 			return err
+		}
+		if relPath == "" {
+			continue
 		}
 		entry.Data = ""
 		entry.Path = "@" + filepath.ToSlash(relPath)
@@ -822,6 +829,8 @@ func nextHTML5BlockRef(refMap html5BlockReferenceMap) func() string {
 	}
 }
 
+// An empty path keeps the HTML inline. A previous fetch or a local edit may
+// still depend on the file at this path.
 func writeHTML5BlockReferenceFile(runtime *common.RuntimeContext, docToken string, ref string, html string) (string, error) {
 	if !isSafeHTML5BlockResourceName(docToken) {
 		return "", common.ValidationErrorf("document_id %q cannot be used as a resource directory name", docToken).WithParam("document_id")
@@ -829,19 +838,46 @@ func writeHTML5BlockReferenceFile(runtime *common.RuntimeContext, docToken strin
 	if !isSafeHTML5BlockResourceName(ref) {
 		return "", common.ValidationErrorf("html5-block data-ref %q cannot be used as a file name", ref).WithParam("data-ref")
 	}
+	fio, ok := runtime.FileIO().(fileio.ExclusiveFileIO)
+	if !ok {
+		// Keep the HTML inline when the provider cannot guarantee a new file.
+		return "", nil
+	}
 	relPath := filepath.Join(html5BlockReferenceRoot, docToken, ref+".html")
 	data := []byte(html)
-	_, err := runtime.FileIO().Save(relPath, fileio.SaveOptions{
+	_, err := fio.SaveExclusive(relPath, fileio.SaveOptions{
 		ContentType:   "text/html; charset=utf-8",
 		ContentLength: int64(len(data)),
 	}, bytes.NewReader(data))
-	if err != nil {
-		if errors.Is(err, fileio.ErrPathValidation) {
-			return "", common.ValidationErrorf("cannot write html5-block reference file %q: %v", relPath, err).WithParam("reference_map").WithCause(err)
+	switch {
+	case err == nil:
+		return relPath, nil
+	case errors.Is(err, fileio.ErrPathValidation):
+		// Another exclusive save can briefly link its temp file to this path.
+		// Leave an existing regular file alone and never reference a rejected path.
+		if info, statErr := fio.Stat(relPath); statErr == nil && info.Mode().IsRegular() {
+			return "", nil
 		}
+		return "", common.ValidationErrorf("cannot write html5-block reference file %q: %v", relPath, err).WithParam("reference_map").WithCause(err)
+	case errors.Is(err, fs.ErrExist):
+		if html5BlockFileMatches(fio, relPath, data) {
+			return relPath, nil
+		}
+		return "", nil
+	default:
 		return "", errs.NewInternalError(errs.SubtypeFileIO, "cannot write html5-block reference file %q: %v", relPath, err).WithCause(err)
 	}
-	return relPath, nil
+}
+
+func html5BlockFileMatches(fio fileio.FileIO, path string, data []byte) bool {
+	f, err := fio.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	// One extra byte distinguishes an exact match from a longer local draft.
+	current, err := io.ReadAll(io.LimitReader(f, int64(len(data))+1))
+	return err == nil && bytes.Equal(current, data)
 }
 
 func isSafeHTML5BlockResourceName(name string) bool {
