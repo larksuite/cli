@@ -26,6 +26,7 @@ lark-cli docs +fetch --doc Z1Fj...tnAc --scope section --start-block-id blkTitle
 |`--doc`|是|文档 URL 或 token，支持 `/docx/`、`/wiki/` 和带 `#share-...` 的选区链接|
 |`--doc-format`|否|`xml`（默认）\| `markdown` \| `im-markdown`（供后续 `lark-im` 场景使用）|
 |`--detail`|否|`simple`（默认）\| `with-ids` \| `full`|
+|`--no-extract-resources`|否|把 HTML 内容保留在 `document.reference_map` 中，不写本地文件。换目录写回时也可直接复用这份引用表。|
 |`--revision-id`|否|文档版本号；`-1` 表示最新版本（默认）|
 |`--scope`|否|`outline` \| `range` \| `keyword` \| `section`；省略则读取整篇|
 |`--start-block-id`|否|`range` 的起点，或 `section` 的锚点（`section` 必填）|
@@ -44,6 +45,8 @@ lark-cli docs +fetch --doc Z1Fj...tnAc --scope section --start-block-id blkTitle
 |编辑文档|`full`|包含 block ID、样式和引用元数据，保留完整结构信息|
 
 需要修改文档时使用 `full`；只读场景通常不必获取额外元数据。
+
+默认情况下，超过 1,024 字节的 HTML 块会保存到当前目录下的 `doc-fetch-resources/`。同名文件内容一致时复用原路径，内容不同时保留原文件，新内容放在引用表的 `data` 中。
 
 ## 选择读取范围：`--scope`
 
