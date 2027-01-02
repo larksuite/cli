@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/larksuite/cli/errs"
+	"github.com/larksuite/cli/extension/fileio"
 	"github.com/larksuite/cli/internal/cmdutil"
 	"github.com/larksuite/cli/internal/httpmock"
 	"github.com/larksuite/cli/shortcuts/common"
@@ -704,6 +706,31 @@ func TestHTML5BlockMarkdownCodeFenceIsIgnored(t *testing.T) {
 				t.Fatalf("html5-block inside markdown code fence should be ignored")
 			}
 		})
+	}
+}
+
+type html5LinkErrorFileIO struct {
+	fileio.FileIO
+	cause error
+}
+
+func (f html5LinkErrorFileIO) SaveExclusive(path string, _ fileio.SaveOptions, _ io.Reader) (fileio.SaveResult, error) {
+	return nil, &fileio.WriteError{Err: &os.LinkError{Op: "link", Old: "temp.html", New: path, Err: f.cause}}
+}
+
+func TestWriteHTML5BlockReferenceFileLinkErrors(t *testing.T) {
+	cmdutil.TestChdir(t, t.TempDir())
+	save := func(cause error) (string, error) {
+		rt := newFetchShortcutTestRuntime(t, "", nil)
+		fio := html5LinkErrorFileIO{FileIO: rt.FileIO(), cause: cause}
+		rt.Factory = &cmdutil.Factory{FileIOProvider: docsScriptFileIOProvider{fileIO: fio}}
+		return writeHTML5BlockReferenceFile(rt, "doxcn_fetch", "html5_1", strings.Repeat("a", html5BlockReferenceMaxRaw+1))
+	}
+	if path, err := save(errors.ErrUnsupported); err != nil || path != "" {
+		t.Fatalf("expected inline HTML on unsupported links, got path %q, err %v", path, err)
+	}
+	if _, err := save(os.ErrPermission); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected permission error, got %v", err)
 	}
 }
 

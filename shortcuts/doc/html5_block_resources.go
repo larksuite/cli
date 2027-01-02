@@ -864,6 +864,9 @@ func writeHTML5BlockReferenceFile(runtime *common.RuntimeContext, docToken strin
 			return relPath, nil
 		}
 		return "", nil
+	case errors.Is(err, errors.ErrUnsupported):
+		// The local provider needs hard links to publish a file without replacing it.
+		return "", nil
 	default:
 		return "", errs.NewInternalError(errs.SubtypeFileIO, "cannot write html5-block reference file %q: %v", relPath, err).WithCause(err)
 	}
